@@ -1,0 +1,548 @@
+.tabweave_env <- new.env(parent = emptyenv())
+
+.get_tabweave_dir <- function() {
+  if (!is.null(.tabweave_env$root_dir)) return(.tabweave_env$root_dir)
+  env_root <- Sys.getenv("TABWEAVE_ROOT", unset = "")
+  candidates <- c(
+    if (nzchar(env_root)) env_root else NULL,
+    normalizePath(".", mustWork = FALSE),
+    "/Users/tano/git/XGMLP"
+  )
+  for (p in candidates) {
+    if (file.exists(file.path(p, "include", "tabweave", "c_api.h"))) {
+      .tabweave_env$root_dir <- normalizePath(p, mustWork = FALSE)
+      return(.tabweave_env$root_dir)
+    }
+  }
+  stop("Cannot locate TabWeave root directory.")
+}
+
+.find_tabweave_lib <- function(root) {
+  bdir <- file.path(root, "build")
+  candidates <- c(
+    file.path(bdir, "libtabweave.dylib"),
+    file.path(bdir, "libtabweave.so"),
+    file.path(bdir, "tabweave.dll"),
+    file.path(bdir, "Release", "tabweave.dll")
+  )
+  for (p in candidates) {
+    if (file.exists(p)) return(p)
+  }
+  candidates[1L]
+}
+
+load_tabweave <- function(force_rebuild = FALSE) {
+  root <- .get_tabweave_dir()
+  r_dir <- file.path(root, "bindings", "r")
+  src_cpp <- file.path(r_dir, "tabweave_r.cpp")
+  hdr_c <- file.path(root, "include", "tabweave", "c_api.h")
+  so_path <- file.path(r_dir, paste0("tabweave_r", .Platform$dynlib.ext))
+  dylib_path <- .find_tabweave_lib(root)
+
+  if (!file.exists(dylib_path)) {
+    stop("Shared library not found in ", file.path(root, "build"), ". Run CMake build first.")
+  }
+
+  symbols_ok <- is.loaded("r_tabweave_fit_predict") &&
+    is.loaded("r_tabweave_train") &&
+    is.loaded("r_tabweave_predict") &&
+    is.loaded("r_tabweave_destroy")
+
+  need_compile <- force_rebuild || !file.exists(so_path) ||
+    (file.mtime(src_cpp) > file.mtime(so_path)) ||
+    (file.exists(hdr_c) && file.mtime(hdr_c) > file.mtime(so_path)) ||
+    (file.mtime(dylib_path) > file.mtime(so_path))
+
+  if (isTRUE(.tabweave_env$loaded) && !need_compile && symbols_ok) {
+    return(invisible(TRUE))
+  }
+
+  if (need_compile) {
+    if (symbols_ok) {
+      gc(verbose = FALSE)
+      try(dyn.unload(so_path), silent = TRUE)
+    }
+    obj_path <- file.path(r_dir, "tabweave_r.o")
+    unlink(c(so_path, obj_path))
+    old_cppflags <- Sys.getenv("PKG_CPPFLAGS")
+    old_libs <- Sys.getenv("PKG_LIBS")
+    on.exit({
+      Sys.setenv(PKG_CPPFLAGS = old_cppflags, PKG_LIBS = old_libs)
+    }, add = TRUE)
+
+    Sys.setenv(
+      PKG_CPPFLAGS = paste0("-I", shQuote(file.path(root, "include"))),
+      PKG_LIBS = paste0(
+        "-L", shQuote(dirname(dylib_path)),
+        " -ltabweave -Wl,-rpath,", shQuote(dirname(dylib_path))
+      )
+    )
+    r_bin <- file.path(R.home("bin"), "R")
+    status <- system2(r_bin, c("CMD", "SHLIB", "-o", so_path, src_cpp))
+    if (status != 0) stop("Failed to compile tabweave_r wrapper.")
+    symbols_ok <- FALSE
+  }
+
+  if (!symbols_ok) {
+    dyn.load(so_path)
+  }
+  .tabweave_env$loaded <- TRUE
+  invisible(TRUE)
+}
+
+.tabweave_task_id <- function(task) {
+  task <- tolower(as.character(task)[1L])
+  switch(
+    task,
+    regression = 0L,
+    binary = 1L,
+    classification = 1L,
+    multiclass = 2L,
+    stop(sprintf("Unsupported TabWeave task '%s'. Expected 'regression', 'binary', 'classification', or 'multiclass'.", task))
+  )
+}
+
+.tabweave_resolve_use_ts <- function(metric = "auto", task_id = 0L) {
+  if (task_id == 0L) return(0L)
+  if (is.function(metric)) return(1L)
+  if (is.null(metric) || length(metric) == 0L || is.na(metric[1L])) return(1L)
+  m <- tolower(trimws(as.character(metric)[1L]))
+  if (!nzchar(m) || m %in% c("auto", "ts_refinement", "ts-refinement", "eval-ts-refinement", "eval_ts_refinement")) {
+    return(1L)
+  }
+  if (m %in% c("logloss", "mlogloss", "multi_logloss", "binary_logloss", "raw_logloss")) {
+    return(0L)
+  }
+  1L
+}
+
+.tabweave_prepare_target <- function(y, task_id, num_class = NULL, levels_target = NULL) {
+  if (task_id == 0L) {
+    yn <- as.double(y)
+    if (any(!is.finite(yn))) stop("y_train contains NA/NaN/Inf values.")
+    return(list(y_num = yn, levels_target = NULL, num_classes = 1L))
+  }
+  if (task_id == 1L) {
+    if (anyNA(y)) stop("y_train contains NA values.")
+    if (is.factor(y) || is.character(y) || is.logical(y)) {
+      lv <- if (!is.null(levels_target)) levels_target else levels(as.factor(y))
+      fy <- factor(as.character(y), levels = lv)
+      y_num <- ifelse(as.integer(fy) >= 2L, 1.0, 0.0)
+      return(list(y_num = as.double(y_num), levels_target = lv, num_classes = 1L))
+    }
+    yn <- as.numeric(y)
+    if (any(!is.finite(yn))) stop("y_train contains NA/NaN/Inf values.")
+    u <- sort(unique(yn))
+    if (all(u %in% c(0, 1))) {
+      y_num <- as.double(yn > 0.5)
+      lv <- if (!is.null(levels_target)) levels_target else c("0", "1")
+      return(list(y_num = y_num, levels_target = lv, num_classes = 1L))
+    }
+    lv <- if (!is.null(levels_target)) levels_target else as.character(u)
+    fy <- factor(as.character(yn), levels = as.character(lv))
+    y_num <- ifelse(as.integer(fy) >= 2L, 1.0, 0.0)
+    return(list(y_num = as.double(y_num), levels_target = lv, num_classes = 1L))
+  }
+  # Multiclass
+  if (anyNA(y)) stop("y_train contains NA values.")
+  if (is.null(levels_target)) {
+    if (is.factor(y)) {
+      levels_target <- levels(y)
+    } else if (is.character(y)) {
+      levels_target <- sort(unique(y[!is.na(y)]))
+    } else {
+      yn <- as.numeric(y)
+      if (any(!is.finite(yn))) stop("y_train contains NA/NaN/Inf values.")
+      u_vals <- sort(unique(yn))
+      nc_cand <- if (!is.null(num_class) && length(num_class) == 1L && is.finite(num_class) && num_class >= 2L) as.integer(num_class) else NULL
+      if (!is.null(nc_cand) && all(u_vals %in% seq(0L, nc_cand - 1L))) {
+        levels_target <- as.character(seq(0L, nc_cand - 1L))
+      } else if (!is.null(nc_cand) && all(u_vals %in% seq(1L, nc_cand))) {
+        levels_target <- as.character(seq(1L, nc_cand))
+      } else {
+        levels_target <- as.character(u_vals)
+      }
+    }
+  }
+  nc <- max(2L, length(levels_target))
+  if (!is.null(num_class) && length(num_class) == 1L && is.finite(num_class) && as.integer(num_class) > nc) {
+    nc <- as.integer(num_class)
+  }
+  fy <- factor(as.character(y), levels = as.character(levels_target))
+  y_num <- as.double(as.integer(fy) - 1L)
+  list(y_num = y_num, levels_target = as.character(levels_target), num_classes = nc)
+}
+
+.tabweave_to_double_matrix <- function(X, feature_names = NULL) {
+  if (is.null(X)) return(NULL)
+  if (is.data.frame(X)) {
+    cols_list <- lapply(X, function(col) {
+      if (is.factor(col)) as.double(as.integer(col) - 1L)
+      else if (is.character(col)) as.double(as.integer(factor(col)) - 1L)
+      else if (is.logical(col)) as.double(col)
+      else as.double(col)
+    })
+    mat <- do.call(cbind, cols_list)
+    rownames(mat) <- NULL
+    colnames(mat) <- names(X)
+  } else {
+    mat <- as.matrix(X)
+    storage.mode(mat) <- "double"
+  }
+  cn <- colnames(mat)
+  if (!is.null(cn) && anyDuplicated(cn)) {
+    stop("Input matrix contains duplicate column names.")
+  }
+  if (!is.null(feature_names) && length(feature_names) > 0L) {
+    if (!is.null(cn)) {
+      overlap <- intersect(feature_names, cn)
+      if (length(overlap) == 0L) {
+        stop("X_test/X_val column names have zero overlap with training features.")
+      }
+      missing_cols <- setdiff(feature_names, cn)
+      if (length(missing_cols) > 0L) {
+        warning("Missing feature columns filled with NA: ", paste(missing_cols, collapse = ", "))
+        add_mat <- matrix(NA_real_, nrow = nrow(mat), ncol = length(missing_cols))
+        colnames(add_mat) <- missing_cols
+        mat <- cbind(mat, add_mat)
+      }
+      mat <- mat[, feature_names, drop = FALSE]
+    }
+  }
+  mat
+}
+
+tabweave_default_threads <- function() {
+  if (isNamespaceLoaded("evoFE")) {
+    ns <- asNamespace("evoFE")
+    if (exists("default_threads", envir = ns, inherits = FALSE)) {
+      dt <- try(get("default_threads", envir = ns, inherits = FALSE)(), silent = TRUE)
+      if (!inherits(dt, "try-error") && is.numeric(dt) && length(dt) == 1L && is.finite(dt) && dt >= 1L) {
+        return(as.integer(dt))
+      }
+    }
+  }
+  cores <- try(parallel::detectCores(logical = TRUE), silent = TRUE)
+  if (inherits(cores, "try-error") || !is.numeric(cores) || length(cores) != 1L || !is.finite(cores) || cores < 1L) {
+    return(4L)
+  }
+  as.integer(cores)
+}
+
+.tabweave_opt_num <- function(x, default = -1.0) {
+  if (is.null(x) || length(x) == 0L) return(as.double(default))
+  v <- if (is.factor(x) || is.character(x)) {
+    suppressWarnings(as.numeric(as.character(x)[1L]))
+  } else {
+    suppressWarnings(as.numeric(x[1L]))
+  }
+  if (!is.finite(v)) as.double(default) else as.double(v)
+}
+
+.tabweave_resolve_verbose <- function(extra = list()) {
+  explicit <- NULL
+  for (pk in c("tabweave_verbose", "nn_verbose")) {
+    if (!is.null(extra[[pk]])) {
+      explicit <- extra[[pk]]
+      break
+    }
+  }
+  if (is.null(explicit)) explicit <- getOption("evoFE.tabweave_verbose", NULL)
+  if (is.null(explicit)) explicit <- getOption("evoFE.nn_verbose", NULL)
+  if (!is.null(explicit)) {
+    if (is.logical(explicit)) return(if (isTRUE(explicit)) 1L else 0L)
+    if (is.numeric(explicit) && length(explicit) == 1L && is.finite(explicit)) {
+      return(max(0L, min(3L, as.integer(floor(explicit)))))
+    }
+    return(0L)
+  }
+  if (!is.null(extra$verbose)) {
+    v_arg <- extra$verbose
+    if (is.logical(v_arg)) return(if (isTRUE(v_arg)) 1L else 0L)
+    if (is.numeric(v_arg) && length(v_arg) == 1L && is.finite(v_arg)) {
+      return(if (v_arg < 1) 0L else max(1L, min(3L, as.integer(floor(v_arg)))))
+    }
+    return(0L)
+  }
+  opt_v <- getOption("evoFE.verbose", 0)
+  if (is.logical(opt_v)) return(if (isTRUE(opt_v)) 1L else 0L)
+  if (is.numeric(opt_v) && length(opt_v) == 1L && is.finite(opt_v)) {
+    return(if (opt_v < 1) 0L else max(1L, min(3L, as.integer(floor(opt_v)))))
+  }
+  0L
+}
+
+tabweave_train <- function(X_train, y_train, X_val = NULL,
+                           task = c("regression", "binary", "classification", "multiclass"),
+                           stage = 5L, num_classes = 1L,
+                           n_threads = tabweave_default_threads(), seed = 42L,
+                           verbose = 0L, metric = "auto",
+                           max_depth = -1L, max_leaves = -1L, n_rounds = -1L,
+                           tree_lr = -1.0, lambda_level = -1.0,
+                           subsample = -1.0, colsample = -1.0,
+                           hidden_dim = -1L, trunk_lr = -1.0, weight_decay = -1.0) {
+  load_tabweave()
+  task_id <- .tabweave_task_id(task)
+  use_ts <- .tabweave_resolve_use_ts(metric, task_id)
+  X_tr <- .tabweave_to_double_matrix(X_train)
+  fnames <- colnames(X_tr)
+  X_va <- .tabweave_to_double_matrix(X_val, feature_names = fnames)
+
+  tgt <- .tabweave_prepare_target(y_train, task_id, num_class = num_classes)
+  nc_use <- if (task_id == 2L) tgt$num_classes else 1L
+  n_threads <- suppressWarnings(as.integer(n_threads[1L]))
+  if (is.na(n_threads) || n_threads < 1L) n_threads <- 1L
+  verbose_int <- if (is.logical(verbose)) {
+    if (isTRUE(verbose)) 1L else 0L
+  } else {
+    max(0L, min(3L, as.integer(floor(verbose[1L]))))
+  }
+
+  params_vec <- as.double(c(
+    .tabweave_opt_num(max_depth, -1.0),
+    .tabweave_opt_num(max_leaves, -1.0),
+    .tabweave_opt_num(n_rounds, -1.0),
+    .tabweave_opt_num(tree_lr, -1.0),
+    .tabweave_opt_num(lambda_level, -1.0),
+    .tabweave_opt_num(subsample, -1.0),
+    .tabweave_opt_num(colsample, -1.0),
+    .tabweave_opt_num(hidden_dim, -1.0),
+    .tabweave_opt_num(trunk_lr, -1.0),
+    .tabweave_opt_num(weight_decay, -1.0)
+  ))
+
+  raw <- .Call("r_tabweave_train",
+               X_tr, tgt$y_num, X_va,
+               as.integer(task_id), as.integer(stage), as.integer(nc_use),
+               as.integer(n_threads), as.integer(seed), params_vec,
+               as.integer(verbose_int), as.integer(use_ts))
+
+  imp <- as.numeric(raw$importances)
+  if (!is.null(fnames) && length(fnames) == length(imp)) {
+    names(imp) <- fnames
+  }
+
+  preds <- raw$predictions
+  if (!is.null(preds)) {
+    if (task_id == 2L) {
+      preds <- as.matrix(preds)
+      if (!is.null(tgt$levels_target) && ncol(preds) == length(tgt$levels_target)) {
+        colnames(preds) <- tgt$levels_target
+      }
+    } else {
+      preds <- as.numeric(preds)
+    }
+  }
+
+  temp_scale <- as.numeric(raw$temp_scale)
+
+  model_obj <- list(
+    handle = raw$handle,
+    d_cols = as.integer(raw$d_cols),
+    out_dim = as.integer(raw$out_dim),
+    task_id = as.integer(task_id),
+    stage = as.integer(stage),
+    n_threads = as.integer(n_threads),
+    temp_scale = temp_scale,
+    feature_names = fnames,
+    levels_target = tgt$levels_target
+  )
+  class(model_obj) <- "tabweave_model"
+
+  list(
+    model = model_obj,
+    predictions = preds,
+    importances = imp,
+    temp_scale = temp_scale,
+    best_iteration = NA_integer_
+  )
+}
+
+tabweave_predict <- function(model, X_test, n_threads = NULL) {
+  load_tabweave()
+  if (is.list(model) && !inherits(model, "tabweave_model") && inherits(model$model, "tabweave_model")) {
+    model <- model$model
+  }
+  th <- if (!is.null(n_threads) && length(n_threads) == 1L && is.finite(n_threads)) {
+    max(1L, as.integer(n_threads))
+  } else if (!is.null(model$n_threads) && length(model$n_threads) == 1L && is.finite(model$n_threads)) {
+    max(1L, as.integer(model$n_threads))
+  } else {
+    tabweave_default_threads()
+  }
+  X_te <- .tabweave_to_double_matrix(X_test, feature_names = model$feature_names)
+  preds <- .Call("r_tabweave_predict",
+                 model$handle, X_te,
+                 as.integer(model$d_cols), as.integer(model$out_dim),
+                 as.integer(th))
+  if (model$task_id == 2L) {
+    preds <- as.matrix(preds)
+    if (!is.null(model$levels_target) && ncol(preds) == length(model$levels_target)) {
+      colnames(preds) <- model$levels_target
+    }
+    return(preds)
+  }
+  as.numeric(preds)
+}
+
+tabweave_fit_predict <- function(X_train, y_train, X_test,
+                                 task = c("regression", "binary", "classification", "multiclass"),
+                                 stage = 5L, num_classes = 1L,
+                                 n_threads = tabweave_default_threads(), seed = 42L,
+                                 metric = "auto") {
+  load_tabweave()
+  task_id <- .tabweave_task_id(task)
+  use_ts <- .tabweave_resolve_use_ts(metric, task_id)
+
+  X_tr <- .tabweave_to_double_matrix(X_train)
+  fnames <- colnames(X_tr)
+  X_te <- .tabweave_to_double_matrix(X_test, feature_names = fnames)
+  tgt <- .tabweave_prepare_target(y_train, task_id, num_class = num_classes)
+  nc_use <- if (task_id == 2L) tgt$num_classes else 1L
+  th_int <- suppressWarnings(as.integer(n_threads[1L]))
+  if (is.na(th_int) || th_int < 1L) th_int <- 1L
+
+  out <- .Call("r_tabweave_fit_predict",
+               X_tr, tgt$y_num, X_te,
+               as.integer(task_id), as.integer(stage), as.integer(nc_use),
+               th_int, as.integer(seed), as.integer(use_ts))
+  if (task_id == 2L) {
+    out <- as.matrix(out)
+    if (!is.null(tgt$levels_target) && ncol(out) == length(tgt$levels_target)) {
+      colnames(out) <- tgt$levels_target
+    }
+    return(out)
+  }
+  as.numeric(out)
+}
+
+register_tabweave_evaluator <- function(name = "tabweave", stage = 5L,
+                                        register_stages = TRUE, register_tuners = TRUE) {
+  if (!requireNamespace("evoFE", quietly = TRUE)) {
+    stop("The 'evoFE' package must be installed to register TabWeave as an evaluator.")
+  }
+  load_tabweave()
+
+  make_train_fn <- function(default_stage) {
+    function(x_train, y_train, x_val = NULL, task = "regression",
+             threads = tabweave_default_threads(), num_class = NULL, nrounds = 50, ...) {
+      extra <- list(...)
+      th <- threads
+      for (k in c("threads", "nthreads", "nthread", "num_threads", "n_jobs")) {
+        if (!is.null(extra[[k]]) && length(extra[[k]]) == 1L && is.finite(extra[[k]])) th <- as.integer(extra[[k]])
+      }
+      st <- default_stage
+      for (k in c("tabweave_stage", "stage")) {
+        if (!is.null(extra[[k]]) && length(extra[[k]]) == 1L && is.finite(extra[[k]])) st <- as.integer(extra[[k]])
+      }
+      seed_val <- if (!is.null(extra$tabweave_seed) && length(extra$tabweave_seed) == 1L && is.finite(extra$tabweave_seed)) {
+        as.integer(extra$tabweave_seed)
+      } else if (!is.null(extra$seed) && length(extra$seed) == 1L && is.finite(extra$seed)) {
+        as.integer(extra$seed)
+      } else {
+        42L
+      }
+      metric_val <- if (!is.null(extra$metric)) extra$metric else "auto"
+      verbose_int <- .tabweave_resolve_verbose(extra)
+      fit <- tabweave_train(
+        X_train = x_train,
+        y_train = y_train,
+        X_val = x_val,
+        task = task,
+        stage = st,
+        num_classes = if (!is.null(num_class)) as.integer(num_class) else 1L,
+        n_threads = max(1L, as.integer(th)),
+        seed = seed_val,
+        verbose = verbose_int,
+        metric = metric_val,
+        max_depth = .tabweave_opt_num(extra$max_depth, -1.0),
+        max_leaves = .tabweave_opt_num(extra$max_leaves, -1.0),
+        n_rounds = .tabweave_opt_num(extra$n_rounds, -1.0),
+        tree_lr = .tabweave_opt_num(extra$tree_lr, -1.0),
+        lambda_level = .tabweave_opt_num(extra$lambda_level, -1.0),
+        subsample = .tabweave_opt_num(extra$subsample, -1.0),
+        colsample = .tabweave_opt_num(extra$colsample, -1.0),
+        hidden_dim = .tabweave_opt_num(extra$hidden_dim, -1.0),
+        trunk_lr = .tabweave_opt_num(extra$trunk_lr, -1.0),
+        weight_decay = .tabweave_opt_num(extra$weight_decay, -1.0)
+      )
+      if (isFALSE(extra$compute_importances)) {
+        fit$importances <- NULL
+      }
+      fit
+    }
+  }
+
+  predict_fn <- function(model, x_new, task, ...) {
+    extra <- list(...)
+    th <- NULL
+    for (k in c("threads", "nthreads", "nthread", "num_threads", "n_jobs")) {
+      if (!is.null(extra[[k]]) && length(extra[[k]]) == 1L && is.finite(extra[[k]])) th <- as.integer(extra[[k]])
+    }
+    tabweave_predict(model, x_new, n_threads = th)
+  }
+
+  cleanup_fn <- function(model) {
+    if (is.list(model) && !is.null(model$handle) && is.loaded("r_tabweave_destroy")) {
+      try(.Call("r_tabweave_destroy", model$handle), silent = TRUE)
+    }
+    invisible(NULL)
+  }
+
+  traits <- list(is_tree = FALSE, iteration_param = NULL, scale_iterations_with_data = FALSE)
+
+  evoFE::register_evaluator(
+    name = name,
+    train_func = make_train_fn(as.integer(stage)),
+    predict_func = predict_fn,
+    cleanup_func = cleanup_fn,
+    traits = traits
+  )
+
+  if (isTRUE(register_stages)) {
+    for (st in 1:5) {
+      st_name <- sprintf("%s_v0.%d", name, st)
+      if (st_name != name) {
+        evoFE::register_evaluator(
+          name = st_name,
+          train_func = make_train_fn(as.integer(st)),
+          predict_func = predict_fn,
+          cleanup_func = cleanup_fn,
+          traits = traits
+        )
+      }
+    }
+  }
+
+  if (isTRUE(register_tuners) && exists("make_tunable", envir = asNamespace("evoFE"), inherits = FALSE)) {
+    evoFE::make_tunable(
+      base_model_name = name,
+      param_ranges = list(
+        tree_lr      = list(type = "numeric", lower = 0.02, upper = 0.14, log = TRUE),
+        max_depth    = list(type = "integer", lower = 4L, upper = 10L),
+        max_leaves   = list(type = "integer", lower = 16L, upper = 128L),
+        n_rounds     = list(type = "integer", lower = 150L, upper = 800L),
+        lambda_level = list(type = "numeric", lower = 0.5, upper = 12.0, log = TRUE),
+        subsample    = list(type = "numeric", lower = 0.60, upper = 1.0)
+      ),
+      tuner_name = paste0(name, "_mbo")
+    )
+    evoFE::make_tunable(
+      base_model_name = name,
+      param_ranges = list(
+        tree_lr      = list(type = "numeric", lower = 0.015, upper = 0.15, log = TRUE),
+        max_depth    = list(type = "integer", lower = 3L, upper = 10L),
+        max_leaves   = list(type = "integer", lower = 12L, upper = 128L),
+        n_rounds     = list(type = "integer", lower = 150L, upper = 1000L),
+        lambda_level = list(type = "numeric", lower = 0.5, upper = 12.0, log = TRUE),
+        subsample    = list(type = "numeric", lower = 0.55, upper = 1.0),
+        colsample    = list(type = "numeric", lower = 0.50, upper = 1.0),
+        hidden_dim   = list(type = "discrete", values = c(48L, 64L, 96L, 128L)),
+        trunk_lr     = list(type = "numeric", lower = 1e-3, upper = 1e-2, log = TRUE)
+      ),
+      tuner_name = paste0(name, "_tabarena")
+    )
+  }
+
+  invisible(evoFE::list_evaluators())
+}

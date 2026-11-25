@@ -1,0 +1,716 @@
+#include "tabweave/c_api.h"
+#include "tabweave/tabweave_model.hpp"
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <limits>
+#include <random>
+#include <vector>
+
+namespace {
+
+void check_cond(bool ok, const char* msg) {
+  if (!ok) {
+    std::fprintf(stderr, "[FAIL] %s\n", msg);
+    std::exit(1);
+  }
+  std::printf("[PASS] %s\n", msg);
+}
+
+// Test 1: Pure XOR / Slope-Flip Regime Discovery
+// y = 2.0 * x1 * sign(x2) + 1.0 * x3 * sign(x4) + noise
+// Marginal E[y | x_k] == 0 for every feature!
+void run_test1_xor_regime() {
+  std::mt19937 rng(12345);
+  std::normal_distribution<double> norm(0.0, 1.0);
+  std::normal_distribution<double> eps(0.0, 0.25);
+
+  const int N_tr = 2000, N_te = 1000, D = 12;
+  std::vector<double> X_tr(N_tr * D), y_tr(N_tr);
+  std::vector<double> X_te(N_te * D), y_te(N_te);
+
+  auto gen = [&](int N, std::vector<double>& X, std::vector<double>& y) {
+    for (int i = 0; i < N; ++i) {
+      for (int j = 0; j < D; ++j) X[static_cast<size_t>(j) * N + i] = norm(rng);
+      double x1 = X[0 * N + i];
+      double x2 = X[1 * N + i];
+      double x3 = X[2 * N + i];
+      double x4 = X[3 * N + i];
+      double s2 = (x2 >= 0.0) ? 1.0 : -1.0;
+      double s4 = (x4 >= 0.0) ? 1.0 : -1.0;
+      y[i] = 2.0 * x1 * s2 + 1.0 * x3 * s4 + eps(rng);
+    }
+  };
+  gen(N_tr, X_tr, y_tr);
+  gen(N_te, X_te, y_te);
+
+  double rmse[6] = {};
+  double r2[6] = {};
+  for (int st = 1; st <= 5; ++st) {
+    tabweave::ModelConfig cfg;
+    cfg.task = tabweave::TaskType::Regression;
+    cfg.stage = static_cast<tabweave::AblationStage>(st);
+    cfg.n_threads = 4;
+    cfg.seed = 42;
+    tabweave::TabWeaveModel model;
+    model.fit(X_tr.data(), y_tr.data(), N_tr, D, cfg);
+    Eigen::MatrixXd preds = model.predict(X_te.data(), N_te, D);
+    rmse[st] = tabweave::math::compute_rmse(N_te, y_te.data(), preds.data());
+    r2[st] = tabweave::math::compute_r2(N_te, y_te.data(), preds.data());
+    std::printf("  Test1 (XOR Slope-Flip) v0.%d -> RMSE=%.4f, R2=%.4f\n", st, rmse[st], r2[st]);
+  }
+
+  check_cond(rmse[3] < rmse[2] - 0.10, "v0.3 SlopeTrees beats v0.2 PlainTrees on pure XOR slope-flip");
+  check_cond(r2[5] > 0.90, "v0.5 achieves R2 > 0.90 on pure XOR slope-flip");
+}
+
+// Test 2: Piecewise-Smooth Manifold + Native Missingness + 25 Noise Features
+void run_test2_piecewise_smooth_missing() {
+  std::mt19937 rng(777);
+  std::normal_distribution<double> norm(0.0, 1.0);
+  std::uniform_real_distribution<double> uni(0.0, 1.0);
+  std::normal_distribution<double> eps(0.0, 0.20);
+
+  const int N_tr = 2500, N_te = 1000, D = 30;
+  std::vector<double> X_tr(N_tr * D), y_tr(N_tr);
+  std::vector<double> X_te(N_te * D), y_te(N_te);
+
+  auto gen = [&](int N, std::vector<double>& X, std::vector<double>& y) {
+    for (int i = 0; i < N; ++i) {
+      for (int j = 0; j < D; ++j) X[static_cast<size_t>(j) * N + i] = norm(rng);
+      double x0 = X[0 * N + i];
+      double x1 = X[1 * N + i];
+      double x2 = X[2 * N + i];
+      double x3 = X[3 * N + i];
+      bool miss4 = (uni(rng) < 0.25);
+      double x4 = X[4 * N + i];
+      if (miss4) X[4 * N + i] = std::numeric_limits<double>::quiet_NaN();
+
+      double smooth = std::sin(2.0 * x0) + 0.7 * x1 * x1 - 0.8 * x2;
+      double regime = (x3 > 0.25) ? (1.8 * x0 - 1.2 * x1 + 2.0) : (-1.2 * x0 + 0.8 * x2 - 1.0);
+      double miss_eff = miss4 ? 2.5 : (0.4 * x4);
+      y[i] = smooth + regime + miss_eff + eps(rng);
+    }
+  };
+  gen(N_tr, X_tr, y_tr);
+  gen(N_te, X_te, y_te);
+
+  double rmse[6] = {};
+  double r2[6] = {};
+  for (int st = 1; st <= 5; ++st) {
+    tabweave::ModelConfig cfg;
+    cfg.task = tabweave::TaskType::Regression;
+    cfg.stage = static_cast<tabweave::AblationStage>(st);
+    cfg.n_threads = 4;
+    cfg.seed = 99;
+    tabweave::TabWeaveModel model;
+    model.fit(X_tr.data(), y_tr.data(), N_tr, D, cfg);
+    Eigen::MatrixXd preds = model.predict(X_te.data(), N_te, D);
+    rmse[st] = tabweave::math::compute_rmse(N_te, y_te.data(), preds.data());
+    r2[st] = tabweave::math::compute_r2(N_te, y_te.data(), preds.data());
+    std::printf("  Test2 (Piecewise-Smooth+NaN+Noise) v0.%d -> RMSE=%.4f, R2=%.4f\n", st, rmse[st], r2[st]);
+  }
+
+  check_cond(rmse[5] < rmse[1] * 0.55, "v0.5 strongly beats v0.1 on piecewise-smooth + missingness + 25 noise cols");
+  check_cond(rmse[5] <= rmse[2] + 0.02 && r2[5] > 0.93, "v0.5 achieves R2 > 0.93 and beats/matches v0.2");
+}
+
+// Test 3: Binary & Multiclass Calibration + C ABI Round-Trip + Determinism
+void run_test3_binary_multiclass_capi() {
+  std::mt19937 rng(2026);
+  std::normal_distribution<double> norm(0.0, 1.0);
+  std::uniform_real_distribution<double> uni(0.0, 1.0);
+
+  const int N_tr = 1000, N_te = 400, D = 10;
+  std::vector<double> X_tr(N_tr * D), y_tr(N_tr), X_te(N_te * D), y_te(N_te), p_true_te(N_te);
+  auto gen_bin = [&](int N, std::vector<double>& X, std::vector<double>& y, std::vector<double>* p_out) {
+    for (int i = 0; i < N; ++i) {
+      for (int j = 0; j < D; ++j) X[static_cast<size_t>(j) * N + i] = norm(rng);
+      double logit = 1.6 * X[0 * N + i] * ((X[1 * N + i] > 0.0) ? 1.0 : -1.0) +
+                     0.8 * std::sin(1.8 * X[2 * N + i]) - 0.5;
+      double p = 1.0 / (1.0 + std::exp(-logit));
+      if (p_out) (*p_out)[i] = p;
+      y[i] = (uni(rng) < p) ? 1.0 : 0.0;
+    }
+  };
+  gen_bin(N_tr, X_tr, y_tr, nullptr);
+  gen_bin(N_te, X_te, y_te, &p_true_te);
+  double bayes_auc = tabweave::math::compute_roc_auc(N_te, y_te.data(), p_true_te.data());
+  double bayes_ll = tabweave::math::compute_logloss(N_te, y_te.data(), p_true_te.data());
+
+  std::vector<double> p1(N_te), p2(N_te);
+  for (int st = 1; st <= 5; ++st) {
+    int rcs = tabweave_fit_predict(X_tr.data(), y_tr.data(), N_tr, D, X_te.data(), N_te,
+                                   1, st, 1, 2, 42, p1.data());
+    check_cond(rcs == 0, "C ABI binary fit_predict stage returns 0");
+    double auc_s = tabweave::math::compute_roc_auc(N_te, y_te.data(), p1.data());
+    double ll_s = tabweave::math::compute_logloss(N_te, y_te.data(), p1.data());
+    std::printf("  Test3a (Binary C ABI) v0.%d -> AUC=%.4f, LogLoss=%.4f\n", st, auc_s, ll_s);
+  }
+  int rc1 = tabweave_fit_predict(X_tr.data(), y_tr.data(), N_tr, D, X_te.data(), N_te,
+                                 1, 5, 1, 2, 42, p1.data());
+  int rc2 = tabweave_fit_predict(X_tr.data(), y_tr.data(), N_tr, D, X_te.data(), N_te,
+                                 1, 5, 1, 2, 42, p2.data());
+  check_cond(rc1 == 0 && rc2 == 0, "C ABI binary fit_predict returns 0");
+
+  double max_diff = 0.0;
+  for (int i = 0; i < N_te; ++i) max_diff = std::max(max_diff, std::abs(p1[i] - p2[i]));
+  check_cond(max_diff < 1e-12, "Binary predictions are deterministic for fixed seed");
+
+  double auc = tabweave::math::compute_roc_auc(N_te, y_te.data(), p1.data());
+  double ll = tabweave::math::compute_logloss(N_te, y_te.data(), p1.data());
+  std::printf("  Test3a (Binary C ABI) -> AUC=%.4f (Bayes=%.4f), LogLoss=%.4f (Bayes=%.4f)\n",
+              auc, bayes_auc, ll, bayes_ll);
+  check_cond(auc >= bayes_auc - 0.045 && ll < 0.56, "Binary AUC within 0.045 of Bayes optimal and LogLoss < 0.56");
+
+  // Multiclass task (3 classes)
+  const int C = 3;
+  std::vector<double> ym_tr(N_tr), ym_te(N_te);
+  auto gen_mc = [&](int N, const std::vector<double>& X, std::vector<double>& y) {
+    for (int i = 0; i < N; ++i) {
+      double x0 = X[0 * N + i], x1 = X[1 * N + i], x2 = X[2 * N + i];
+      double s0 = x0 + 0.5 * x1 * x1;
+      double s1 = -0.8 * x0 + 1.2 * x2;
+      double s2 = 0.9 * ((x1 > 0.0) ? x2 : -x2);
+      int cls = 0;
+      if (s1 > s0 && s1 >= s2) cls = 1;
+      else if (s2 > s0 && s2 > s1) cls = 2;
+      y[i] = static_cast<double>(cls);
+    }
+  };
+  gen_mc(N_tr, X_tr, ym_tr);
+  gen_mc(N_te, X_te, ym_te);
+
+  std::vector<double> probs(N_te * C);
+  int rcm = tabweave_fit_predict(X_tr.data(), ym_tr.data(), N_tr, D, X_te.data(), N_te,
+                                 2, 5, C, 2, 42, probs.data());
+  check_cond(rcm == 0, "C ABI multiclass fit_predict returns 0");
+
+  double max_prob_err = 0.0;
+  for (int i = 0; i < N_te; ++i) {
+    double s = 0.0;
+    for (int c = 0; c < C; ++c) {
+      double pv = probs[static_cast<size_t>(c) * N_te + i];
+      if (!std::isfinite(pv) || pv < 0.0 || pv > 1.0) max_prob_err = 1.0;
+      s += pv;
+    }
+    max_prob_err = std::max(max_prob_err, std::abs(s - 1.0));
+  }
+  double mc_acc = tabweave::math::compute_accuracy(N_te, C, ym_te.data(), probs.data());
+  double mc_ll = tabweave::math::compute_multiclass_logloss(N_te, C, ym_te.data(), probs.data());
+  std::printf("  Test3b (Multiclass C ABI) -> Acc=%.4f, MultiLogLoss=%.4f\n", mc_acc, mc_ll);
+  check_cond(max_prob_err < 1e-6, "Multiclass predicted probabilities sum to 1.0");
+  check_cond(mc_acc > 0.80 && mc_ll < 0.55, "Multiclass Accuracy > 0.80 and LogLoss < 0.55");
+}
+
+// Test 4: Standalone TS-Refinement Recovery, Model Calibration & Thread Determinism
+void run_test4_ts_refinement_and_determinism() {
+  std::mt19937 rng(314159);
+  std::normal_distribution<double> norm(0.0, 1.2);
+  std::uniform_real_distribution<double> uni(0.0, 1.0);
+
+  // 4a. Binary miscalibrated logits (true scale is 1.0, feed 3.0 * logit -> beta* ~ 1/3)
+  const int N = 2000;
+  std::vector<double> eta_overconf(N), y_bin(N);
+  for (int i = 0; i < N; ++i) {
+    double z_true = norm(rng);
+    double p = 1.0 / (1.0 + std::exp(-z_true));
+    y_bin[i] = (uni(rng) < p) ? 1.0 : 0.0;
+    eta_overconf[i] = 3.0 * z_true;
+  }
+  double beta_bin = 1.0;
+  double raw_bin_ll = tabweave::math::compute_task_loss_from_eta(
+      tabweave::TaskType::Binary, N, 1, eta_overconf.data(), y_bin.data());
+  double ts_bin_ll = tabweave::math::compute_ts_refinement(
+      tabweave::TaskType::Binary, N, 1, eta_overconf.data(), y_bin.data(), 1.0, &beta_bin);
+  std::printf("  Test4a (Binary TS-Refinement) -> beta*=%.4f (expected ~0.33), raw=%.4f -> TS=%.4f\n",
+              beta_bin, raw_bin_ll, ts_bin_ll);
+  check_cond(std::abs(beta_bin - 0.333) < 0.08, "Binary TS-Refinement recovers inverse overconfidence scale ~1/3");
+  check_cond(ts_bin_ll < raw_bin_ll - 0.15, "Binary TS-Refinement strongly reduces miscalibrated LogLoss");
+
+  // 4b. Multiclass miscalibrated logits (C = 4, feed 0.25 * logit -> beta* ~ 4.0)
+  const int C = 4;
+  std::vector<double> eta_underconf(static_cast<size_t>(N) * C), y_mc(N);
+  for (int i = 0; i < N; ++i) {
+    double z_true[C];
+    double max_z = -1e9;
+    for (int c = 0; c < C; ++c) {
+      z_true[c] = norm(rng);
+      if (z_true[c] > max_z) max_z = z_true[c];
+    }
+    double se = 0.0, probs[C];
+    for (int c = 0; c < C; ++c) {
+      probs[c] = std::exp(z_true[c] - max_z);
+      se += probs[c];
+    }
+    double r = uni(rng) * se, cum = 0.0;
+    int cls = C - 1;
+    for (int c = 0; c < C; ++c) {
+      cum += probs[c];
+      if (r <= cum) { cls = c; break; }
+    }
+    y_mc[i] = static_cast<double>(cls);
+    for (int c = 0; c < C; ++c) {
+      eta_underconf[static_cast<size_t>(c) * N + i] = 0.25 * z_true[c];
+    }
+  }
+  double beta_mc = 1.0;
+  double raw_mc_ll = tabweave::math::compute_task_loss_from_eta(
+      tabweave::TaskType::Multiclass, N, C, eta_underconf.data(), y_mc.data());
+  double ts_mc_ll = tabweave::math::compute_ts_refinement(
+      tabweave::TaskType::Multiclass, N, C, eta_underconf.data(), y_mc.data(), 1.0, &beta_mc);
+  std::printf("  Test4b (Multiclass TS-Refinement) -> beta*=%.4f (expected ~4.0), raw=%.4f -> TS=%.4f\n",
+              beta_mc, raw_mc_ll, ts_mc_ll);
+  check_cond(beta_mc > 3.2 && beta_mc < 5.0, "Multiclass TS-Refinement recovers inverse underconfidence scale ~4.0");
+  check_cond(ts_mc_ll < raw_mc_ll - 0.15, "Multiclass TS-Refinement strongly reduces underconfident MultiLogLoss");
+
+  // 4c. Full TabWeaveModel TS-Refinement + Thread Determinism (threads=1 vs threads=8)
+  const int N_tr = 1200, N_te = 400, D = 8;
+  std::vector<double> X_tr(N_tr * D), y_tr(N_tr), X_te(N_te * D), y_te(N_te);
+  std::normal_distribution<double> n0(0.0, 1.0);
+  auto gen_d = [&](int n_rows, std::vector<double>& X, std::vector<double>& y) {
+    for (int i = 0; i < n_rows; ++i) {
+      for (int j = 0; j < D; ++j) X[static_cast<size_t>(j) * n_rows + i] = n0(rng);
+      double logit = 1.4 * X[0 * n_rows + i] - 1.1 * X[1 * n_rows + i] * X[2 * n_rows + i];
+      double p = 1.0 / (1.0 + std::exp(-logit));
+      y[i] = (uni(rng) < p) ? 1.0 : 0.0;
+    }
+  };
+  gen_d(N_tr, X_tr, y_tr);
+  gen_d(N_te, X_te, y_te);
+
+  std::vector<double> p_t1(N_te), p_t8(N_te);
+  tabweave_handle h1 = tabweave_create(1, 5, 1, 1, 77);
+  check_cond(h1 != nullptr, "Test4c handle h1 created");
+  check_cond(tabweave_set_metric(h1, 1) == 0, "Test4c set_metric h1 returns 0");
+  check_cond(tabweave_fit(h1, X_tr.data(), y_tr.data(), N_tr, D) == 0, "Test4c fit h1 returns 0");
+  check_cond(tabweave_predict(h1, X_te.data(), N_te, D, p_t1.data()) == 0, "Test4c predict h1 returns 0");
+  double ts1 = tabweave_temp_scale(h1);
+  tabweave_destroy(h1);
+
+  tabweave_handle h8 = tabweave_create(1, 5, 1, 8, 77);
+  check_cond(h8 != nullptr, "Test4c handle h8 created");
+  check_cond(tabweave_set_metric(h8, 1) == 0, "Test4c set_metric h8 returns 0");
+  check_cond(tabweave_fit(h8, X_tr.data(), y_tr.data(), N_tr, D) == 0, "Test4c fit h8 returns 0");
+  check_cond(tabweave_predict(h8, X_te.data(), N_te, D, p_t8.data()) == 0, "Test4c predict h8 returns 0");
+  double ts8 = tabweave_temp_scale(h8);
+  tabweave_destroy(h8);
+
+  double max_diff = 0.0;
+  for (int i = 0; i < N_te; ++i) max_diff = std::max(max_diff, std::abs(p_t1[i] - p_t8[i]));
+  double auc_t = tabweave::math::compute_roc_auc(N_te, y_te.data(), p_t8.data());
+  double ll_t = tabweave::math::compute_logloss(N_te, y_te.data(), p_t8.data());
+  std::printf("  Test4c (TS Model & Determinism) -> temp_scale=%.4f (t8=%.4f), AUC=%.4f, LogLoss=%.4f, |t1-t8|=%.3e\n",
+              ts1, ts8, auc_t, ll_t, max_diff);
+  check_cond(auc_t > 0.75 && ll_t < 0.62, "Test4c achieves strong binary AUC and LogLoss");
+  check_cond(std::isfinite(ts1) && ts1 > 0.0 && max_diff == 0.0,
+             "TS-calibrated binary predictions are bitwise identical across 1 vs 8 threads");
+}
+
+// Test 5: Discrete Target Statistics + Tree-Query Attention + Context-Gated FinalBlend + Determinism
+void run_test5_attention_discrete_and_gating() {
+  std::mt19937 rng(98765);
+  std::normal_distribution<double> norm(0.0, 1.0);
+  std::normal_distribution<double> eps(0.0, 0.25);
+
+  // 6 non-monotonic discrete category levels + regime smooth signal + noise cols
+  const double cat_eff[6] = {3.2, -2.5, 1.4, -3.1, 2.6, -1.6};
+  const int N_tr = 1500, N_te = 500, D = 10;
+  std::vector<double> X_tr(N_tr * D), y_tr(N_tr), X_te(N_te * D), y_te(N_te);
+  auto gen = [&](int N, std::vector<double>& X, std::vector<double>& y) {
+    for (int i = 0; i < N; ++i) {
+      int lvl = (i * 7 + static_cast<int>(std::abs(norm(rng)) * 10.0)) % 6;
+      X[0 * N + i] = static_cast<double>(lvl);
+      for (int j = 1; j < D; ++j) X[static_cast<size_t>(j) * N + i] = norm(rng);
+      double x1 = X[1 * N + i], x2 = X[2 * N + i], x3 = X[3 * N + i];
+      double smooth_part = std::sin(1.7 * x1) + ((x2 > 0.0) ? (1.2 * x3) : (-0.9 * x3));
+      y[i] = cat_eff[lvl] + smooth_part + eps(rng);
+    }
+  };
+  gen(N_tr, X_tr, y_tr);
+  gen(N_te, X_te, y_te);
+
+  tabweave::ModelConfig cfg1, cfg8;
+  cfg1.task = tabweave::TaskType::Regression;
+  cfg1.stage = tabweave::AblationStage::Stage5_FullBlend;
+  cfg1.n_threads = 1;
+  cfg1.seed = 2027;
+  cfg8 = cfg1;
+  cfg8.n_threads = 8;
+
+  tabweave::TabWeaveModel m1, m8;
+  m1.fit(X_tr.data(), y_tr.data(), N_tr, D, cfg1);
+  m8.fit(X_tr.data(), y_tr.data(), N_tr, D, cfg8);
+
+  Eigen::MatrixXd p1 = m1.predict(X_te.data(), N_te, D);
+  Eigen::MatrixXd p8 = m8.predict(X_te.data(), N_te, D);
+  double max_diff = (p1 - p8).cwiseAbs().maxCoeff();
+  double rmse = tabweave::math::compute_rmse(N_te, y_te.data(), p8.data());
+  double r2 = tabweave::math::compute_r2(N_te, y_te.data(), p8.data());
+  std::printf("  Test5 (DiscreteTE + Attention + Gate) -> te_cols=%d, RMSE=%.4f, R2=%.4f, gate=%+.3f, |t1-t8|=%.3e\n",
+              m8.anchor.disc_te.n_te_cols, rmse, r2, m8.cons_w_gate, max_diff);
+
+  check_cond(m8.anchor.disc_te.n_te_cols >= 1, "Out-of-fold DiscreteTargetEncoder activates on multi-level discrete feature");
+  check_cond(r2 > 0.96 && rmse < 0.50, "Full model achieves R2 > 0.96 on non-monotonic categorical + regime task");
+  check_cond(max_diff == 0.0, "Predictions with DiscreteTE + Pathway Attention + Gate are bitwise identical across 1 vs 8 threads");
+}
+
+// Test 6: Large-Table (N=50,000) Thread Determinism + High-Cardinality Integer Target Encoding
+void run_test6_large_determinism_and_hi_card() {
+  // 6a. N=50,000 binary table exercising N >= 40,000 slice-parallel ResidualMLP,
+  //     blocked loss/TS reductions, and Phase 2 parallel tree row scoring.
+  {
+    std::mt19937 rng(50000);
+    std::normal_distribution<double> norm(0.0, 1.0);
+    std::uniform_real_distribution<double> uni(0.0, 1.0);
+
+    const int N_tr = 50000, N_te = 2000, D = 20;
+    std::vector<double> X_tr(static_cast<size_t>(N_tr) * D), y_tr(N_tr);
+    std::vector<double> X_te(static_cast<size_t>(N_te) * D), y_te(N_te), p_true_te(N_te);
+    auto gen_big = [&](int N, std::vector<double>& X, std::vector<double>& y, std::vector<double>* p_out) {
+      for (int i = 0; i < N; ++i) {
+        for (int j = 0; j < D; ++j) X[static_cast<size_t>(j) * N + i] = norm(rng);
+        double x0 = X[0 * N + i], x1 = X[1 * N + i], x2 = X[2 * N + i], x3 = X[3 * N + i];
+        double logit = 1.5 * x0 * ((x1 > 0.0) ? 1.0 : -1.0) + 0.9 * std::sin(2.0 * x2) + 0.7 * x3 * x3 - 0.4;
+        double p = 1.0 / (1.0 + std::exp(-logit));
+        if (p_out) (*p_out)[i] = p;
+        y[i] = (uni(rng) < p) ? 1.0 : 0.0;
+      }
+    };
+    gen_big(N_tr, X_tr, y_tr, nullptr);
+    gen_big(N_te, X_te, y_te, &p_true_te);
+    double bayes_auc = tabweave::math::compute_roc_auc(N_te, y_te.data(), p_true_te.data());
+    double bayes_ll = tabweave::math::compute_logloss(N_te, y_te.data(), p_true_te.data());
+
+    std::vector<double> p1(N_te), p8(N_te);
+    int rc_t1 = tabweave_fit_predict(X_tr.data(), y_tr.data(), N_tr, D, X_te.data(), N_te,
+                                     1, 5, 1, 1, 123, p1.data());
+    int rc_t8 = tabweave_fit_predict(X_tr.data(), y_tr.data(), N_tr, D, X_te.data(), N_te,
+                                     1, 5, 1, 8, 123, p8.data());
+    check_cond(rc_t1 == 0 && rc_t8 == 0, "Test6a C ABI fit_predict returns 0");
+
+    double max_diff = 0.0;
+    for (int i = 0; i < N_te; ++i) max_diff = std::max(max_diff, std::abs(p1[i] - p8[i]));
+    double auc = tabweave::math::compute_roc_auc(N_te, y_te.data(), p8.data());
+    double ll = tabweave::math::compute_logloss(N_te, y_te.data(), p8.data());
+    std::printf("  Test6a (N=50k Large-Table 1v8) -> AUC=%.4f (Bayes=%.4f), LogLoss=%.4f (Bayes=%.4f), |t1-t8|=%.3e\n",
+                auc, bayes_auc, ll, bayes_ll, max_diff);
+    check_cond(auc >= bayes_auc - 0.015 && ll <= bayes_ll + 0.025,
+               "50k-row binary task is within 0.015 AUC and 0.025 LogLoss of Bayes optimal");
+    check_cond(max_diff == 0.0, "50k-row slice-parallel MLP + parallel scoring is bitwise identical (1 vs 8 threads)");
+  }
+
+  // 6b. 120-level non-monotonic integer category + unseen test levels
+  {
+    std::mt19937 rng(4000);
+    std::normal_distribution<double> norm(0.0, 1.0);
+    std::normal_distribution<double> eps(0.0, 0.25);
+
+    std::vector<double> cat_eff(120, 0.0);
+    for (int k = 0; k < 120; ++k) {
+      cat_eff[k] = 2.8 * std::sin(2.1 * k + 0.4) + 1.2 * std::cos(3.7 * k);
+    }
+
+    const int N_tr = 4000, N_te = 800, D = 12;
+    std::vector<double> X_tr(static_cast<size_t>(N_tr) * D), y_tr(N_tr);
+    std::vector<double> X_te(static_cast<size_t>(N_te) * D), y_te(N_te);
+    for (int i = 0; i < N_tr; ++i) {
+      int lvl = (i * 37 + 13) % 120;
+      X_tr[0 * N_tr + i] = static_cast<double>(lvl);
+      for (int j = 1; j < D; ++j) X_tr[static_cast<size_t>(j) * N_tr + i] = norm(rng);
+      double x1 = X_tr[1 * N_tr + i], x2 = X_tr[2 * N_tr + i];
+      y_tr[i] = cat_eff[lvl] + std::sin(1.8 * x1) + 0.6 * x2 * x2 + eps(rng);
+    }
+    std::vector<int> seen_idx;
+    for (int i = 0; i < N_te; ++i) {
+      bool unseen = (i % 20 == 0);
+      int lvl = unseen ? (120 + (i / 20) % 5) : ((i * 29 + 7) % 120);
+      X_te[0 * N_te + i] = static_cast<double>(lvl);
+      for (int j = 1; j < D; ++j) X_te[static_cast<size_t>(j) * N_te + i] = norm(rng);
+      double x1 = X_te[1 * N_te + i], x2 = X_te[2 * N_te + i];
+      double eff = unseen ? 0.0 : cat_eff[lvl];
+      y_te[i] = eff + std::sin(1.8 * x1) + 0.6 * x2 * x2 + eps(rng);
+      if (!unseen) seen_idx.push_back(i);
+    }
+
+    tabweave::ModelConfig cfg;
+    cfg.task = tabweave::TaskType::Regression;
+    cfg.stage = tabweave::AblationStage::Stage5_FullBlend;
+    cfg.n_threads = 4;
+    cfg.seed = 4001;
+    tabweave::TabWeaveModel model;
+    model.fit(X_tr.data(), y_tr.data(), N_tr, D, cfg);
+    Eigen::MatrixXd preds = model.predict(X_te.data(), N_te, D);
+
+    bool all_finite = true;
+    for (int i = 0; i < N_te; ++i) {
+      if (!std::isfinite(preds(i, 0))) all_finite = false;
+    }
+    std::vector<double> ys, ps;
+    ys.reserve(seen_idx.size());
+    ps.reserve(seen_idx.size());
+    for (int i : seen_idx) {
+      ys.push_back(y_te[i]);
+      ps.push_back(preds(i, 0));
+    }
+    double r2_seen = tabweave::math::compute_r2(static_cast<int>(ys.size()), ys.data(), ps.data());
+    double rmse_seen = tabweave::math::compute_rmse(static_cast<int>(ys.size()), ys.data(), ps.data());
+    std::printf("  Test6b (120-Level Category) -> te_cols=%d, seen R2=%.4f, seen RMSE=%.4f, all_finite=%d\n",
+                model.anchor.disc_te.n_te_cols, r2_seen, rmse_seen, all_finite ? 1 : 0);
+    check_cond(all_finite, "High-cardinality integer test predictions (incl. unseen levels) are finite");
+    check_cond(model.anchor.disc_te.n_te_cols >= 1, "DiscreteTargetEncoder captures 120-level integer column");
+    check_cond(r2_seen > 0.85, "v0.5 achieves R2 > 0.85 on 120-level non-monotonic categorical regression");
+  }
+}
+
+void run_test7_fisher_cat_and_imbalanced_large_det() {
+  std::printf("\n[Test 7] Fisher Categorical Subset Splits & Uncapped Large Imbalanced Determinism...\n");
+  // Test 7a: Non-contiguous alternating 12-level categorical subsets interacting with x1
+  {
+    std::mt19937 rng(7001);
+    std::normal_distribution<double> norm(0.0, 1.0);
+    std::uniform_real_distribution<double> uni(0.0, 1.0);
+
+    const int N_tr = 3000, N_te = 800, D = 8;
+    std::vector<double> X_tr(static_cast<size_t>(N_tr) * D), y_tr(N_tr);
+    std::vector<double> X_te(static_cast<size_t>(N_te) * D), y_te(N_te);
+
+    auto gen = [&](int N, std::vector<double>& X, std::vector<double>& y) {
+      for (int i = 0; i < N; ++i) {
+        int cat = static_cast<int>((i * 11 + 5) % 12);
+        X[0 * N + i] = static_cast<double>(cat);
+        for (int j = 1; j < D; ++j) X[static_cast<size_t>(j) * N + i] = norm(rng);
+        double x1 = X[1 * N + i];
+        double x2 = X[2 * N + i];
+        double sign_grp = ((cat & 1) == 0) ? 1.0 : -1.0;
+        double logit = 3.2 * sign_grp * (x1 >= 0.0 ? 1.0 : -1.0) + 1.8 * sign_grp + 0.6 * x2;
+        double p = 1.0 / (1.0 + std::exp(-logit));
+        y[i] = (uni(rng) < p) ? 1.0 : 0.0;
+      }
+    };
+    gen(N_tr, X_tr, y_tr);
+    gen(N_te, X_te, y_te);
+
+    auto fit_eval = [&](int nt, Eigen::MatrixXd& out_preds, double& out_imp0) {
+      tabweave::ModelConfig cfg;
+      cfg.task = tabweave::TaskType::Binary;
+      cfg.stage = tabweave::AblationStage::Stage3_SlopeTrees;
+      cfg.n_threads = nt;
+      cfg.seed = 7007;
+      tabweave::TabWeaveModel model;
+      model.fit(X_tr.data(), y_tr.data(), N_tr, D, cfg);
+      out_preds = model.predict(X_te.data(), N_te, D);
+      auto imp = model.feature_importances();
+      out_imp0 = imp.empty() ? 0.0 : imp[0];
+    };
+
+    Eigen::MatrixXd p1, p8;
+    double imp0_1 = 0.0, imp0_8 = 0.0;
+    fit_eval(1, p1, imp0_1);
+    fit_eval(8, p8, imp0_8);
+
+    double auc = tabweave::math::compute_roc_auc(N_te, y_te.data(), p8.data());
+    double max_diff = 0.0;
+    for (int i = 0; i < N_te; ++i) {
+      max_diff = std::max(max_diff, std::abs(p1(i, 0) - p8(i, 0)));
+    }
+    std::printf("  Test7a (Fisher Cat Binary) -> AUC=%.4f, imp[0]=%.4f, |t1-t8|=%.3e\n", auc, imp0_8, max_diff);
+    check_cond(auc > 0.93, "SlopeTrees Fisher categorical subset splits achieve AUC > 0.93");
+    check_cond(imp0_8 > 0.05, "Categorical split gains flow into feature_importances[0]");
+    check_cond(max_diff == 0.0, "Fisher categorical binary trees deterministic between 1 and 8 threads");
+  }
+
+  // Test 7b: Uncapped Large-N Imbalanced Binary (~1.8% positive) -> triggers within-tree OMP & kHistBlock
+  {
+    std::mt19937 rng(7020);
+    std::normal_distribution<double> norm(0.0, 1.0);
+    std::uniform_real_distribution<double> uni(0.0, 1.0);
+
+    const int N_tr = 66000, N_te = 2000, D = 12;
+    std::vector<double> X_tr(static_cast<size_t>(N_tr) * D), y_tr(N_tr);
+    std::vector<double> X_te(static_cast<size_t>(N_te) * D), y_te(N_te);
+
+    auto gen = [&](int N, std::vector<double>& X, std::vector<double>& y) {
+      for (int i = 0; i < N; ++i) {
+        int cat = static_cast<int>((i * 13 + 3) % 10);
+        X[0 * N + i] = static_cast<double>(cat);
+        for (int j = 1; j < D; ++j) X[static_cast<size_t>(j) * N + i] = norm(rng);
+        double x1 = X[1 * N + i];
+        double x2 = X[2 * N + i];
+        double cat_boost = ((cat == 1 || cat == 4 || cat == 7) ? 1.5 : -0.6);
+        double logit = -5.2 + 1.9 * x1 + 1.1 * std::max(0.0, x2) + cat_boost;
+        double p = 1.0 / (1.0 + std::exp(-logit));
+        y[i] = (uni(rng) < p) ? 1.0 : 0.0;
+      }
+    };
+    gen(N_tr, X_tr, y_tr);
+    gen(N_te, X_te, y_te);
+
+    auto fit_large = [&](int nt) {
+      tabweave::ModelConfig cfg;
+      cfg.task = tabweave::TaskType::Binary;
+      cfg.stage = tabweave::AblationStage::Stage5_FullBlend;
+      cfg.n_threads = nt;
+      cfg.seed = 7099;
+      cfg.n_rounds = 20;
+      tabweave::TabWeaveModel model;
+      model.fit(X_tr.data(), y_tr.data(), N_tr, D, cfg);
+      return model.predict(X_te.data(), N_te, D);
+    };
+
+    Eigen::MatrixXd p1 = fit_large(1);
+    Eigen::MatrixXd p8 = fit_large(8);
+    bool all_finite = true;
+    double max_diff = 0.0;
+    for (int i = 0; i < N_te; ++i) {
+      if (!std::isfinite(p1(i, 0)) || !std::isfinite(p8(i, 0))) all_finite = false;
+      max_diff = std::max(max_diff, std::abs(p1(i, 0) - p8(i, 0)));
+    }
+    double pos_rate = 0.0;
+    for (int i = 0; i < N_tr; ++i) pos_rate += y_tr[i];
+    pos_rate /= static_cast<double>(N_tr);
+    double auc = tabweave::math::compute_roc_auc(N_te, y_te.data(), p8.data());
+    std::printf("  Test7b (66k Imbalanced pos=%.3f) -> AUC=%.4f, |t1-t8|=%.3e\n", pos_rate, auc, max_diff);
+    check_cond(all_finite, "Large imbalanced predictions are all finite");
+    check_cond(auc > 0.85, "Uncapped v0.5 achieves AUC > 0.85 on ~1.8% imbalanced binary table");
+    check_cond(max_diff == 0.0, "66k uncapped imbalanced binary v0.5 exact determinism (|t1-t8| == 0.0)");
+  }
+
+  // Test 7c: ResidualMLP activation on multi-feature smooth radial + regime residual & 1v8 determinism
+  {
+    std::mt19937 rng(7077);
+    std::normal_distribution<double> norm(0.0, 1.0);
+    std::normal_distribution<double> eps(0.0, 0.20);
+
+    const int N_tr = 2400, N_te = 800, D = 12;
+    std::vector<double> X_tr(static_cast<size_t>(N_tr) * D), y_tr(N_tr);
+    std::vector<double> X_te(static_cast<size_t>(N_te) * D), y_te(N_te);
+    auto gen = [&](int N, std::vector<double>& X, std::vector<double>& y) {
+      for (int i = 0; i < N; ++i) {
+        for (int j = 0; j < D; ++j) X[static_cast<size_t>(j) * N + i] = norm(rng);
+        double x0 = X[0 * N + i], x1 = X[1 * N + i], x2 = X[2 * N + i];
+        double x3 = X[3 * N + i], x4 = X[4 * N + i];
+        y[i] = 1.5 * ((x0 > 0.0) ? x1 : -x1) +
+               1.4 * std::sin(1.3 * (x1 + x2 - x3)) +
+               0.8 * std::cos(std::hypot(x2, x4) * 1.8) +
+               eps(rng);
+      }
+    };
+    gen(N_tr, X_tr, y_tr);
+    gen(N_te, X_te, y_te);
+
+    tabweave::ModelConfig cfg3;
+    cfg3.task = tabweave::TaskType::Regression;
+    cfg3.stage = tabweave::AblationStage::Stage3_SlopeTrees;
+    cfg3.n_threads = 8;
+    cfg3.seed = 777;
+    tabweave::TabWeaveModel m3;
+    m3.fit(X_tr.data(), y_tr.data(), N_tr, D, cfg3);
+    Eigen::MatrixXd p3 = m3.predict(X_te.data(), N_te, D);
+    double rmse_s3 = tabweave::math::compute_rmse(N_te, y_te.data(), p3.data());
+
+    tabweave::ModelConfig cfg4 = cfg3;
+    cfg4.stage = tabweave::AblationStage::Stage4_ResidualMLP;
+    cfg4.n_threads = 1;
+    tabweave::TabWeaveModel m4_t1;
+    m4_t1.fit(X_tr.data(), y_tr.data(), N_tr, D, cfg4);
+    Eigen::MatrixXd p4_t1 = m4_t1.predict(X_te.data(), N_te, D);
+
+    cfg4.n_threads = 8;
+    tabweave::TabWeaveModel m4_t8;
+    m4_t8.fit(X_tr.data(), y_tr.data(), N_tr, D, cfg4);
+    Eigen::MatrixXd p4_t8 = m4_t8.predict(X_te.data(), N_te, D);
+
+    double rmse_s4 = tabweave::math::compute_rmse(N_te, y_te.data(), p4_t8.data());
+    double max_diff = (p4_t1 - p4_t8).cwiseAbs().maxCoeff();
+    std::printf("  Test7c (ResidualMLP Activation) -> v0.3 RMSE=%.4f, v0.4 RMSE=%.4f (active=%d, ep=%d), |t1-t8|=%.3e\n",
+                rmse_s3, rmse_s4, m4_t8.trunk.active_model ? 1 : 0, m4_t8.trunk_best_epoch, max_diff);
+    check_cond(m4_t8.trunk.active_model && m4_t8.trunk_best_epoch > 0,
+               "ResidualMLP activates cleanly on multi-feature smooth+regime residual");
+    check_cond(rmse_s4 < rmse_s3 - 0.01 && rmse_s4 < 0.665,
+               "v0.4 ResidualMLP meaningfully improves over v0.3 SlopeTrees");
+    check_cond(max_diff == 0.0, "Stage4 ResidualMLP predictions are bitwise identical across 1 vs 8 threads");
+  }
+}
+
+void run_test8_capi_safety_and_edge_cases() {
+  std::printf("\n[Test 8] C ABI Contract Safety, Edge Cases & >64-Class Multiclass...\n");
+
+  // 8a. Invalid create/params & predict/importances before fit
+  check_cond(tabweave_create(-1, 5, 1, 2, 42) == nullptr, "tabweave_create rejects invalid task_type");
+  check_cond(tabweave_create(0, 0, 1, 2, 42) == nullptr, "tabweave_create rejects invalid stage 0");
+  check_cond(tabweave_create(2, 5, 1, 2, 42) == nullptr, "tabweave_create rejects multiclass num_classes < 2");
+
+  tabweave_handle h = tabweave_create(2, 5, 68, 2, 42);
+  check_cond(h != nullptr && tabweave_out_dim(h) == 68, "tabweave_create & out_dim valid for 68 classes");
+  check_cond(tabweave_set_params(h, -1, -1, -1, std::numeric_limits<double>::infinity(), -1, -1, -1, -1, -1, -1) == -1,
+             "tabweave_set_params rejects +Inf parameter");
+  check_cond(tabweave_set_threads(h, 0) == -1, "tabweave_set_threads rejects n_threads <= 0");
+
+  double dummy_X[6] = {1.0, 2.0, 3.0, 4.0, 5.0, 6.0};
+  double dummy_out[200] = {0.0};
+  check_cond(tabweave_predict(h, dummy_X, 2, 3, dummy_out) == -1, "tabweave_predict before fit returns -1");
+  check_cond(tabweave_importances(h, dummy_out, 3) == -1, "tabweave_importances before fit returns -1");
+
+  // 8b. NaN target rejection & 68-class fit + predict + d_cols mismatch + n_test=0
+  std::vector<double> X68(204 * 4, 0.0), y68(204, 0.0);
+  for (int i = 0; i < 204; ++i) {
+    int c = i % 68;
+    y68[i] = static_cast<double>(c);
+    X68[0 * 204 + i] = std::cos(0.25 * c);
+    X68[1 * 204 + i] = std::sin(0.25 * c);
+    X68[2 * 204 + i] = static_cast<double>(c % 7);
+    X68[3 * 204 + i] = (i % 5 == 0) ? std::numeric_limits<double>::quiet_NaN() : 1.0;
+  }
+  double bad_y[2] = {1.0, std::numeric_limits<double>::quiet_NaN()};
+  tabweave_handle hb = tabweave_create(0, 5, 1, 2, 42);
+  check_cond(tabweave_fit(hb, dummy_X, bad_y, 2, 3) == -1, "tabweave_fit rejects NaN y_train");
+  tabweave_destroy(hb);
+
+#ifdef _OPENMP
+  int prev_omp = omp_get_max_threads();
+#endif
+  check_cond(tabweave_set_threads(h, 2) == 0, "tabweave_set_threads accepts 2");
+  check_cond(tabweave_fit(h, X68.data(), y68.data(), 204, 4) == 0, "68-class multiclass fit completes cleanly (no stack overflow)");
+  std::vector<double> p68(10 * 68, -1.0);
+  check_cond(tabweave_predict(h, X68.data(), 10, 3, p68.data()) == -1, "tabweave_predict rejects mismatched d_cols");
+  check_cond(tabweave_predict(h, X68.data(), 0, 4, p68.data()) == 0, "tabweave_predict handles n_test == 0");
+  check_cond(tabweave_predict(h, X68.data(), 10, 4, p68.data()) == 0, "68-class multiclass predict succeeds");
+#ifdef _OPENMP
+  check_cond(omp_get_max_threads() == prev_omp, "TabWeave fit/predict restores host OpenMP max threads");
+#endif
+  double imp68[4] = {0.0};
+  check_cond(tabweave_importances(h, imp68, 3) == -1, "tabweave_importances rejects mismatched d_cols");
+  check_cond(tabweave_importances(h, imp68, 4) == 0, "tabweave_importances succeeds for 4 features");
+  tabweave_destroy(h);
+
+  // 8c. Small N (1, 5, 10, 35) & D=1 & {const, NaN} & zero-inflated column
+  for (int ns : {1, 5, 10, 35}) {
+    std::vector<double> Xs(ns, 1.0), ys(ns, 0.0), pout(2);
+    for (int i = 0; i < ns; ++i) {
+      Xs[i] = (i % 3 == 0) ? std::numeric_limits<double>::quiet_NaN() : 1.0;
+      ys[i] = static_cast<double>(i % 2);
+    }
+    double Xte_s[2] = {1.0, std::numeric_limits<double>::quiet_NaN()};
+    int rc_bin = tabweave_fit_predict(Xs.data(), ys.data(), ns, 1, Xte_s, 2, 1, 5, 1, 2, 42, pout.data());
+    int rc_reg = tabweave_fit_predict(Xs.data(), ys.data(), ns, 1, Xte_s, 2, 0, 5, 1, 2, 42, pout.data());
+    check_cond(rc_bin == 0 && rc_reg == 0 && std::isfinite(pout[0]) && std::isfinite(pout[1]),
+               "Small-N D=1 {const, NaN} regression and binary complete with finite outputs");
+  }
+}
+
+} // namespace
+
+int main() {
+  std::printf("=== TabWeave Diagnostic Test Suite ===\n");
+  run_test1_xor_regime();
+  run_test2_piecewise_smooth_missing();
+  run_test3_binary_multiclass_capi();
+  run_test4_ts_refinement_and_determinism();
+  run_test5_attention_discrete_and_gating();
+  run_test6_large_determinism_and_hi_card();
+  run_test7_fisher_cat_and_imbalanced_large_det();
+  run_test8_capi_safety_and_edge_cases();
+  std::printf("=== ALL TESTS PASSED ===\n");
+  return 0;
+}
