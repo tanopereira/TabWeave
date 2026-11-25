@@ -2101,6 +2101,7 @@ private:
                                                 const std::vector<std::vector<int>>& va_rows,
                                                 const std::vector<Eigen::MatrixXd>& fh_va,
                                                 bool parallel_within_fold) {
+    (void)parallel_within_fold;
     int N = static_cast<int>(X_st_rm.rows());
     q_nn = 4;
     fold_P_nn.assign(k_folds, Eigen::MatrixXd::Zero(H, q_nn));

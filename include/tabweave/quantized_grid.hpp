@@ -526,6 +526,11 @@ struct DiscreteTargetEncoder {
       std::vector<double> lookup;
     };
     std::vector<Candidate> cands;
+    auto cand_better = [](const Candidate& a, const Candidate& b) {
+      if (a.r2_oof != b.r2_oof) return a.r2_oof > b.r2_oof;
+      return (a.col != b.col) ? (a.col < b.col) : (a.ch < b.ch);
+    };
+    std::vector<double> oof_buf(N, 0.0);
     const double r2_thresh = 2.5 / static_cast<double>(N);
 
     for (int j = 0; j < D && j < static_cast<int>(grid_spec.cols.size()); ++j) {
@@ -576,14 +581,6 @@ struct DiscreteTargetEncoder {
           fold_sum[row_fold[i]][s] += v;
         }
 
-        Candidate cd;
-        cd.col = j;
-        cd.hi_idx = hi_idx;
-        cd.ch = ch;
-        cd.n_slots = ns;
-        cd.oof_vals.resize(N, 0.0);
-        cd.lookup.resize(ns, 0.0);
-
         double sum_o = 0.0;
         for (int i = 0; i < N; ++i) {
           int f = row_fold[i];
@@ -599,7 +596,7 @@ struct DiscreteTargetEncoder {
             }
           }
           double ev = (tr_s + prior_w * prior) / (static_cast<double>(tr_c) + prior_w) - prior;
-          cd.oof_vals[i] = ev;
+          oof_buf[i] = ev;
           sum_o += ev;
         }
 
@@ -607,13 +604,28 @@ struct DiscreteTargetEncoder {
         double var_o = 0.0, cov = 0.0;
         double ym = y_mean_ch[ch];
         for (int i = 0; i < N; ++i) {
-          double do_i = cd.oof_vals[i] - mean_o;
+          double do_i = oof_buf[i] - mean_o;
           var_o += do_i * do_i;
           cov += do_i * (yc[i] - ym);
         }
         if (cov <= 0.0 || var_o <= 1e-12) continue;
         double r2 = (cov * cov) / (var_o * y_var[ch]);
         if (!std::isfinite(r2) || r2 <= col_r2_thresh) continue;
+        if (cands.size() >= 12) {
+          const Candidate& worst = cands.back();
+          bool beats_worst = (r2 != worst.r2_oof) ? (r2 > worst.r2_oof)
+                                                  : ((j != worst.col) ? (j < worst.col) : (ch < worst.ch));
+          if (!beats_worst) continue;
+        }
+
+        Candidate cd;
+        cd.col = j;
+        cd.hi_idx = hi_idx;
+        cd.ch = ch;
+        cd.n_slots = ns;
+        cd.r2_oof = r2;
+        cd.oof_vals = oof_buf;
+        cd.lookup.resize(ns, 0.0);
 
         double full_prior = y_mean_ch[ch];
         for (int s = 0; s < ns; ++s) {
@@ -623,17 +635,14 @@ struct DiscreteTargetEncoder {
             cd.lookup[s] = 0.0;
           }
         }
-        cd.r2_oof = r2;
-        cands.push_back(std::move(cd));
+        auto pos = std::upper_bound(cands.begin(), cands.end(), cd, cand_better);
+        cands.insert(pos, std::move(cd));
+        if (cands.size() > 12) cands.pop_back();
       }
     }
 
     if (cands.empty()) return;
 
-    std::sort(cands.begin(), cands.end(), [](const Candidate& a, const Candidate& b) {
-      if (a.r2_oof != b.r2_oof) return a.r2_oof > b.r2_oof;
-      return (a.col != b.col) ? (a.col < b.col) : (a.ch < b.ch);
-    });
     const int keep = std::min(12, static_cast<int>(cands.size()));
     n_te_cols = keep;
     source_cols.resize(keep);

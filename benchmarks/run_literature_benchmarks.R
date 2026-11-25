@@ -19,10 +19,11 @@ calc_logloss <- function(y, p) {
 }
 calc_auc <- function(y, s) {
   pos <- y > 0.5
-  n1 <- sum(pos)
-  n0 <- length(y) - n1
-  if (n1 == 0L || n0 == 0L) return(0.5)
-  r <- rank(s, ties.method = "average")
+  n1 <- as.numeric(sum(pos))
+  n0 <- as.numeric(length(y)) - n1
+  if (n1 == 0 || n0 == 0 || !any(is.finite(s))) return(0.5)
+  s_clean <- ifelse(is.finite(s), s, min(s[is.finite(s)]) - 1.0)
+  r <- rank(s_clean, ties.method = "average")
   (sum(r[pos]) - 0.5 * n1 * (n1 + 1.0)) / (n1 * n0)
 }
 calc_multiclass_logloss <- function(y, probs) {
@@ -38,13 +39,18 @@ calc_accuracy <- function(y, probs) {
 
 make_val_split <- function(y_tr, task_id, frac = 0.15) {
   n <- length(y_tr)
+  if (n < 2L) return(list(tr = seq_len(n), va = seq_len(n)))
   if (task_id == 0L) {
-    va_idx <- sample(seq_len(n), max(10L, floor(frac * n)))
+    n_va <- min(n - 1L, max(1L, min(10L, floor(0.5 * n)), floor(frac * n)))
+    va_idx <- sample(seq_len(n), n_va)
   } else {
     va_idx <- unlist(lapply(unique(y_tr), function(c) {
       ci <- which(y_tr == c)
-      sample(ci, max(1L, floor(frac * length(ci))))
+      if (length(ci) <= 1L) return(integer(0))
+      sample(ci, max(1L, min(length(ci) - 1L, floor(frac * length(ci)))))
     }))
+    if (length(va_idx) == 0L) va_idx <- sample(seq_len(n), 1L)
+    if (length(va_idx) >= n) va_idx <- va_idx[seq_len(n - 1L)]
   }
   list(tr = setdiff(seq_len(n), va_idx), va = va_idx)
 }
@@ -52,19 +58,28 @@ make_val_split <- function(y_tr, task_id, frac = 0.15) {
 impute_fold_na <- function(X_tr, X_te) {
   has_na <- any(!is.finite(X_tr)) || any(!is.finite(X_te))
   if (!has_na) return(list(X_tr = X_tr, X_te = X_te))
-  miss_cols <- which(colSums(!is.finite(X_tr)) > 0L | colSums(!is.finite(X_te)) > 0L)
-  ind_tr <- matrix(0.0, nrow = nrow(X_tr), ncol = length(miss_cols))
-  ind_te <- matrix(0.0, nrow = nrow(X_te), ncol = length(miss_cols))
-  for (k in seq_along(miss_cols)) {
-    j <- miss_cols[k]
+  tr_miss_cols <- which(colSums(!is.finite(X_tr)) > 0L)
+  all_miss_cols <- which(colSums(!is.finite(X_tr)) > 0L | colSums(!is.finite(X_te)) > 0L)
+  if (length(tr_miss_cols) > 0L) {
+    ind_tr <- matrix(0.0, nrow = nrow(X_tr), ncol = length(tr_miss_cols))
+    ind_te <- matrix(0.0, nrow = nrow(X_te), ncol = length(tr_miss_cols))
+    for (k in seq_along(tr_miss_cols)) {
+      j <- tr_miss_cols[k]
+      ind_tr[!is.finite(X_tr[, j]), k] <- 1.0
+      ind_te[!is.finite(X_te[, j]), k] <- 1.0
+    }
+  }
+  for (j in all_miss_cols) {
     fin <- is.finite(X_tr[, j])
     med <- if (any(fin)) median(X_tr[fin, j]) else 0.0
-    ind_tr[!fin, k] <- 1.0
-    ind_te[!is.finite(X_te[, j]), k] <- 1.0
-    X_tr[!fin, j] <- med
-    X_te[!is.finite(X_te[, j]), j] <- med
+    if (any(!fin)) X_tr[!fin, j] <- med
+    fin_te <- is.finite(X_te[, j])
+    if (any(!fin_te)) X_te[!fin_te, j] <- med
   }
-  list(X_tr = cbind(X_tr, ind_tr), X_te = cbind(X_te, ind_te))
+  if (length(tr_miss_cols) > 0L) {
+    return(list(X_tr = cbind(X_tr, ind_tr), X_te = cbind(X_te, ind_te)))
+  }
+  list(X_tr = X_tr, X_te = X_te)
 }
 
 run_xgb_fold <- function(X_tr, y_tr, X_te, task_id, num_classes, seed = 42L) {
@@ -360,11 +375,7 @@ run_benchmarks <- function(tier_filter = NULL, only_tabweave_cls = FALSE, only_t
   if ((isTRUE(only_tabweave_cls) || isTRUE(only_tabweave)) && file.exists(csv_out)) {
     old_df <- fread(csv_out)
     old_df[, model := sub("^XGMLP_v0\\.", "TabWeave_v0.", model)]
-    keep_old <- if (isTRUE(only_tabweave)) {
-      old_df[!grepl("^TabWeave_v0\\.", model)]
-    } else {
-      old_df[!(grepl("^TabWeave_v0\\.", model) & task != "regression")]
-    }
+    keep_old <- old_df[!(dataset %in% unique(new_df$dataset) & model %in% unique(new_df$model))]
     res_df <- rbindlist(list(keep_old, new_df), use.names = TRUE, fill = TRUE)
     ds_ord <- manifest$name
     mod_ord <- c("XGBoost", "LightGBM", "Ranger", "RealMLP", "TabM",

@@ -1067,20 +1067,20 @@ private:
             double feat[4] = {1.0, delta_base(idx, 0), delta_A(idx, 0), delta_B(idx, 0)};
             double eta = prior_work(idx, 0);
             for (int a = 0; a < 4; ++a) eta += w[a] * feat[a];
-            double gi, hi;
+            double gi, hi_val;
             if (task == TaskType::Regression) {
               gi = eta - y_work[idx];
-              hi = 1.0;
+              hi_val = 1.0;
             } else {
               double p = 1.0 / (1.0 + std::exp(-std::clamp(eta, -25.0, 25.0)));
               gi = p - y_work[idx];
-              hi = std::max(p * (1.0 - p), 1e-4);
+              hi_val = std::max(p * (1.0 - p), 1e-4);
             }
-            sum_h += hi;
+            sum_h += hi_val;
             for (int a = 0; a < 4; ++a) {
               g_vec(a) += gi * feat[a];
               for (int b = a; b < 4; ++b) {
-                double hv = hi * feat[a] * feat[b];
+                double hv = hi_val * feat[a] * feat[b];
                 H_mat(a, b) += hv;
                 if (a != b) H_mat(b, a) += hv;
               }

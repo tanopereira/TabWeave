@@ -24,15 +24,17 @@ cmake -S /Users/tano/git/XGMLP -B /Users/tano/git/XGMLP/build -DCMAKE_BUILD_TYPE
 cmake --build /Users/tano/git/XGMLP/build -j
 ```
 
+Pass `-DTABWEAVE_NATIVE_ARCH=OFF` when building portable binaries across different CPUs.
+
 This produces:
 - Shared C ABI library: `build/libtabweave.dylib` (or `.so` on Linux)
 - Unit, TS-Refinement, and thread-determinism tests: `build/test_tabweave`
 - CSV benchmark runner: `build/bench_runner`
 
-Run the C++ diagnostic suite:
+Run the C++ diagnostic suite via CTest or directly:
 
 ```bash
-/Users/tano/git/XGMLP/build/test_tabweave
+ctest --test-dir /Users/tano/git/XGMLP/build --output-on-failure
 ```
 
 ---
@@ -91,11 +93,11 @@ Evaluated against `XGBoost`, `LightGBM`, `Ranger`, `RealMLP`, and `TabM` across 
 
 | Model | Avg Rank (All 16, Lower = Better) | Secondary Rank (R² / AUC / Acc) | First-Place Wins | Large-Tier Rank (`N >= 4,500`) |
 |---|---:|---:|---:|---:|
-| **TabWeave (`v0.5`)** | **1.75** | **1.94** | **8** | **1.50** |
-| LightGBM | 3.12 | 3.12 | 3 | 2.38 |
-| XGBoost | 3.25 | 3.81 | 1 | 3.00 |
-| TabM | 3.44 | 3.69 | 2 | 3.62 |
-| RealMLP | 4.62 | 4.44 | 1 | 5.00 |
-| Ranger | 4.81 | 4.00 | 1 | 5.50 |
+| **TabWeave (`v0.5`)** | **1.44** | **1.62** | **11** | **1.62** |
+| LightGBM | 3.19 | 3.19 | 2 | 2.38 |
+| XGBoost | 3.31 | 3.81 | 1 | 2.88 |
+| TabM | 3.50 | 3.69 | 2 | 3.75 |
+| RealMLP | 4.69 | 4.50 | 0 | 5.00 |
+| Ranger | 4.88 | 4.19 | 0 | 5.38 |
 
 Full per-dataset scores, ablation progression (`v0.1`–`v0.5`), and wall-clock timings are in [BENCHMARKS.md](file:///Users/tano/git/XGMLP/BENCHMARKS.md).

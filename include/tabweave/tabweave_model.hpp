@@ -902,21 +902,21 @@ private:
             double eta = 0.0;
             for (int a = 0; a < 7; ++a) eta += w[a] * x[a];
 
-            double gi, hi;
+            double gi, hi_val;
             if (cfg.task == TaskType::Regression) {
               gi = eta - y_norm[idx];
-              hi = 1.0;
+              hi_val = 1.0;
             } else {
               double e = std::clamp(eta, -25.0, 25.0);
               double p = 1.0 / (1.0 + std::exp(-e));
               gi = p - y_norm[idx];
-              hi = std::max(p * (1.0 - p), 1e-4);
+              hi_val = std::max(p * (1.0 - p), 1e-4);
             }
-            sum_h += hi;
+            sum_h += hi_val;
             for (int a = 0; a < 7; ++a) {
               g_vec(a) += gi * x[a];
               for (int b = a; b < 7; ++b) {
-                double hv = hi * x[a] * x[b];
+                double hv = hi_val * x[a] * x[b];
                 H_mat(a, b) += hv;
                 if (a != b) H_mat(b, a) += hv;
               }
