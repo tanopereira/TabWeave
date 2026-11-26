@@ -183,6 +183,7 @@ public:
     }
     if (cfg.stage == AblationStage::Stage1_SmoothBase) {
       calibrate_temperature(n_train, y_train, anchor.train_loo_eta, tname);
+      anchor.clear_train_cache();
       is_fitted = true;
       if (cfg.verbose >= 2) {
         math::log_line(cfg.log_fn,
@@ -247,7 +248,7 @@ public:
       leaf_cfg.slope_lr = 0.05;
       leaf_cfg.patience = 10;
     }
-    leaf_cfg.lambda_level = (n_train < 500) ? 4.0 : 2.5;
+    leaf_cfg.lambda_level = (n_train < 500) ? 4.0 : ((n_train >= 60000) ? 1.5 : 2.5);
     leaf_cfg.lambda_slope = (n_train < 500) ? 14.0 : 9.0;
     leaf_cfg.min_child_hess = (n_train < 500) ? 4.0 : 3.0;
     leaf_cfg.colsample = (d_cols > 20) ? 0.75 : 0.90;
@@ -292,6 +293,7 @@ public:
                        mname, s2_m, t_for);
       }
       calibrate_temperature(n_train, y_train, w1.train_oob_eta, tname);
+      anchor.clear_train_cache();
       is_fitted = true;
       if (cfg.verbose >= 2) {
         math::log_line(cfg.log_fn,
@@ -321,6 +323,7 @@ public:
     }
     if (cfg.stage == AblationStage::Stage3_SlopeTrees) {
       calibrate_temperature(n_train, y_train, w1.train_oob_eta, tname);
+      anchor.clear_train_cache();
       is_fitted = true;
       if (cfg.verbose >= 2) {
         math::log_line(cfg.log_fn,
@@ -396,6 +399,7 @@ public:
     }
     if (cfg.stage == AblationStage::Stage4_ResidualMLP) {
       calibrate_temperature(n_train, y_train, tr_res.train_oob_eta, tname);
+      anchor.clear_train_cache();
       is_fitted = true;
       if (cfg.verbose >= 2) {
         math::log_line(cfg.log_fn,
@@ -486,6 +490,7 @@ public:
     }
 
     calibrate_temperature(n_train, y_train, cons_oob_eta, tname);
+    anchor.clear_train_cache();
     is_fitted = true;
 
     double t_total = elapsed_s(t_start, Clock::now());
@@ -709,17 +714,7 @@ private:
     return out;
   }
 
-  Eigen::MatrixXd predict_raw_logits(const double* X_test_col_major, int n_test, int d_cols) const {
-    if (!is_fitted || n_features <= 0) {
-      throw std::runtime_error("TabWeaveModel must be fitted before predict()");
-    }
-    if (n_test <= 0) return Eigen::MatrixXd(0, out_dim);
-    if (!X_test_col_major || d_cols != n_features) {
-      throw std::invalid_argument("X_test is null or d_cols does not match fitted model features");
-    }
-    math::OmpThreadsGuard omp_guard(cfg.n_threads);
-    EncodedGrid test_grid = grid_spec.encode(X_test_col_major, n_test, d_cols);
-
+  Eigen::MatrixXd predict_raw_logits_grid(const EncodedGrid& test_grid, int n_test) const {
     Eigen::MatrixXd eta1 = anchor.predict_eta(test_grid);
     if (cfg.stage == AblationStage::Stage1_SmoothBase) return eta1;
 
@@ -739,38 +734,64 @@ private:
     if (cfg.stage == AblationStage::Stage4_ResidualMLP) {
       Eigen::MatrixXd d_leaf, u_leaf;
       Eigen::VectorXd std_leaf;
-      wave1_leaf.predict_delta(test_grid, &psi0, d_leaf, &u_leaf, &std_leaf, &eta1);
+      const bool need_tr = trunk.active_model;
+      wave1_leaf.predict_delta(test_grid, &psi0, d_leaf,
+                               need_tr ? &u_leaf : nullptr,
+                               need_tr ? &std_leaf : nullptr, &eta1);
       Eigen::MatrixXd eta_s2 = eta1 + d_leaf;
       if (std::abs(s2_align_scale - 1.0) > 1e-9) eta_s2 *= s2_align_scale;
+      if (!need_tr) return eta_s2;
       Eigen::MatrixXd tree_delta_s3 = eta_s2 - eta1;
       Eigen::MatrixXd d_trunk;
       trunk.predict_delta(test_grid, u_leaf, tree_delta_s3, std_leaf, d_trunk, nullptr);
       return eta_s2 + d_trunk;
     }
 
-    // Step 4: Full Blend
+    // Step 4: Full Blend — skip zero-weight / inactive components
+    const bool run_w2 = (wave2_rounds > 0 && refine_n_cols > 0) &&
+                        (!use_consolidation || std::abs(cons_w[4]) > 1e-12);
+    const bool need_psi_nn = run_w2 && refine_uses_psi_nn;
+    const bool need_trunk = trunk.active_model &&
+                            (!use_consolidation || std::abs(cons_w[2]) > 1e-12 ||
+                             std::abs(cons_w_gate) > 1e-12 || need_psi_nn);
+    const bool need_obv = (wave1_obv_rounds > 0) &&
+                          (!use_consolidation || std::abs(cons_w[3]) > 1e-12);
+    const bool need_u_leaf = need_trunk || run_w2;
+    const bool need_std_leaf = need_trunk || run_w2 || (use_consolidation && std::abs(cons_w_gate) > 1e-12);
+
     Eigen::MatrixXd d_leaf, u_leaf;
     Eigen::VectorXd std_leaf;
-    wave1_leaf.predict_delta(test_grid, &psi0, d_leaf, &u_leaf, &std_leaf, &eta1);
+    wave1_leaf.predict_delta(test_grid, &psi0, d_leaf,
+                             need_u_leaf ? &u_leaf : nullptr,
+                             need_std_leaf ? &std_leaf : nullptr, &eta1);
     Eigen::MatrixXd eta_s2 = eta1 + d_leaf;
     if (std::abs(s2_align_scale - 1.0) > 1e-9) eta_s2 *= s2_align_scale;
     Eigen::MatrixXd d_leaf_net = eta_s2 - eta1;
 
-    const bool need_psi_nn = (wave2_rounds > 0 && refine_n_cols > 0 && refine_uses_psi_nn);
     Eigen::MatrixXd d_trunk, psi_nn;
-    trunk.predict_delta(test_grid, u_leaf, d_leaf_net, std_leaf, d_trunk, need_psi_nn ? &psi_nn : nullptr);
+    if (need_trunk) {
+      trunk.predict_delta(test_grid, u_leaf, d_leaf_net, std_leaf, d_trunk, need_psi_nn ? &psi_nn : nullptr);
+    } else {
+      d_trunk = Eigen::MatrixXd::Zero(n_test, out_dim);
+    }
 
     Eigen::MatrixXd d_obv;
-    wave1_obv.predict_delta(test_grid, &psi0, d_obv, nullptr, nullptr);
+    if (need_obv) {
+      wave1_obv.predict_delta(test_grid, &psi0, d_obv, nullptr, nullptr);
+    } else {
+      d_obv = Eigen::MatrixXd::Zero(n_test, out_dim);
+    }
 
-    Eigen::MatrixXd d_w2 = Eigen::MatrixXd::Zero(n_test, out_dim);
-    if (wave2_rounds > 0 && refine_n_cols > 0) {
+    Eigen::MatrixXd d_w2;
+    if (run_w2) {
       const Eigen::MatrixXd* psi_w2 = refine_uses_psi_nn ? &psi_nn : &psi0;
       std::vector<double> X_lat_te = build_refine_latent_matrix(
           n_test, psi0, refine_uses_psi_nn ? &psi_nn : nullptr, u_leaf, std_leaf);
       DualFeatureGrid dummy_spec_unused;
       EncodedGrid refine_test_grid = assemble_refine_grid(test_grid, X_lat_te, n_test, dummy_spec_unused);
       wave2_latent.predict_delta(refine_test_grid, psi_w2, d_w2, nullptr, nullptr);
+    } else {
+      d_w2 = Eigen::MatrixXd::Zero(n_test, out_dim);
     }
 
     if (!use_consolidation) {
@@ -779,7 +800,7 @@ private:
 
     Eigen::MatrixXd eta_out = cons_w[0] * eta1 + cons_w[1] * d_leaf_net + cons_w[2] * d_trunk +
                               cons_w[3] * d_obv + cons_w[4] * d_w2;
-    if (std::abs(cons_w_gate) > 1e-9) {
+    if (std::abs(cons_w_gate) > 1e-9 && std_leaf.size() == n_test) {
       Eigen::VectorXd u_gate = compute_uncertainty_gate(std_leaf);
       for (int c = 0; c < out_dim; ++c) {
         eta_out.col(c).array() += cons_w_gate * u_gate.array() * d_trunk.col(c).array();
@@ -789,6 +810,33 @@ private:
       eta_out.array() += cons_bias;
     }
     return eta_out;
+  }
+
+  Eigen::MatrixXd predict_raw_logits(const double* X_test_col_major, int n_test, int d_cols) const {
+    if (!is_fitted || n_features <= 0) {
+      throw std::runtime_error("TabWeaveModel must be fitted before predict()");
+    }
+    if (n_test <= 0) return Eigen::MatrixXd(0, out_dim);
+    if (!X_test_col_major || d_cols != n_features) {
+      throw std::invalid_argument("X_test is null or d_cols does not match fitted model features");
+    }
+    math::OmpThreadsGuard omp_guard(cfg.n_threads);
+    constexpr int kTestChunk = 32768;
+    if (n_test <= kTestChunk) {
+      EncodedGrid test_grid = grid_spec.encode(X_test_col_major, n_test, d_cols, false);
+      return predict_raw_logits_grid(test_grid, n_test);
+    }
+
+    Eigen::MatrixXd out(n_test, out_dim);
+    for (int off = 0; off < n_test; off += kTestChunk) {
+      int len = std::min(kTestChunk, n_test - off);
+      EncodedGrid chunk_grid = grid_spec.encode_chunk(X_test_col_major, n_test, off, len, d_cols, false);
+      Eigen::MatrixXd chunk_eta = predict_raw_logits_grid(chunk_grid, len);
+      for (int c = 0; c < out_dim; ++c) {
+        std::memcpy(out.col(c).data() + off, chunk_eta.col(c).data(), static_cast<size_t>(len) * sizeof(double));
+      }
+    }
+    return out;
   }
 
   Eigen::VectorXd compute_uncertainty_gate(const Eigen::VectorXd& t_std) const {

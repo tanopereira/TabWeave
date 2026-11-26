@@ -53,17 +53,25 @@ struct RegimeTreeConfig {
 };
 
 struct RegimeNode {
-  bool is_leaf = true;
-  bool is_cat_split = false;
-  int feature = -1;
-  uint8_t bin_thr = 0;
   uint64_t cat_left_mask = 0ULL;
-  bool missing_go_left = true;
-  int left_child = -1;
-  int right_child = -1;
-  double delta_b = 0.0;
-  double gain = 0.0;
-  double delta_u[4] = {0.0, 0.0, 0.0, 0.0};
+  int32_t feature = -1;
+  int32_t left_child = -1;
+  int32_t right_child = -1;
+  float delta_b = 0.0f;
+  float delta_u[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float psi_mu[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float psi_rad[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  uint8_t bin_thr = 0;
+  uint8_t flags = 5u; // bit0=is_leaf, bit1=is_cat_split, bit2=missing_go_left, bit3=is_hi_cat
+
+  inline bool is_leaf() const noexcept { return (flags & 1u) != 0u; }
+  inline bool is_cat_split() const noexcept { return (flags & 2u) != 0u; }
+  inline bool missing_go_left() const noexcept { return (flags & 4u) != 0u; }
+  inline bool is_hi_cat() const noexcept { return (flags & 8u) != 0u; }
+  inline void set_leaf(bool v) noexcept { flags = v ? (flags | 1u) : (flags & ~1u); }
+  inline void set_cat_split(bool v) noexcept { flags = v ? (flags | 2u) : (flags & ~2u); }
+  inline void set_missing_go_left(bool v) noexcept { flags = v ? (flags | 4u) : (flags & ~4u); }
+  inline void set_hi_cat(bool v) noexcept { flags = v ? (flags | 8u) : (flags & ~8u); }
 };
 
 struct RegimeTree {
@@ -74,12 +82,15 @@ struct RegimeTree {
   int target_col = 0;
 
   std::vector<RegimeNode> nodes;
+  std::vector<std::array<uint64_t, 4>> hi_cat_masks;
 
   std::vector<int> obv_feature;
   std::vector<uint8_t> obv_bin_thr;
   std::vector<bool> obv_miss_left;
   std::vector<double> obv_leaf_b;
   std::vector<double> obv_leaf_u; // flattened (n_leaves * q_dim)
+  std::vector<float> obv_leaf_mu;
+  std::vector<float> obv_leaf_rad;
 
   inline double predict_row(const EncodedGrid& grid, int row, const double* psi_row,
                             double* u_out, int q_out_cap) const noexcept {
@@ -95,7 +106,17 @@ struct RegimeTree {
       double val = obv_leaf_b[leaf];
       const double* lu = obv_leaf_u.data() + static_cast<size_t>(leaf) * static_cast<size_t>(q_dim);
       if (psi_row) {
-        for (int m = 0; m < q_dim; ++m) val += lu[m] * psi_row[m];
+        if (!obv_leaf_rad.empty()) {
+          const float* mu = obv_leaf_mu.data() + static_cast<size_t>(leaf) * static_cast<size_t>(q_dim);
+          const float* rad = obv_leaf_rad.data() + static_cast<size_t>(leaf) * static_cast<size_t>(q_dim);
+          for (int m = 0; m < q_dim; ++m) {
+            double dv = psi_row[m] - static_cast<double>(mu[m]);
+            double r = static_cast<double>(rad[m]);
+            val += lu[m] * std::clamp(dv, -r, r);
+          }
+        } else {
+          for (int m = 0; m < q_dim; ++m) val += lu[m] * psi_row[m];
+        }
       }
       if (u_out) {
         int q_use = std::min(q_dim, q_out_cap);
@@ -106,27 +127,36 @@ struct RegimeTree {
 
     if (nodes.empty()) return 0.0;
     int nid = 0;
-    while (!nodes[nid].is_leaf) {
+    while (!nodes[nid].is_leaf()) {
       const RegimeNode& nd = nodes[nid];
       uint8_t b = grid.bins[static_cast<size_t>(nd.feature) * static_cast<size_t>(N) + row];
       bool go_left;
       if (b == kMissingBin) {
-        go_left = nd.missing_go_left;
-      } else if (nd.is_cat_split) {
-        go_left = (b < 64) ? (((nd.cat_left_mask >> b) & 1ULL) != 0ULL) : false;
+        go_left = nd.missing_go_left();
+      } else if (nd.is_cat_split()) {
+        if (nd.is_hi_cat()) {
+          const auto& hm = hi_cat_masks[static_cast<size_t>(nd.cat_left_mask)];
+          go_left = (b < 254) ? (((hm[b >> 6] >> (b & 63)) & 1ULL) != 0ULL) : false;
+        } else {
+          go_left = (b < 64) ? (((nd.cat_left_mask >> b) & 1ULL) != 0ULL) : false;
+        }
       } else {
         go_left = (b <= nd.bin_thr);
       }
       nid = go_left ? nd.left_child : nd.right_child;
     }
     const RegimeNode& leaf = nodes[nid];
-    double val = leaf.delta_b;
+    double val = static_cast<double>(leaf.delta_b);
     if (psi_row) {
-      for (int m = 0; m < q_dim; ++m) val += leaf.delta_u[m] * psi_row[m];
+      for (int m = 0; m < q_dim; ++m) {
+        double dv = psi_row[m] - static_cast<double>(leaf.psi_mu[m]);
+        double rad = static_cast<double>(leaf.psi_rad[m]);
+        val += static_cast<double>(leaf.delta_u[m]) * std::clamp(dv, -rad, rad);
+      }
     }
     if (u_out) {
       int q_use = std::min(q_dim, q_out_cap);
-      for (int m = 0; m < q_use; ++m) u_out[m] += leaf.delta_u[m];
+      for (int m = 0; m < q_use; ++m) u_out[m] += static_cast<double>(leaf.delta_u[m]);
     }
     return val;
   }
@@ -368,54 +398,106 @@ public:
   }
 
 private:
-  struct BinAcc {
+  struct PlainBinAcc {
     double G = 0.0;
     double H = 0.0;
-    int count = 0;
-    double W[kMaxQ] = {0.0};
-    double S[kMaxQ] = {0.0};
-    double Q[kMaxQ] = {0.0};
-
-    void reset(int q) {
-      G = 0.0;
-      H = 0.0;
-      count = 0;
-      for (int m = 0; m < q; ++m) { W[m] = 0.0; S[m] = 0.0; Q[m] = 0.0; }
-    }
-    void add_from(const BinAcc& o, int q) {
-      G += o.G;
-      H += o.H;
-      count += o.count;
-      for (int m = 0; m < q; ++m) { W[m] += o.W[m]; S[m] += o.S[m]; Q[m] += o.Q[m]; }
-    }
-    void sub_from(const BinAcc& parent, const BinAcc& other, int q) {
-      count = std::max(0, parent.count - other.count);
-      if (count <= 0) {
-        G = 0.0;
-        H = 0.0;
-        for (int m = 0; m < q; ++m) {
-          W[m] = 0.0;
-          S[m] = 0.0;
-          Q[m] = 0.0;
-        }
-        return;
-      }
-      G = parent.G - other.G;
-      H = std::max(0.0, parent.H - other.H);
-      for (int m = 0; m < q; ++m) {
-        W[m] = parent.W[m] - other.W[m];
-        S[m] = parent.S[m] - other.S[m];
-        Q[m] = std::max(0.0, parent.Q[m] - other.Q[m]);
-      }
-    }
+    int64_t count = 0;
   };
+  struct alignas(128) SlopeBinAcc {
+    double G = 0.0;
+    double H = 0.0;
+    int64_t count = 0;
+    double pad = 0.0;
+    double W[kMaxQ] = {0.0, 0.0, 0.0, 0.0};
+    double S[kMaxQ] = {0.0, 0.0, 0.0, 0.0};
+    double Q[kMaxQ] = {0.0, 0.0, 0.0, 0.0};
+  };
+  static_assert(sizeof(PlainBinAcc) == 24);
+  static_assert(sizeof(SlopeBinAcc) == 128);
+
+  template <typename AccT>
+  static inline void reset_acc(AccT& a, int q) noexcept {
+    a.G = 0.0;
+    a.H = 0.0;
+    a.count = 0;
+    if constexpr (std::is_same_v<AccT, SlopeBinAcc>) {
+      for (int m = 0; m < q; ++m) { a.W[m] = 0.0; a.S[m] = 0.0; a.Q[m] = 0.0; }
+    } else {
+      (void)q;
+    }
+  }
+
+  template <typename AccT>
+  static inline void add_acc(AccT& dst, const AccT& src, int q) noexcept {
+    dst.G += src.G;
+    dst.H += src.H;
+    dst.count += src.count;
+    if constexpr (std::is_same_v<AccT, SlopeBinAcc>) {
+      for (int m = 0; m < q; ++m) { dst.W[m] += src.W[m]; dst.S[m] += src.S[m]; dst.Q[m] += src.Q[m]; }
+    } else {
+      (void)q;
+    }
+  }
+
+  template <typename AccT>
+  static inline void sub_acc_from(AccT& dst, const AccT& parent, const AccT& other, int q) noexcept {
+    int64_t rc = std::max<int64_t>(0, parent.count - other.count);
+    dst.count = rc;
+    if (rc <= 0) {
+      dst.G = 0.0;
+      dst.H = 0.0;
+      if constexpr (std::is_same_v<AccT, SlopeBinAcc>) {
+        for (int m = 0; m < q; ++m) { dst.W[m] = 0.0; dst.S[m] = 0.0; dst.Q[m] = 0.0; }
+      }
+      return;
+    }
+    dst.G = parent.G - other.G;
+    dst.H = std::max(0.0, parent.H - other.H);
+    if constexpr (std::is_same_v<AccT, SlopeBinAcc>) {
+      for (int m = 0; m < q; ++m) {
+        dst.W[m] = parent.W[m] - other.W[m];
+        dst.S[m] = parent.S[m] - other.S[m];
+        dst.Q[m] = std::max(0.0, parent.Q[m] - other.Q[m]);
+      }
+    } else {
+      (void)q;
+    }
+  }
+
+  template <typename AccT>
+  static inline void sub_acc_inplace(AccT& parent, const AccT& small_acc, int q) noexcept {
+    if (small_acc.count == 0) return;
+    int64_t rc = std::max<int64_t>(0, parent.count - small_acc.count);
+    parent.count = rc;
+    if (rc <= 0) {
+      parent.G = 0.0;
+      parent.H = 0.0;
+      if constexpr (std::is_same_v<AccT, SlopeBinAcc>) {
+        for (int m = 0; m < q; ++m) { parent.W[m] = 0.0; parent.S[m] = 0.0; parent.Q[m] = 0.0; }
+      }
+      return;
+    }
+    parent.G -= small_acc.G;
+    parent.H = std::max(0.0, parent.H - small_acc.H);
+    if constexpr (std::is_same_v<AccT, SlopeBinAcc>) {
+      for (int m = 0; m < q; ++m) {
+        parent.W[m] -= small_acc.W[m];
+        parent.S[m] -= small_acc.S[m];
+        parent.Q[m] = std::max(0.0, parent.Q[m] - small_acc.Q[m]);
+      }
+    } else {
+      (void)q;
+    }
+  }
 
   struct SplitEval {
     bool valid = false;
     bool is_cat_split = false;
+    bool is_hi_cat = false;
     int feature = -1;
     uint8_t bin_thr = 0;
     uint64_t cat_left_mask = 0ULL;
+    std::array<uint64_t, 4> hi_cat_mask = {0ULL, 0ULL, 0ULL, 0ULL};
     bool missing_go_left = true;
     double gain = 0.0;
   };
@@ -495,67 +577,101 @@ private:
       fold_b_cnt.assign(k_folds, std::array<int, 4>{0, 0, 0, 0});
       for (size_t ti = 0; ti < trees.size(); ++ti) {
         if (trees[ti].target_col == 0) {
-          int f = std::clamp(trees[ti].fold_id, 0, k_folds - 1);
-          int b = fold_cnt[f] % 4;
+          int fd = std::clamp(trees[ti].fold_id, 0, k_folds - 1);
+          int b = fold_cnt[fd] % 4;
           tree_bucket[ti] = b;
-          fold_cnt[f]++;
-          fold_b_cnt[f][b]++;
+          fold_cnt[fd]++;
+          fold_b_cnt[fd][b]++;
         }
       }
     }
 
+    constexpr int kEvalTile = 256;
+    const int n_tiles = (N + kEvalTile - 1) / kEvalTile;
+    const bool use_psi = (q_dim > 0 && psi_mat != nullptr);
+    const size_t n_trees = trees.size();
+
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (N >= 256)
+#pragma omp parallel for schedule(dynamic, 1) if (n_tiles >= 2 && N >= 256)
 #endif
-    for (int i = 0; i < N; ++i) {
-      double psi_tmp[kMaxQ] = {0.0};
-      const double* psi_r = nullptr;
-      if (q_dim > 0 && psi_mat) {
-        for (int m = 0; m < q_dim; ++m) psi_tmp[m] = (*psi_mat)(i, m);
-        psi_r = psi_tmp;
-      }
-      double u_acc[kMaxQ] = {0.0};
-      double b_preds[kMaxStdFolds][4] = {{0.0}};
-      for (size_t ti = 0; ti < trees.size(); ++ti) {
-        const auto& tr = trees[ti];
-        double dval = tr.predict_row(grid, i, psi_r, (tr.target_col == 0) ? u_acc : nullptr, q_dim);
-        delta_eta_out(i, tr.target_col) += dval * val_scale;
-        if (tr.target_col == 0 && tree_std_out) {
-          int f = std::clamp(tr.fold_id, 0, k_folds - 1);
-          if (f < kMaxStdFolds) {
-            b_preds[f][tree_bucket[ti]] += dval;
-          }
+    for (int tile = 0; tile < n_tiles; ++tile) {
+      int i0 = tile * kEvalTile;
+      int i1 = std::min(N, i0 + kEvalTile);
+      int t_len = i1 - i0;
+
+      double psi_tile[kEvalTile][kMaxQ];
+      double u_tile[kEvalTile][kMaxQ];
+      if (use_psi) {
+        for (int m = 0; m < q_dim; ++m) {
+          const double* pm = psi_mat->col(m).data() + i0;
+          for (int ii = 0; ii < t_len; ++ii) psi_tile[ii][m] = pm[ii];
         }
       }
       if (u_pool_out && q_dim > 0) {
-        for (int m = 0; m < q_dim; ++m) (*u_pool_out)(i, m) = u_acc[m] * fold_scale;
+        for (int ii = 0; ii < t_len; ++ii) {
+          for (int m = 0; m < q_dim; ++m) u_tile[ii][m] = 0.0;
+        }
       }
+      std::vector<double> b_preds;
       if (tree_std_out) {
-        double sd_sum = 0.0;
-        int n_sd_folds = 0;
-        for (int f = 0; f < k_folds && f < kMaxStdFolds; ++f) {
-          if (fold_cnt[f] < 2) continue;
-          double est[4];
-          int nb = 0;
-          for (int b = 0; b < 4; ++b) {
-            if (fold_b_cnt[f][b] > 0) {
-              est[nb++] = b_preds[f][b] * (static_cast<double>(fold_cnt[f]) / static_cast<double>(fold_b_cnt[f][b]));
-            }
-          }
-          if (nb >= 2) {
-            double mean_b = 0.0;
-            for (int b = 0; b < nb; ++b) mean_b += est[b];
-            mean_b /= static_cast<double>(nb);
-            double ss = 0.0;
-            for (int b = 0; b < nb; ++b) {
-              double d = est[b] - mean_b;
-              ss += d * d;
-            }
-            sd_sum += std::sqrt(ss / static_cast<double>(nb));
-            n_sd_folds++;
+        b_preds.assign(static_cast<size_t>(t_len) * kMaxStdFolds * 4, 0.0);
+      }
+
+      for (size_t ti = 0; ti < n_trees; ++ti) {
+        const auto& tr = trees[ti];
+        double* dst_col = delta_eta_out.col(tr.target_col).data() + i0;
+        const bool want_u = (u_pool_out && q_dim > 0 && tr.target_col == 0);
+        const bool want_std = (tree_std_out && tr.target_col == 0);
+        int fd = want_std ? std::clamp(tr.fold_id, 0, k_folds - 1) : 0;
+        int tb = want_std ? tree_bucket[ti] : 0;
+
+        for (int ii = 0; ii < t_len; ++ii) {
+          const double* psi_r = use_psi ? psi_tile[ii] : nullptr;
+          double* u_r = want_u ? u_tile[ii] : nullptr;
+          double dval = tr.predict_row(grid, i0 + ii, psi_r, u_r, q_dim);
+          dst_col[ii] += dval * val_scale;
+          if (want_std && fd < kMaxStdFolds) {
+            b_preds[(static_cast<size_t>(ii) * kMaxStdFolds + fd) * 4 + tb] += dval;
           }
         }
-        (*tree_std_out)(i) = (n_sd_folds > 0) ? (sd_sum / static_cast<double>(n_sd_folds)) : 0.0;
+      }
+
+      if (u_pool_out && q_dim > 0) {
+        for (int m = 0; m < q_dim; ++m) {
+          double* um = u_pool_out->col(m).data() + i0;
+          for (int ii = 0; ii < t_len; ++ii) um[ii] = u_tile[ii][m] * fold_scale;
+        }
+      }
+      if (tree_std_out) {
+        for (int ii = 0; ii < t_len; ++ii) {
+          double sd_sum = 0.0;
+          int n_sd_folds = 0;
+          const size_t base_bp = static_cast<size_t>(ii) * kMaxStdFolds * 4;
+          for (int fd = 0; fd < k_folds && fd < kMaxStdFolds; ++fd) {
+            if (fold_cnt[fd] < 2) continue;
+            double est[4];
+            int nb = 0;
+            for (int b = 0; b < 4; ++b) {
+              if (fold_b_cnt[fd][b] > 0) {
+                est[nb++] = b_preds[base_bp + static_cast<size_t>(fd) * 4 + b] *
+                            (static_cast<double>(fold_cnt[fd]) / static_cast<double>(fold_b_cnt[fd][b]));
+              }
+            }
+            if (nb >= 2) {
+              double mean_b = 0.0;
+              for (int b = 0; b < nb; ++b) mean_b += est[b];
+              mean_b /= static_cast<double>(nb);
+              double ss = 0.0;
+              for (int b = 0; b < nb; ++b) {
+                double d = est[b] - mean_b;
+                ss += d * d;
+              }
+              sd_sum += std::sqrt(ss / static_cast<double>(nb));
+              n_sd_folds++;
+            }
+          }
+          (*tree_std_out)(i0 + ii) = (n_sd_folds > 0) ? (sd_sum / static_cast<double>(n_sd_folds)) : 0.0;
+        }
       }
     }
   }
@@ -571,21 +687,33 @@ private:
     const int N = grid.n_rows;
     const int D = grid.n_cols;
 
-    std::vector<int> row_fold(N);
-    if (cfg.fold_perm_seed != 0) {
-      std::vector<int> fperm(N);
-      std::iota(fperm.begin(), fperm.end(), 0);
-      std::mt19937 frng(static_cast<uint32_t>(cfg.fold_perm_seed));
-      std::shuffle(fperm.begin(), fperm.end(), frng);
-      for (int i = 0; i < N; ++i) row_fold[fperm[i]] = i % k_folds;
-    } else {
-      for (int i = 0; i < N; ++i) row_fold[i] = i % k_folds;
-    }
+    uint64_t fold_seed = static_cast<uint64_t>(cfg.fold_perm_seed == 0 ? (seeds[0] + 409) : cfg.fold_perm_seed);
+    std::vector<int> row_fold = math::make_stratified_folds(y_work.data(), task, N, k_folds, fold_seed);
     std::vector<std::vector<int>> train_rows_fold(k_folds);
     for (int i = 0; i < N; ++i) {
       int rf = row_fold[i];
-      for (int f = 0; f < k_folds; ++f) {
-        if (f != rf) train_rows_fold[f].push_back(i);
+      for (int fd = 0; fd < k_folds; ++fd) {
+        if (fd != rf) train_rows_fold[fd].push_back(i);
+      }
+    }
+
+    std::vector<double> psi_rm;
+    std::vector<double> psi_rm_B;
+    const bool use_psi = (q_dim > 0 && psi_mat != nullptr);
+    if (use_psi) {
+      psi_rm.resize(static_cast<size_t>(N) * static_cast<size_t>(q_dim));
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (N >= 2048)
+#endif
+      for (int i = 0; i < N; ++i) {
+        double* dst = psi_rm.data() + static_cast<size_t>(i) * q_dim;
+        for (int m = 0; m < q_dim; ++m) dst[m] = (*psi_mat)(i, m);
+      }
+      if (dual_stream_active && n_streams >= 2 && q_dim >= 2) {
+        psi_rm_B = psi_rm;
+        for (int i = 0; i < N; ++i) {
+          psi_rm_B[static_cast<size_t>(i) * q_dim] = 0.0;
+        }
       }
     }
 
@@ -609,9 +737,7 @@ private:
 
     struct StreamState {
       bool active = true;
-      std::mt19937 rng;
       std::vector<Eigen::MatrixXd> eta_fold;
-      Eigen::MatrixXd u_oob;
       Eigen::MatrixXd oob_eta_work;
       double best_loss = 0.0;
       double best_raw_loss = 0.0;
@@ -621,9 +747,8 @@ private:
       size_t best_knot_count = 0;
       std::vector<LocalKnot> all_knots;
       Eigen::MatrixXd best_oob_work;
-      Eigen::MatrixXd best_u_oob;
       int stale_rounds = 0;
-      std::vector<int> col_cand;
+      std::vector<std::vector<int>> fold_col_cand;
       std::vector<std::vector<int>> fold_pool;
       std::vector<std::vector<int>> fold_sub_idx;
       std::vector<Eigen::MatrixXd> grad_sub;
@@ -634,15 +759,13 @@ private:
     for (int s = 0; s < n_streams; ++s) {
       out_trees_ptrs[s]->clear();
       S[s].active = true;
-      S[s].rng.seed(static_cast<uint32_t>(seeds[s]));
       S[s].eta_fold.assign(k_folds, *bases[s]);
-      S[s].u_oob = Eigen::MatrixXd::Zero(N, std::max(1, q_dim));
       S[s].oob_eta_work = *bases[s];
       S[s].prev_ts_beta = 1.0;
       S[s].best_loss = eval_oob_loss(N, S[s].oob_eta_work.data(), y_work.data(),
                                      &ts_ctx, &S[s].prev_ts_beta, &S[s].best_raw_loss);
       S[s].best_oob_work = S[s].oob_eta_work;
-      S[s].best_u_oob = S[s].u_oob;
+      S[s].fold_col_cand.resize(k_folds);
       S[s].fold_pool = train_rows_fold;
       S[s].fold_sub_idx.resize(k_folds);
       S[s].grad_sub.resize(k_folds);
@@ -668,24 +791,32 @@ private:
       bool any_active = false;
       std::vector<TreeWork> gh_jobs;
       std::vector<TreeWork> tree_jobs;
+      int m_try = std::max(1, static_cast<int>(std::ceil(cfg.colsample * D)));
 
       for (int s = 0; s < n_streams; ++s) {
         if (!S[s].active) continue;
         any_active = true;
 
-        S[s].col_cand.clear();
-        int m_try = std::max(1, static_cast<int>(std::ceil(cfg.colsample * D)));
-        std::vector<int> all_cols(D);
-        std::iota(all_cols.begin(), all_cols.end(), 0);
-        if (m_try < D) {
-          std::shuffle(all_cols.begin(), all_cols.end(), S[s].rng);
-          S[s].col_cand.assign(all_cols.begin(), all_cols.begin() + m_try);
-        } else {
-          S[s].col_cand = std::move(all_cols);
-        }
+        for (int fd = 0; fd < k_folds; ++fd) {
+          if (m_try < D) {
+            std::vector<int> all_cols(D);
+            std::iota(all_cols.begin(), all_cols.end(), 0);
+            uint64_t col_seed = math::splitmix64(
+                (static_cast<uint64_t>(static_cast<uint32_t>(seeds[s])) << 32) ^
+                (static_cast<uint64_t>(rnd) << 12) ^ (static_cast<uint64_t>(fd) * 2654435761ULL) ^
+                0xa5a5a5a5a5a5a5a5ULL);
+            for (int u = 0; u < m_try; ++u) {
+              col_seed = math::splitmix64(col_seed);
+              int pick = u + static_cast<int>(math::lemire_range(col_seed, static_cast<uint32_t>(D - u)));
+              std::swap(all_cols[u], all_cols[pick]);
+            }
+            S[s].fold_col_cand[fd].assign(all_cols.begin(), all_cols.begin() + m_try);
+          } else {
+            S[s].fold_col_cand[fd].resize(D);
+            std::iota(S[s].fold_col_cand[fd].begin(), S[s].fold_col_cand[fd].end(), 0);
+          }
 
-        for (int f = 0; f < k_folds; ++f) {
-          const auto& pool = S[s].fold_pool[f];
+          const auto& pool = S[s].fold_pool[fd];
           const int pool_n = static_cast<int>(pool.size());
           int take = pool_n;
           if ((cfg.subsample < 0.999 && pool_n > 32) || (has_row_cap && pool_n > cap_sub)) {
@@ -693,12 +824,12 @@ private:
             take = std::min({take, cap_sub, pool_n});
           }
           if (pool_n > 0 && take > 0) {
-            gh_jobs.push_back(TreeWork{s, f, 0, take});
+            gh_jobs.push_back(TreeWork{s, fd, 0, take});
             for (int c = 0; c < out_dim; ++c) {
-              tree_jobs.push_back(TreeWork{s, f, c, take});
+              tree_jobs.push_back(TreeWork{s, fd, c, take});
             }
           } else {
-            S[s].fold_sub_idx[f].clear();
+            S[s].fold_sub_idx[fd].clear();
           }
         }
       }
@@ -710,7 +841,7 @@ private:
         if (gh_jobs[gi].take > max_sub_rows) max_sub_rows = gh_jobs[gi].take;
       }
       const int n_jobs = static_cast<int>(tree_jobs.size());
-      const bool parallel_within_tree = (n_jobs < 6 && max_sub_rows >= 32768);
+      const bool parallel_within_tree = (n_jobs <= 6 && max_sub_rows >= 32768);
 
       // Parallel Floyd O(min(take, drop)) bitset subsampling (sorted ascending with zero std::sort!)
 #ifdef _OPENMP
@@ -804,25 +935,27 @@ private:
 #endif
       for (int ji = 0; ji < n_jobs; ++ji) {
         int s = tree_jobs[ji].s;
-        int f = tree_jobs[ji].f;
+        int fd = tree_jobs[ji].f;
         int c = tree_jobs[ji].c;
-        const auto& sub_idx = S[s].fold_sub_idx[f];
-        const double* gc = S[s].grad_sub[f].col(c).data();
-        const double* hc = S[s].hes_sub[f].col(c).data();
+        const auto& sub_idx = S[s].fold_sub_idx[fd];
+        const auto& col_cand = S[s].fold_col_cand[fd];
+        const double* gc = S[s].grad_sub[fd].col(c).data();
+        const double* hc = S[s].hes_sub[fd].col(c).data();
+        const double* psi_s = use_psi ? ((s == 1 && !psi_rm_B.empty()) ? psi_rm_B.data() : psi_rm.data()) : nullptr;
 
         RegimeTree& tree = job_trees[ji];
         tree.oblivious = cfg.oblivious;
         tree.q_dim = q_dim;
-        tree.fold_id = f;
+        tree.fold_id = fd;
         tree.target_col = c;
 
         std::vector<SplitKnot> raw_knots;
         if (cfg.oblivious) {
-          fit_oblivious_tree(feature_grid, grid, sub_idx, S[s].col_cand, gc, hc, psi_mat,
+          fit_oblivious_tree(feature_grid, grid, sub_idx, col_cand, gc, hc, psi_s,
                              eff_max_depth, min_child_cnt, tree, raw_knots, round_lr_scale,
                              parallel_within_tree);
         } else {
-          fit_adaptive_tree(feature_grid, grid, sub_idx, S[s].col_cand, gc, hc, psi_mat,
+          fit_adaptive_tree(feature_grid, grid, sub_idx, col_cand, gc, hc, psi_s,
                             eff_max_depth, eff_max_leaves, min_child_cnt, tree, raw_knots, round_lr_scale,
                             parallel_within_tree);
         }
@@ -832,11 +965,10 @@ private:
         }
       }
 
-      // Phase 2: Score all fitted trees across row chunks to saturate all CPU cores
+      // Phase 2: Score all fitted trees across row chunks (eta + oob_eta only; u_oob deferred)
       constexpr int kPredChunk = 4096;
       const int n_chunks = std::max(1, (N + kPredChunk - 1) / kPredChunk);
       const int n_pred_tasks = n_jobs * n_chunks;
-      const bool use_psi_pred = (q_dim > 0 && psi_mat != nullptr);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 2) if (n_pred_tasks >= 2 && N >= 200)
 #endif
@@ -846,40 +978,27 @@ private:
         int i0 = ch * kPredChunk;
         int i1 = std::min(N, i0 + kPredChunk);
         int s = tree_jobs[ji].s;
-        int f = tree_jobs[ji].f;
+        int fd = tree_jobs[ji].f;
         int c = tree_jobs[ji].c;
         const RegimeTree& tree = job_trees[ji];
-        double* eta_c = S[s].eta_fold[f].col(c).data();
+        double* eta_c = S[s].eta_fold[fd].col(c).data();
         double* oob_c = S[s].oob_eta_work.col(c).data();
+        const double* psi_s = use_psi ? ((s == 1 && !psi_rm_B.empty()) ? psi_rm_B.data() : psi_rm.data()) : nullptr;
 
-        if (use_psi_pred) {
-          double psi_tmp[kMaxQ];
-          double u_tmp[kMaxQ];
-          const bool track_u = (c == 0);
+        if (psi_s) {
           for (int i = i0; i < i1; ++i) {
-            for (int m = 0; m < q_dim; ++m) psi_tmp[m] = (*psi_mat)(i, m);
-            if (row_fold[i] == f) {
-              if (track_u) {
-                for (int m = 0; m < q_dim; ++m) u_tmp[m] = 0.0;
-                double dval = tree.predict_row(grid, i, psi_tmp, u_tmp, q_dim);
-                eta_c[i] += dval;
-                oob_c[i] += dval;
-                for (int m = 0; m < q_dim; ++m) S[s].u_oob(i, m) += u_tmp[m];
-              } else {
-                double dval = tree.predict_row(grid, i, psi_tmp, nullptr, q_dim);
-                eta_c[i] += dval;
-                oob_c[i] += dval;
-              }
-            } else {
-              double dval = tree.predict_row(grid, i, psi_tmp, nullptr, q_dim);
-              eta_c[i] += dval;
+            const double* psi_r = psi_s + static_cast<size_t>(i) * q_dim;
+            double dval = tree.predict_row(grid, i, psi_r, nullptr, q_dim);
+            eta_c[i] += dval;
+            if (row_fold[i] == fd) {
+              oob_c[i] += dval;
             }
           }
         } else {
           for (int i = i0; i < i1; ++i) {
             double dval = tree.predict_row(grid, i, nullptr, nullptr, 0);
             eta_c[i] += dval;
-            if (row_fold[i] == f) {
+            if (row_fold[i] == fd) {
               oob_c[i] += dval;
             }
           }
@@ -908,7 +1027,6 @@ private:
           S[s].best_tree_count = out_trees_ptrs[s]->size();
           S[s].best_knot_count = S[s].all_knots.size();
           S[s].best_oob_work = S[s].oob_eta_work;
-          S[s].best_u_oob = S[s].u_oob;
           S[s].stale_rounds = 0;
         } else {
           S[s].stale_rounds++;
@@ -955,7 +1073,6 @@ private:
         S[0].prev_ts_beta = 1.0;
         S[0].best_loss = eval_oob_loss(N, bases[0]->data(), y_work.data(), &ts_ctx, &S[0].prev_ts_beta);
         S[0].best_oob_work = *bases[0];
-        S[0].best_u_oob.setZero();
         if (cfg.verbose >= 2) {
           math::log_line(cfg.log_fn,
                          "      [%s | Residual] Rejected by paired-t OOF gate (mean_d=%.2e, t=%.2f <= 1.28; reset to round 0)\n",
@@ -975,60 +1092,65 @@ private:
       outs[s].best_rounds = S[s].best_round;
       outs[s].best_oob_loss = S[s].best_loss;
       outs[s].oob_eta_work = std::move(S[s].best_oob_work);
-      outs[s].u_oob = cfg.compute_u_oob ? std::move(S[s].best_u_oob) : Eigen::MatrixXd::Zero(N, std::max(1, q_dim));
+      outs[s].u_oob = Eigen::MatrixXd::Zero(N, std::max(1, q_dim));
       outs[s].retained_knots = std::move(S[s].all_knots);
       outs[s].tree_std = Eigen::VectorXd::Zero(N);
 
       const auto& tr_vec = *out_trees_ptrs[s];
-      if (cfg.compute_tree_std && !tr_vec.empty()) {
+      const bool need_u = (cfg.compute_u_oob && q_dim > 0 && !tr_vec.empty());
+      const bool need_std = (cfg.compute_tree_std && !tr_vec.empty());
+      if (need_u || need_std) {
+        std::vector<std::vector<size_t>> fold_trees(k_folds);
         std::vector<int> tree_bucket(tr_vec.size(), 0);
         std::vector<int> fold_cnt(k_folds, 0);
         std::vector<std::array<int, 4>> fold_b_cnt(k_folds, std::array<int, 4>{0, 0, 0, 0});
         for (size_t ti = 0; ti < tr_vec.size(); ++ti) {
           if (tr_vec[ti].target_col == 0) {
-            int f = std::clamp(tr_vec[ti].fold_id, 0, k_folds - 1);
-            int b = fold_cnt[f] % 4;
+            int fd = std::clamp(tr_vec[ti].fold_id, 0, k_folds - 1);
+            int b = fold_cnt[fd] % 4;
             tree_bucket[ti] = b;
-            fold_cnt[f]++;
-            fold_b_cnt[f][b]++;
+            fold_cnt[fd]++;
+            fold_b_cnt[fd][b]++;
+            fold_trees[fd].push_back(ti);
           }
         }
+        const double* psi_s = use_psi ? ((s == 1 && !psi_rm_B.empty()) ? psi_rm_B.data() : psi_rm.data()) : nullptr;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (N >= 256)
+#pragma omp parallel for schedule(dynamic, 1) if (N >= 256)
 #endif
         for (int i = 0; i < N; ++i) {
           int rf = row_fold[i];
-          if (fold_cnt[rf] < 2) continue;
-          double psi_tmp[kMaxQ] = {0.0};
-          const double* psi_r = nullptr;
-          if (q_dim > 0 && psi_mat) {
-            for (int m = 0; m < q_dim; ++m) psi_tmp[m] = (*psi_mat)(i, m);
-            psi_r = psi_tmp;
-          }
+          const auto& ft = fold_trees[rf];
+          if (ft.empty()) continue;
+          const double* psi_r = psi_s ? (psi_s + static_cast<size_t>(i) * q_dim) : nullptr;
+          double u_acc[kMaxQ] = {0.0};
           double b_preds[4] = {0.0, 0.0, 0.0, 0.0};
-          for (size_t ti = 0; ti < tr_vec.size(); ++ti) {
-            const auto& tr = tr_vec[ti];
-            if (tr.target_col == 0 && tr.fold_id == rf) {
-              b_preds[tree_bucket[ti]] += tr.predict_row(grid, i, psi_r, nullptr, q_dim);
-            }
+          for (size_t ti : ft) {
+            double dval = tr_vec[ti].predict_row(grid, i, psi_r, need_u ? u_acc : nullptr, q_dim);
+            if (need_std) b_preds[tree_bucket[ti]] += dval;
           }
-          double est[4];
-          int nb = 0;
-          for (int b = 0; b < 4; ++b) {
-            if (fold_b_cnt[rf][b] > 0) {
-              est[nb++] = b_preds[b] * (static_cast<double>(fold_cnt[rf]) / static_cast<double>(fold_b_cnt[rf][b]));
-            }
+          if (need_u) {
+            for (int m = 0; m < q_dim; ++m) outs[s].u_oob(i, m) = u_acc[m];
           }
-          if (nb >= 2) {
-            double mean_b = 0.0;
-            for (int b = 0; b < nb; ++b) mean_b += est[b];
-            mean_b /= static_cast<double>(nb);
-            double ss = 0.0;
-            for (int b = 0; b < nb; ++b) {
-              double d = est[b] - mean_b;
-              ss += d * d;
+          if (need_std && fold_cnt[rf] >= 2) {
+            double est[4];
+            int nb = 0;
+            for (int b = 0; b < 4; ++b) {
+              if (fold_b_cnt[rf][b] > 0) {
+                est[nb++] = b_preds[b] * (static_cast<double>(fold_cnt[rf]) / static_cast<double>(fold_b_cnt[rf][b]));
+              }
             }
-            outs[s].tree_std(i) = std::sqrt(ss / static_cast<double>(nb));
+            if (nb >= 2) {
+              double mean_b = 0.0;
+              for (int b = 0; b < nb; ++b) mean_b += est[b];
+              mean_b /= static_cast<double>(nb);
+              double ss = 0.0;
+              for (int b = 0; b < nb; ++b) {
+                double d = est[b] - mean_b;
+                ss += d * d;
+              }
+              outs[s].tree_std(i) = std::sqrt(ss / static_cast<double>(nb));
+            }
           }
         }
       }
@@ -1055,9 +1177,12 @@ private:
     }
     if (out_cv_oof) *out_cv_oof = (w_B > 0.5 && w_A == 0.0) ? eta_B : eta_A;
 
+    const bool b_better = (loss_B < loss_A);
+    const double w_anchor[4] = {0.0, b_better ? 0.0 : 1.0, b_better ? 0.0 : 1.0, b_better ? 1.0 : 0.0};
+
     auto solve_fold = [&](const std::vector<int>& rows, double pen_rel,
                           double& ob, double& ow_base, double& ow_a, double& ow_b) {
-      double w[4] = {0.0, (loss_B < loss_A) ? 0.0 : 1.0, (loss_B < loss_A) ? 0.0 : 1.0, (loss_B < loss_A) ? 1.0 : 0.0};
+      double w[4] = {w_anchor[0], w_anchor[1], w_anchor[2], w_anchor[3]};
       const double lo[4] = {(task == TaskType::Multiclass) ? 0.0 : -1.0, 0.0, 0.0, 0.0};
       const double hi[4] = {(task == TaskType::Multiclass) ? 0.0 : 1.0, 1.25, 1.25, 1.25};
       std::vector<double> e_row(out_dim), p_row(out_dim);
@@ -1132,7 +1257,7 @@ private:
         else { H_mat(0, 0) += 0.2 * lam; g_vec(0) += 0.2 * lam * w[0]; }
         for (int a = 1; a < 4; ++a) {
           H_mat(a, a) += lam;
-          g_vec(a) += lam * w[a];
+          g_vec(a) += lam * (w[a] - w_anchor[a]);
         }
         double w_new[4];
         math::solve_box_qp(4, H_mat.data(), g_vec.data(), w, lo, hi, w_new, 24);
@@ -1148,12 +1273,14 @@ private:
     };
 
     const double pen_grid[4] = {0.01, 0.05, 0.25, 1.0};
+    std::vector<int> dual_fold = math::make_stratified_folds(
+        y_work.data(), task, N, k_folds, static_cast<uint64_t>(cfg.fold_perm_seed + 1307));
     std::vector<std::vector<int>> tr_r(k_folds), va_r(k_folds);
     for (int i = 0; i < N; ++i) {
-      int f = i % k_folds;
-      va_r[f].push_back(i);
+      int fd = dual_fold[i];
+      va_r[fd].push_back(i);
       for (int g = 0; g < k_folds; ++g) {
-        if (g != f) tr_r[g].push_back(i);
+        if (g != fd) tr_r[g].push_back(i);
       }
     }
     std::vector<Eigen::MatrixXd> cv_etas(4, Eigen::MatrixXd(N, out_dim));
@@ -1163,10 +1290,10 @@ private:
 #endif
     for (int pf = 0; pf < total_cv; ++pf) {
       int pi = pf / k_folds;
-      int f = pf % k_folds;
+      int fd = pf % k_folds;
       double fb = 0.0, fbase = 1.0, fa = 1.0, fb_w = 0.0;
-      solve_fold(tr_r[f], pen_grid[pi], fb, fbase, fa, fb_w);
-      for (int idx : va_r[f]) {
+      solve_fold(tr_r[fd], pen_grid[pi], fb, fbase, fa, fb_w);
+      for (int idx : va_r[fd]) {
         for (int c = 0; c < out_dim; ++c) {
           double ev = prior_work(idx, c) + fbase * delta_base(idx, c) + fa * delta_A(idx, c) + fb_w * delta_B(idx, c);
           if (task != TaskType::Multiclass) ev += fb;
@@ -1195,9 +1322,9 @@ private:
 
   struct TreeRowData {
     int row_idx = 0;
+    int pad = 0;
     double g = 0.0;
     double h = 0.0;
-    double g2_over_h = 0.0;
     double psi[kMaxQ] = {0.0, 0.0, 0.0, 0.0};
   };
 
@@ -1212,52 +1339,98 @@ private:
     double Q[kMaxQ] = {0.0};
   };
 
-  std::vector<TreeRowData> build_tree_row_data(const std::vector<int>& sub_idx,
-                                               const double* g_sub, const double* h_sub,
-                                               const Eigen::MatrixXd* psi_mat,
-                                               bool allow_inner_omp) const {
+  void build_tree_row_data_and_root(const std::vector<int>& sub_idx,
+                                    const double* g_sub, const double* h_sub,
+                                    const double* psi_rm, bool allow_inner_omp,
+                                    std::vector<TreeRowData>& rdata,
+                                    std::vector<double>& row_g2,
+                                    NodeStats& root_stats) const {
     const int m = static_cast<int>(sub_idx.size());
-    std::vector<TreeRowData> rdata(m);
-    const bool use_psi = (q_dim > 0 && psi_mat != nullptr);
+    rdata.resize(m);
+    const bool use_psi = (q_dim > 0 && psi_rm != nullptr);
     const bool is_reg = (task == TaskType::Regression);
+    if (is_reg) row_g2.resize(m);
+    else row_g2.clear();
+
+    constexpr int kBlk = 8192;
+    const int n_blk = (!allow_inner_omp || m < 2 * kBlk) ? 1 : ((m + kBlk - 1) / kBlk);
+    std::vector<NodeStats> partials(n_blk);
+
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 1) if (allow_inner_omp && m >= 8192)
+#pragma omp parallel for schedule(dynamic, 1) if (n_blk >= 2)
 #endif
-    for (int li = 0; li < m; ++li) {
-      TreeRowData& rd = rdata[li];
-      int row_i = sub_idx[li];
-      double gi = g_sub[li];
-      double hi = h_sub[li];
-      rd.row_idx = row_i;
-      rd.g = gi;
-      rd.h = hi;
-      rd.g2_over_h = is_reg ? (gi * gi) : 1.0;
-      if (use_psi) {
-        for (int q = 0; q < q_dim; ++q) {
-          rd.psi[q] = (*psi_mat)(row_i, q);
+    for (int blk = 0; blk < n_blk; ++blk) {
+      int r0 = (n_blk == 1) ? 0 : (blk * kBlk);
+      int r1 = (n_blk == 1) ? m : std::min(m, r0 + kBlk);
+      NodeStats ns;
+      ns.count = r1 - r0;
+      for (int li = r0; li < r1; ++li) {
+        TreeRowData& rd = rdata[li];
+        int row_i = sub_idx[li];
+        double gi = g_sub[li];
+        double hi = h_sub[li];
+        rd.row_idx = row_i;
+        rd.g = gi;
+        rd.h = hi;
+        ns.G += gi;
+        ns.H += hi;
+        ns.H2 += hi * hi;
+        if (is_reg) {
+          double g2v = gi * gi;
+          row_g2[li] = g2v;
+          ns.g2_over_h += g2v;
+        }
+        if (use_psi) {
+          const double* pr = psi_rm + static_cast<size_t>(row_i) * q_dim;
+          for (int q = 0; q < q_dim; ++q) {
+            double pq = pr[q];
+            rd.psi[q] = pq;
+            double hp = hi * pq;
+            ns.W[q] += hp;
+            ns.S[q] += gi * pq;
+            ns.Q[q] += hp * pq;
+          }
         }
       }
+      partials[blk] = ns;
     }
-    return rdata;
+
+    root_stats = NodeStats{};
+    for (int blk = 0; blk < n_blk; ++blk) {
+      const NodeStats& p = partials[blk];
+      root_stats.G += p.G;
+      root_stats.H += p.H;
+      root_stats.H2 += p.H2;
+      root_stats.g2_over_h += p.g2_over_h;
+      root_stats.count += p.count;
+      for (int m_q = 0; m_q < q_dim; ++m_q) {
+        root_stats.W[m_q] += p.W[m_q];
+        root_stats.S[m_q] += p.S[m_q];
+        root_stats.Q[m_q] += p.Q[m_q];
+      }
+    }
+    if (!is_reg) root_stats.g2_over_h = static_cast<double>(m);
   }
 
-  NodeStats compute_node_stats(const std::vector<int>& local_rows,
+  NodeStats compute_node_stats(const int* rows_ptr, int n_r,
                                const std::vector<TreeRowData>& rdata,
+                               const double* row_g2_ptr,
                                bool allow_inner_omp) const {
-    const int n_r = static_cast<int>(local_rows.size());
-    if (n_r == 0) return NodeStats{};
+    if (n_r <= 0) return NodeStats{};
 
     auto accum_stats = [&](int r0, int r1) -> NodeStats {
       NodeStats ns;
       ns.count = r1 - r0;
+      const bool is_reg = (row_g2_ptr != nullptr);
       if (q_dim == 4) {
         for (int idx = r0; idx < r1; ++idx) {
-          const TreeRowData& rd = rdata[local_rows[idx]];
+          int li = rows_ptr[idx];
+          const TreeRowData& rd = rdata[li];
           double g = rd.g, h = rd.h;
           ns.G += g;
           ns.H += h;
           ns.H2 += h * h;
-          ns.g2_over_h += rd.g2_over_h;
+          if (is_reg) ns.g2_over_h += row_g2_ptr[li];
           for (int m = 0; m < 4; ++m) {
             double pm = rd.psi[m];
             double hp = h * pm;
@@ -1268,12 +1441,13 @@ private:
         }
       } else if (q_dim > 0) {
         for (int idx = r0; idx < r1; ++idx) {
-          const TreeRowData& rd = rdata[local_rows[idx]];
+          int li = rows_ptr[idx];
+          const TreeRowData& rd = rdata[li];
           double g = rd.g, h = rd.h;
           ns.G += g;
           ns.H += h;
           ns.H2 += h * h;
-          ns.g2_over_h += rd.g2_over_h;
+          if (is_reg) ns.g2_over_h += row_g2_ptr[li];
           for (int m = 0; m < q_dim; ++m) {
             double pm = rd.psi[m];
             double hp = h * pm;
@@ -1284,12 +1458,13 @@ private:
         }
       } else {
         for (int idx = r0; idx < r1; ++idx) {
-          const TreeRowData& rd = rdata[local_rows[idx]];
+          int li = rows_ptr[idx];
+          const TreeRowData& rd = rdata[li];
           double h = rd.h;
           ns.G += rd.g;
           ns.H += h;
           ns.H2 += h * h;
-          ns.g2_over_h += rd.g2_over_h;
+          if (is_reg) ns.g2_over_h += row_g2_ptr[li];
         }
       }
       return ns;
@@ -1297,13 +1472,15 @@ private:
 
     constexpr int kStatBlock = 8192;
     if (!allow_inner_omp || n_r < 2 * kStatBlock) {
-      return accum_stats(0, n_r);
+      NodeStats ns = accum_stats(0, n_r);
+      if (row_g2_ptr == nullptr) ns.g2_over_h = static_cast<double>(n_r);
+      return ns;
     }
 
     const int n_blk = (n_r + kStatBlock - 1) / kStatBlock;
     std::vector<NodeStats> partials(n_blk);
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 1) if (allow_inner_omp && n_blk >= 2)
+#pragma omp parallel for schedule(dynamic, 1) if (n_blk >= 2)
 #endif
     for (int blk = 0; blk < n_blk; ++blk) {
       int r0 = blk * kStatBlock;
@@ -1325,210 +1502,271 @@ private:
         tot.Q[m] += p.Q[m];
       }
     }
+    if (row_g2_ptr == nullptr) tot.g2_over_h = static_cast<double>(n_r);
     return tot;
   }
 
-  NodeStats node_stats_from_hist(const std::vector<BinAcc>& hist, int nb0, double g2_over_h) const {
+  template <typename AccT>
+  NodeStats node_stats_from_hist_t(const AccT* hist, int nb0, double g2_over_h, double h2_est) const noexcept {
     NodeStats ns;
     ns.g2_over_h = g2_over_h;
+    ns.H2 = h2_est;
     for (int s = 0; s <= nb0; ++s) {
-      const BinAcc& b = hist[s];
+      const AccT& b = hist[s];
       ns.G += b.G;
       ns.H += b.H;
-      ns.count += b.count;
-      for (int m = 0; m < q_dim; ++m) {
-        ns.W[m] += b.W[m];
-        ns.S[m] += b.S[m];
-        ns.Q[m] += b.Q[m];
+      ns.count += static_cast<int>(b.count);
+      if constexpr (std::is_same_v<AccT, SlopeBinAcc>) {
+        for (int m = 0; m < q_dim; ++m) {
+          ns.W[m] += b.W[m];
+          ns.S[m] += b.S[m];
+          ns.Q[m] += b.Q[m];
+        }
       }
     }
     return ns;
   }
 
-  NodePrior compute_node_prior(const NodeStats& st,
-                               const NodePrior& parent_prior,
-                               double eff_lam_l, double eff_lam_s, double tau0, double tau1,
-                               double sigma2_root, bool write_leaf, RegimeNode& out_leaf,
-                               double round_lr_scale = 1.0) const {
-    NodePrior np;
-    np.b_hat = std::clamp((-st.G + tau0 * parent_prior.b_hat) / (st.H + eff_lam_l + tau0), -5.0, 5.0);
+  void finalize_leaf_params(const int* rows_ptr, int n_rows,
+                            const std::vector<TreeRowData>& rdata,
+                            const NodeStats& st, double parent_b_hat,
+                            double eff_lam_l, double eff_lam_s, double tau0,
+                            double sigma2_leaf, double round_lr_scale,
+                            double& out_db, double* out_du,
+                            float* out_mu, float* out_rad) const {
+    double b_hat = std::clamp((-st.G + tau0 * parent_b_hat) / (st.H + eff_lam_l + tau0), -5.0, 5.0);
+    out_db = round_lr_scale * cfg.learning_rate * b_hat;
+    for (int m = 0; m < kMaxQ; ++m) {
+      if (out_du) out_du[m] = 0.0;
+      if (out_mu) out_mu[m] = 0.0f;
+      if (out_rad) out_rad[m] = 0.0f;
+    }
+    if (q_dim <= 0 || n_rows < 4 || st.H <= 1e-12) return;
+
     double inv_H = 1.0 / std::max(1e-12, st.H);
-    double sigma2 = (task == TaskType::Regression)
-                        ? std::max({1e-10, 0.1 * sigma2_root, st.g2_over_h / std::max(1.0, static_cast<double>(st.count))})
-                        : 1.0;
-
-    double mu_arr[kMaxQ] = {0.0};
+    double mu[kMaxQ] = {0.0};
     for (int m = 0; m < q_dim; ++m) {
-      double mu = st.W[m] * inv_H;
-      mu_arr[m] = mu;
-      double S_tilde = (st.S[m] - mu * st.G) + np.b_hat * (st.W[m] - mu * st.H);
-      double Q_tilde = std::max(0.0, st.Q[m] - 2.0 * mu * st.W[m] + mu * mu * st.H);
-      double t2 = (S_tilde * S_tilde) / (std::max(1e-10, Q_tilde + eff_lam_s) * sigma2 + 1e-12);
-      if (t2 > 2.0) {
-        double raw_u = std::clamp((-S_tilde + tau1 * parent_prior.u_hat[m]) / (Q_tilde + eff_lam_s + tau1), -1.5, 1.5);
-        double shrink = (t2 - 2.0) / t2;
-        np.u_hat[m] = shrink * raw_u + (1.0 - shrink) * 0.5 * parent_prior.u_hat[m];
-      } else {
-        np.u_hat[m] = 0.5 * parent_prior.u_hat[m];
+      mu[m] = st.W[m] * inv_H;
+      if (out_mu) out_mu[m] = static_cast<float>(mu[m]);
+    }
+
+    Eigen::Matrix4d Q_mat = Eigen::Matrix4d::Zero();
+    Eigen::Vector4d S_vec = Eigen::Vector4d::Zero();
+    double max_dev[kMaxQ] = {0.0};
+    for (int idx = 0; idx < n_rows; ++idx) {
+      const TreeRowData& rd = rdata[rows_ptr[idx]];
+      double g = rd.g;
+      double h = rd.h;
+      double dp[kMaxQ];
+      for (int a = 0; a < q_dim; ++a) {
+        double da = rd.psi[a] - mu[a];
+        dp[a] = da;
+        double ad = std::abs(da);
+        if (ad > max_dev[a]) max_dev[a] = ad;
+        S_vec(a) += g * da;
+      }
+      for (int a = 0; a < q_dim; ++a) {
+        double hda = h * dp[a];
+        for (int b = a; b < q_dim; ++b) {
+          Q_mat(a, b) += hda * dp[b];
+        }
       }
     }
 
-    if (write_leaf) {
-      double db = round_lr_scale * cfg.learning_rate * np.b_hat;
-      for (int m = 0; m < q_dim; ++m) {
-        double du = round_lr_scale * cfg.slope_lr * np.u_hat[m];
-        out_leaf.delta_u[m] = du;
-        db -= du * mu_arr[m];
-      }
-      out_leaf.delta_b = db;
+    int q_act = 0;
+    for (int a = 0; a < q_dim; ++a) {
+      S_vec(a) += b_hat * (st.W[a] - mu[a] * st.H);
+      if (Q_mat(a, a) > 1e-12) q_act++;
+      Q_mat(a, a) += eff_lam_s + 1e-8;
+      for (int b = a + 1; b < q_dim; ++b) Q_mat(b, a) = Q_mat(a, b);
     }
-    return np;
+    for (int a = q_dim; a < 4; ++a) Q_mat(a, a) = 1.0;
+    if (q_act == 0) return;
+
+    Eigen::LLT<Eigen::Matrix4d> llt(Q_mat);
+    if (llt.info() != Eigen::Success) return;
+    Eigen::Vector4d u_raw = llt.solve(-S_vec);
+    double quad_s = u_raw.head(q_dim).dot(-S_vec.head(q_dim));
+    double dof_thr = std::min(2.5, static_cast<double>(q_act)) * sigma2_leaf;
+    double shrink = (quad_s > dof_thr && quad_s > 1e-12) ? (1.0 - dof_thr / quad_s) : 0.0;
+    for (int m = 0; m < q_dim; ++m) {
+      double u_hat = std::clamp(shrink * u_raw(m), -1.5, 1.5);
+      if (out_du) out_du[m] = round_lr_scale * cfg.slope_lr * u_hat;
+      double var_m = std::max(0.0, (Q_mat(m, m) - eff_lam_s - 1e-8) * inv_H);
+      double std_m = std::sqrt(var_m);
+      if (out_rad) out_rad[m] = static_cast<float>(std::clamp(2.5 * std_m, 0.0, max_dev[m]));
+    }
   }
 
-  void build_histograms(const EncodedGrid& grid,
-                        const std::vector<int>& local_rows, const std::vector<int>& cols,
-                        const ColHistLayout& layout,
-                        const std::vector<TreeRowData>& rdata,
-                        std::vector<BinAcc>& hist,
-                        std::vector<BinAcc>& part_scratch,
-                        bool allow_inner_omp) const {
+  template <typename AccT>
+  struct HistTileRow;
+
+  template <typename AccT>
+  void build_histograms_t(const EncodedGrid& grid,
+                          const int* rows_ptr, int n_r,
+                          const std::vector<int>& cols,
+                          const ColHistLayout& layout,
+                          const std::vector<TreeRowData>& rdata,
+                          std::vector<AccT>& hist,
+                          std::vector<AccT>& part_scratch,
+                          bool allow_inner_omp) const {
+    constexpr bool HasSlope = std::is_same_v<AccT, SlopeBinAcc>;
     const int n_c = static_cast<int>(cols.size());
-    const int n_r = static_cast<int>(local_rows.size());
     hist.resize(layout.total_slots);
     if (n_c == 0) return;
 
-    auto accum_range = [&](int ci, int r0, int r1, BinAcc* col_h) {
-      const int j = cols[ci];
-      const int nb = layout.col_nb[ci];
-      for (int s = 0; s <= nb; ++s) col_h[s].reset(q_dim);
-      const uint8_t* bcol = grid.bin_col(j);
-      if (q_dim == 4) {
-        for (int idx = r0; idx < r1; ++idx) {
-          const TreeRowData& rd = rdata[local_rows[idx]];
-          uint8_t b = bcol[rd.row_idx];
-          int slot = (b == kMissingBin) ? nb : (static_cast<int>(b) < nb ? static_cast<int>(b) : nb - 1);
-          BinAcc& acc = col_h[slot];
-          double g = rd.g, h = rd.h;
-          acc.G += g;
-          acc.H += h;
-          acc.count += 1;
-          for (int m = 0; m < 4; ++m) {
-            double pm = rd.psi[m];
-            double hp = h * pm;
-            acc.W[m] += hp;
-            acc.S[m] += g * pm;
-            acc.Q[m] += hp * pm;
+    struct PlainTile { int32_t row_idx; double g, h; };
+    struct alignas(64) SlopeTile { int32_t row_idx; double g, h; double W[4], S[4], Q[4]; };
+    using TileT = std::conditional_t<HasSlope, SlopeTile, PlainTile>;
+    constexpr int kTile = 512;
+
+    auto accum_block = [&](int r0, int r1, AccT* dst_hist) {
+      for (size_t s = 0; s < layout.total_slots; ++s) reset_acc(dst_hist[s], q_dim);
+      TileT tile[kTile];
+      for (int t0 = r0; t0 < r1; t0 += kTile) {
+        int tlen = std::min(kTile, r1 - t0);
+        for (int ti = 0; ti < tlen; ++ti) {
+          const TreeRowData& rd = rdata[rows_ptr[t0 + ti]];
+          tile[ti].row_idx = rd.row_idx;
+          tile[ti].g = rd.g;
+          tile[ti].h = rd.h;
+          if constexpr (HasSlope) {
+            if (q_dim == 4) {
+              for (int m = 0; m < 4; ++m) {
+                double pm = rd.psi[m];
+                double hp = rd.h * pm;
+                tile[ti].W[m] = hp;
+                tile[ti].S[m] = rd.g * pm;
+                tile[ti].Q[m] = hp * pm;
+              }
+            } else {
+              for (int m = 0; m < q_dim; ++m) {
+                double pm = rd.psi[m];
+                double hp = rd.h * pm;
+                tile[ti].W[m] = hp;
+                tile[ti].S[m] = rd.g * pm;
+                tile[ti].Q[m] = hp * pm;
+              }
+            }
           }
         }
-      } else if (q_dim > 0) {
-        for (int idx = r0; idx < r1; ++idx) {
-          const TreeRowData& rd = rdata[local_rows[idx]];
-          uint8_t b = bcol[rd.row_idx];
-          int slot = (b == kMissingBin) ? nb : (static_cast<int>(b) < nb ? static_cast<int>(b) : nb - 1);
-          BinAcc& acc = col_h[slot];
-          double g = rd.g, h = rd.h;
-          acc.G += g;
-          acc.H += h;
-          acc.count += 1;
-          for (int m = 0; m < q_dim; ++m) {
-            double pm = rd.psi[m];
-            double hp = h * pm;
-            acc.W[m] += hp;
-            acc.S[m] += g * pm;
-            acc.Q[m] += hp * pm;
+        for (int ci = 0; ci < n_c; ++ci) {
+          const int nb = layout.col_nb[ci];
+          AccT* col_h = dst_hist + layout.col_off[ci];
+          const uint8_t* bcol = grid.bin_col(cols[ci]);
+          const uint32_t u_nb = static_cast<uint32_t>(nb);
+          for (int ti = 0; ti < tlen; ++ti) {
+            const TileT& tr = tile[ti];
+            uint8_t raw = bcol[tr.row_idx];
+            uint32_t slot = (raw == kMissingBin) ? u_nb : ((static_cast<uint32_t>(raw) < u_nb) ? static_cast<uint32_t>(raw) : (u_nb - 1u));
+            AccT& acc = col_h[slot];
+            acc.G += tr.g;
+            acc.H += tr.h;
+            acc.count += 1;
+            if constexpr (HasSlope) {
+#ifdef TABWEAVE_HAS_NEON
+              if (q_dim == 4) {
+                vst1q_f64(acc.W, vaddq_f64(vld1q_f64(acc.W), vld1q_f64(tr.W)));
+                vst1q_f64(acc.W + 2, vaddq_f64(vld1q_f64(acc.W + 2), vld1q_f64(tr.W + 2)));
+                vst1q_f64(acc.S, vaddq_f64(vld1q_f64(acc.S), vld1q_f64(tr.S)));
+                vst1q_f64(acc.S + 2, vaddq_f64(vld1q_f64(acc.S + 2), vld1q_f64(tr.S + 2)));
+                vst1q_f64(acc.Q, vaddq_f64(vld1q_f64(acc.Q), vld1q_f64(tr.Q)));
+                vst1q_f64(acc.Q + 2, vaddq_f64(vld1q_f64(acc.Q + 2), vld1q_f64(tr.Q + 2)));
+                continue;
+              }
+#endif
+              for (int m = 0; m < q_dim; ++m) {
+                acc.W[m] += tr.W[m];
+                acc.S[m] += tr.S[m];
+                acc.Q[m] += tr.Q[m];
+              }
+            }
           }
-        }
-      } else {
-        for (int idx = r0; idx < r1; ++idx) {
-          const TreeRowData& rd = rdata[local_rows[idx]];
-          uint8_t b = bcol[rd.row_idx];
-          int slot = (b == kMissingBin) ? nb : (static_cast<int>(b) < nb ? static_cast<int>(b) : nb - 1);
-          BinAcc& acc = col_h[slot];
-          acc.G += rd.g;
-          acc.H += rd.h;
-          acc.count += 1;
         }
       }
     };
 
-    if (!allow_inner_omp || n_r < 16384) {
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 1) if (allow_inner_omp && n_c >= 2 && n_r >= 4096)
-#endif
-      for (int ci = 0; ci < n_c; ++ci) {
-        accum_range(ci, 0, n_r, hist.data() + layout.col_off[ci]);
-      }
+    if (!allow_inner_omp || n_r < 8192) {
+      accum_block(0, n_r, hist.data());
       return;
     }
 
-    const int blk_sz = std::max(8192, (n_r + 31) / 32);
+    const int max_blks = (layout.total_slots * sizeof(AccT) > (4u << 20)) ? 8 : 16;
+    const int blk_sz = std::max(2048, (n_r + max_blks - 1) / max_blks);
     const int n_blk = (n_r + blk_sz - 1) / blk_sz;
     part_scratch.resize(static_cast<size_t>(n_blk) * layout.total_slots);
-    const int n_tasks = n_c * n_blk;
+
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 1) if (allow_inner_omp)
+#pragma omp parallel for schedule(dynamic, 1) if (n_blk >= 2)
 #endif
-    for (int tid = 0; tid < n_tasks; ++tid) {
-      int ci = tid / n_blk;
-      int blk = tid % n_blk;
+    for (int blk = 0; blk < n_blk; ++blk) {
       int r0 = blk * blk_sz;
       int r1 = std::min(n_r, r0 + blk_sz);
-      BinAcc* dst = part_scratch.data() + static_cast<size_t>(blk) * layout.total_slots + layout.col_off[ci];
-      accum_range(ci, r0, r1, dst);
+      accum_block(r0, r1, part_scratch.data() + static_cast<size_t>(blk) * layout.total_slots);
     }
 
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (allow_inner_omp && n_c >= 2)
+#pragma omp parallel for schedule(static) if (n_c >= 2)
 #endif
     for (int ci = 0; ci < n_c; ++ci) {
       const int nb = layout.col_nb[ci];
       const size_t base = layout.col_off[ci];
-      BinAcc* dst = hist.data() + base;
-      const BinAcc* src0 = part_scratch.data() + base;
+      AccT* dst = hist.data() + base;
+      const AccT* src0 = part_scratch.data() + base;
       for (int s = 0; s <= nb; ++s) dst[s] = src0[s];
       for (int blk = 1; blk < n_blk; ++blk) {
-        const BinAcc* src_b = part_scratch.data() + static_cast<size_t>(blk) * layout.total_slots + base;
-        for (int s = 0; s <= nb; ++s) dst[s].add_from(src_b[s], q_dim);
+        const AccT* src_b = part_scratch.data() + static_cast<size_t>(blk) * layout.total_slots + base;
+        for (int s = 0; s <= nb; ++s) add_acc(dst[s], src_b[s], q_dim);
       }
     }
   }
 
-  double eval_side_score(const BinAcc& side, const double* mu_p,
-                         double eff_lam_l, double eff_lam_s, double eff_min_hess,
-                         int min_cnt) const noexcept {
+  template <typename AccT>
+  double eval_side_score_t(const AccT& side, const double* mu_p,
+                           double eff_lam_l, double eff_lam_s, double eff_min_hess,
+                           int min_cnt) const noexcept {
     if (side.H < eff_min_hess || side.count < min_cnt) return -1e18;
     double inv_H_side = 1.0 / (side.H + eff_lam_l);
     double db_hat = side.G * inv_H_side;
     double score_l = side.G * db_hat;
-    if (q_dim <= 0) return score_l;
-
-    double score_r = 0.0;
-    for (int m = 0; m < q_dim; ++m) {
-      double W_tilde = side.W[m] - mu_p[m] * side.H;
-      double S_tilde = (side.S[m] - mu_p[m] * side.G) - db_hat * W_tilde;
-      double Q_tilde = std::max(0.0, side.Q[m] - 2.0 * mu_p[m] * side.W[m] + mu_p[m] * mu_p[m] * side.H);
-      double Q_schur = std::max(0.0, Q_tilde - (W_tilde * W_tilde) * inv_H_side);
-      score_r += (S_tilde * S_tilde) / (Q_schur + eff_lam_s);
+    if constexpr (!std::is_same_v<AccT, SlopeBinAcc>) {
+      (void)mu_p;
+      (void)eff_lam_s;
+      return score_l;
+    } else {
+      if (q_dim <= 0) return score_l;
+      double score_r = 0.0;
+      for (int m = 0; m < q_dim; ++m) {
+        double W_tilde = side.W[m] - mu_p[m] * side.H;
+        double S_tilde = (side.S[m] - mu_p[m] * side.G) - db_hat * W_tilde;
+        double Q_tilde = std::max(0.0, side.Q[m] - 2.0 * mu_p[m] * side.W[m] + mu_p[m] * mu_p[m] * side.H);
+        double Q_schur = std::max(0.0, Q_tilde - (W_tilde * W_tilde) * inv_H_side);
+        score_r += (S_tilde * S_tilde) / (Q_schur + eff_lam_s);
+      }
+      return score_l + cfg.regime_alpha * score_r;
     }
-    return score_l + cfg.regime_alpha * score_r;
   }
 
-  SplitEval find_best_split(const DualFeatureGrid& feature_grid, const std::vector<int>& cols,
-                            const ColHistLayout& layout, const std::vector<BinAcc>& hist,
-                            const NodeStats& node_stats, int depth,
-                            double h_bar, double h_ref, double sigma2_root, int min_cnt,
-                            bool allow_inner_omp) const {
+  template <typename AccT>
+  SplitEval find_best_split_t(const DualFeatureGrid& feature_grid, const std::vector<int>& cols,
+                              const ColHistLayout& layout, const std::vector<AccT>& hist,
+                              const NodeStats& node_stats, int depth,
+                              double h_bar, double h_ref, double sigma2_root, int min_cnt,
+                              bool allow_inner_omp) const {
+    constexpr bool HasSlope = std::is_same_v<AccT, SlopeBinAcc>;
     SplitEval best;
     if (node_stats.count < 2 * min_cnt || cols.empty()) return best;
 
-    BinAcc parent;
+    AccT parent;
     parent.G = node_stats.G;
     parent.H = node_stats.H;
     parent.count = node_stats.count;
-    for (int m = 0; m < q_dim; ++m) {
-      parent.W[m] = node_stats.W[m];
-      parent.S[m] = node_stats.S[m];
-      parent.Q[m] = node_stats.Q[m];
+    if constexpr (HasSlope) {
+      for (int m = 0; m < q_dim; ++m) {
+        parent.W[m] = node_stats.W[m];
+        parent.S[m] = node_stats.S[m];
+        parent.Q[m] = node_stats.Q[m];
+      }
     }
 
     double eff_min_hess = cfg.min_child_hess * std::max(h_bar, 0.25 * h_ref);
@@ -1547,94 +1785,105 @@ private:
     double two_mu_p[kMaxQ] = {0.0};
     double Sp_c[kMaxQ] = {0.0};
     double Qp_tilde[kMaxQ] = {0.0};
-    double inv_Hp = 1.0 / std::max(1e-12, parent.H);
-    for (int m = 0; m < q_dim; ++m) {
-      double mu = parent.W[m] * inv_Hp;
-      mu_p[m] = mu;
-      mu_p2[m] = mu * mu;
-      two_mu_p[m] = 2.0 * mu;
-      Sp_c[m] = parent.S[m] - mu * parent.G;
-      Qp_tilde[m] = std::max(0.0, parent.Q[m] - two_mu_p[m] * parent.W[m] + mu_p2[m] * parent.H);
+    double sr_P[kMaxQ] = {0.0};
+    if constexpr (HasSlope) {
+      double inv_Hp = 1.0 / std::max(1e-12, parent.H);
+      for (int m = 0; m < q_dim; ++m) {
+        double mu = parent.W[m] * inv_Hp;
+        mu_p[m] = mu;
+        mu_p2[m] = mu * mu;
+        two_mu_p[m] = 2.0 * mu;
+        Sp_c[m] = parent.S[m] - mu * parent.G;
+        Qp_tilde[m] = std::max(0.0, parent.Q[m] - two_mu_p[m] * parent.W[m] + mu_p2[m] * parent.H);
+        sr_P[m] = (Sp_c[m] * Sp_c[m]) / (Qp_tilde[m] + eff_lam_s);
+      }
     }
 
-    double parent_score = eval_side_score(parent, mu_p, eff_lam_l, eff_lam_s, eff_min_hess, min_cnt);
-    double gamma_pen = cfg.min_split_t2 * sigma2;
+    const double sl_P = parent.G * (parent.G / (parent.H + eff_lam_l));
+    const double gamma_pen = cfg.min_split_t2 * sigma2;
     const double reg_alpha = cfg.regime_alpha;
-    const int p_count = parent.count;
+    const double dof_floor = 2.0 * sigma2;
+    const int p_count = static_cast<int>(parent.count);
     const double p_G = parent.G;
     const double p_H = parent.H;
 
-    // Algebraic right-child symmetry helper: W_R_tilde == -W_L_tilde, Q_R_tilde == max(0, Qp_tilde - Q_L_tilde)
-    auto score_split_pair = [&](const BinAcc& left) noexcept -> double {
+    auto compute_split_gain = [&](const AccT& left) noexcept -> double {
       double r_G = p_G - left.G;
       double r_H = std::max(0.0, p_H - left.H);
       double inv_Hl = 1.0 / (left.H + eff_lam_l);
       double inv_Hr = 1.0 / (r_H + eff_lam_l);
       double dbl = left.G * inv_Hl;
       double dbr = r_G * inv_Hr;
-      double sl_total = left.G * dbl + r_G * dbr;
-      if (q_dim <= 0) return sl_total;
-
-      double sr_total = 0.0;
+      double gain_l = (left.G * dbl + r_G * dbr) - sl_P;
+      if constexpr (!HasSlope) {
+        return gain_l - gamma_pen;
+      } else {
+        if (q_dim <= 0) return gain_l - gamma_pen;
+        double gain_r = 0.0;
 #ifdef TABWEAVE_HAS_NEON
-      if (q_dim == 4) {
-        const float64x2_t v_zero = vdupq_n_f64(0.0);
-        const float64x2_t v_lG = vdupq_n_f64(left.G);
-        const float64x2_t v_lH = vdupq_n_f64(left.H);
-        const float64x2_t v_dbl = vdupq_n_f64(dbl);
-        const float64x2_t v_dbr = vdupq_n_f64(dbr);
-        const float64x2_t v_invHl = vdupq_n_f64(inv_Hl);
-        const float64x2_t v_invHr = vdupq_n_f64(inv_Hr);
-        const float64x2_t v_lamS = vdupq_n_f64(eff_lam_s);
+        if (q_dim == 4) {
+          const float64x2_t v_zero = vdupq_n_f64(0.0);
+          const float64x2_t v_lG = vdupq_n_f64(left.G);
+          const float64x2_t v_lH = vdupq_n_f64(left.H);
+          const float64x2_t v_dbl = vdupq_n_f64(dbl);
+          const float64x2_t v_dbr = vdupq_n_f64(dbr);
+          const float64x2_t v_invHl = vdupq_n_f64(inv_Hl);
+          const float64x2_t v_invHr = vdupq_n_f64(inv_Hr);
+          const float64x2_t v_lamS = vdupq_n_f64(eff_lam_s);
+          const float64x2_t v_dof = vdupq_n_f64(dof_floor);
 
-        auto eval_2 = [&](int idx) noexcept -> float64x2_t {
-          float64x2_t v_mu = vld1q_f64(mu_p + idx);
-          float64x2_t v_mu2 = vld1q_f64(mu_p2 + idx);
-          float64x2_t v_2mu = vld1q_f64(two_mu_p + idx);
-          float64x2_t v_Sp = vld1q_f64(Sp_c + idx);
-          float64x2_t v_Qp = vld1q_f64(Qp_tilde + idx);
-          float64x2_t v_W = vld1q_f64(left.W + idx);
-          float64x2_t v_S = vld1q_f64(left.S + idx);
-          float64x2_t v_Q = vld1q_f64(left.Q + idx);
+          auto eval_2 = [&](int idx) noexcept -> float64x2_t {
+            float64x2_t v_mu = vld1q_f64(mu_p + idx);
+            float64x2_t v_mu2 = vld1q_f64(mu_p2 + idx);
+            float64x2_t v_2mu = vld1q_f64(two_mu_p + idx);
+            float64x2_t v_Sp = vld1q_f64(Sp_c + idx);
+            float64x2_t v_Qp = vld1q_f64(Qp_tilde + idx);
+            float64x2_t v_srP = vld1q_f64(sr_P + idx);
+            float64x2_t v_W = vld1q_f64(left.W + idx);
+            float64x2_t v_S = vld1q_f64(left.S + idx);
+            float64x2_t v_Q = vld1q_f64(left.Q + idx);
 
-          float64x2_t Wt = vfmsq_f64(v_W, v_mu, v_lH);
-          float64x2_t SLc = vfmsq_f64(v_S, v_mu, v_lG);
-          float64x2_t SRc = vsubq_f64(v_Sp, SLc);
+            float64x2_t Wt = vfmsq_f64(v_W, v_mu, v_lH);
+            float64x2_t SLc = vfmsq_f64(v_S, v_mu, v_lG);
+            float64x2_t SRc = vsubq_f64(v_Sp, SLc);
 
-          float64x2_t St_l = vfmsq_f64(SLc, v_dbl, Wt);
-          float64x2_t St_r = vfmaq_f64(SRc, v_dbr, Wt); // -dbr * (-Wt) == +dbr * Wt
+            float64x2_t St_l = vfmsq_f64(SLc, v_dbl, Wt);
+            float64x2_t St_r = vfmaq_f64(SRc, v_dbr, Wt);
 
-          float64x2_t Q_t1 = vfmsq_f64(v_Q, v_2mu, v_W);
-          float64x2_t QL_t = vmaxq_f64(v_zero, vfmaq_f64(Q_t1, v_mu2, v_lH));
-          float64x2_t QR_t = vmaxq_f64(v_zero, vsubq_f64(v_Qp, QL_t));
+            float64x2_t Q_t1 = vfmsq_f64(v_Q, v_2mu, v_W);
+            float64x2_t QL_t = vmaxq_f64(v_zero, vfmaq_f64(Q_t1, v_mu2, v_lH));
+            float64x2_t QR_t = vmaxq_f64(v_zero, vsubq_f64(v_Qp, QL_t));
 
-          float64x2_t Wt2 = vmulq_f64(Wt, Wt);
-          float64x2_t Qs_l = vmaxq_f64(v_zero, vfmsq_f64(QL_t, Wt2, v_invHl));
-          float64x2_t Qs_r = vmaxq_f64(v_zero, vfmsq_f64(QR_t, Wt2, v_invHr));
+            float64x2_t Wt2 = vmulq_f64(Wt, Wt);
+            float64x2_t Qs_l = vmaxq_f64(v_zero, vfmsq_f64(QL_t, Wt2, v_invHl));
+            float64x2_t Qs_r = vmaxq_f64(v_zero, vfmsq_f64(QR_t, Wt2, v_invHr));
 
-          float64x2_t term_l = vdivq_f64(vmulq_f64(St_l, St_l), vaddq_f64(Qs_l, v_lamS));
-          float64x2_t term_r = vdivq_f64(vmulq_f64(St_r, St_r), vaddq_f64(Qs_r, v_lamS));
-          return vaddq_f64(term_l, term_r);
-        };
-        float64x2_t s_tot = vaddq_f64(eval_2(0), eval_2(2));
-        sr_total = vgetq_lane_f64(s_tot, 0) + vgetq_lane_f64(s_tot, 1);
-        return sl_total + reg_alpha * sr_total;
-      }
+            float64x2_t term_l = vdivq_f64(vmulq_f64(St_l, St_l), vaddq_f64(Qs_l, v_lamS));
+            float64x2_t term_r = vdivq_f64(vmulq_f64(St_r, St_r), vaddq_f64(Qs_r, v_lamS));
+            float64x2_t excess = vsubq_f64(vsubq_f64(vaddq_f64(term_l, term_r), v_srP), v_dof);
+            return vmaxq_f64(v_zero, excess);
+          };
+          float64x2_t g_tot = vaddq_f64(eval_2(0), eval_2(2));
+          gain_r = vgetq_lane_f64(g_tot, 0) + vgetq_lane_f64(g_tot, 1);
+          return (gain_l + reg_alpha * gain_r) - gamma_pen;
+        }
 #endif
-      for (int m = 0; m < q_dim; ++m) {
-        double W_t = left.W[m] - mu_p[m] * left.H;
-        double SL_c = left.S[m] - mu_p[m] * left.G;
-        double SR_c = Sp_c[m] - SL_c;
-        double St_l = SL_c - dbl * W_t;
-        double St_r = SR_c + dbr * W_t;
-        double QL_t = std::max(0.0, left.Q[m] - two_mu_p[m] * left.W[m] + mu_p2[m] * left.H);
-        double QR_t = std::max(0.0, Qp_tilde[m] - QL_t);
-        double Wt2 = W_t * W_t;
-        double Qs_l = std::max(0.0, QL_t - Wt2 * inv_Hl);
-        double Qs_r = std::max(0.0, QR_t - Wt2 * inv_Hr);
-        sr_total += (St_l * St_l) / (Qs_l + eff_lam_s) + (St_r * St_r) / (Qs_r + eff_lam_s);
+        for (int m = 0; m < q_dim; ++m) {
+          double W_t = left.W[m] - mu_p[m] * left.H;
+          double SL_c = left.S[m] - mu_p[m] * left.G;
+          double SR_c = Sp_c[m] - SL_c;
+          double St_l = SL_c - dbl * W_t;
+          double St_r = SR_c + dbr * W_t;
+          double QL_t = std::max(0.0, left.Q[m] - two_mu_p[m] * left.W[m] + mu_p2[m] * left.H);
+          double QR_t = std::max(0.0, Qp_tilde[m] - QL_t);
+          double Wt2 = W_t * W_t;
+          double Qs_l = std::max(0.0, QL_t - Wt2 * inv_Hl);
+          double Qs_r = std::max(0.0, QR_t - Wt2 * inv_Hr);
+          double sr_sum = (St_l * St_l) / (Qs_l + eff_lam_s) + (St_r * St_r) / (Qs_r + eff_lam_s);
+          gain_r += std::max(0.0, (sr_sum - sr_P[m]) - dof_floor);
+        }
+        return (gain_l + reg_alpha * gain_r) - gamma_pen;
       }
-      return sl_total + reg_alpha * sr_total;
     };
 
     const int n_c = static_cast<int>(cols.size());
@@ -1646,31 +1895,32 @@ private:
       int j = cols[ci];
       if (feature_grid.cols[j].is_constant && !feature_grid.cols[j].has_missing) continue;
       int nb = layout.col_nb[ci];
-      const BinAcc* col_h = hist.data() + layout.col_off[ci];
-      const BinAcc& miss_acc = col_h[nb];
+      const AccT* col_h = hist.data() + layout.col_off[ci];
+      const AccT& miss_acc = col_h[nb];
       if (nb <= 1 && miss_acc.count == 0) continue;
 
       SplitEval& cb = col_best[ci];
       int max_dir = (miss_acc.count > 0) ? 2 : 1;
       for (int dir = 0; dir < max_dir; ++dir) {
         bool miss_left = (dir == 0);
-        BinAcc left;
-        left.reset(q_dim);
-        if (miss_left) left.add_from(miss_acc, q_dim);
+        AccT left;
+        reset_acc(left, q_dim);
+        if (miss_left) add_acc(left, miss_acc, q_dim);
 
         int max_b_split = (miss_acc.count > 0) ? (nb - 1) : (nb - 2);
         for (int b = 0; b <= max_b_split; ++b) {
           if (col_h[b].count == 0 && (b > 0 || !miss_left || miss_acc.count == 0)) continue;
-          if (col_h[b].count > 0) left.add_from(col_h[b], q_dim);
-          int r_cnt = p_count - left.count;
+          if (col_h[b].count > 0) add_acc(left, col_h[b], q_dim);
+          int r_cnt = p_count - static_cast<int>(left.count);
           double r_H = p_H - left.H;
           if (r_cnt < min_cnt || r_H < eff_min_hess) break;
           if (left.count < min_cnt || left.H < eff_min_hess) continue;
 
-          double gain = (score_split_pair(left) - parent_score) - gamma_pen;
+          double gain = compute_split_gain(left);
           if (gain > cb.gain) {
             cb.valid = true;
             cb.is_cat_split = false;
+            cb.is_hi_cat = false;
             cb.feature = j;
             cb.bin_thr = static_cast<uint8_t>(b);
             cb.cat_left_mask = 0ULL;
@@ -1680,54 +1930,61 @@ private:
         }
       }
 
-      if (cfg.enable_cat_splits && feature_grid.cols[j].is_discrete && nb >= 3 && nb <= 20) {
-        uint8_t ord[24];
+      if (cfg.enable_cat_splits && feature_grid.cols[j].is_discrete && nb >= 3 && nb <= 254) {
+        uint8_t ord[256];
         int k_act = 0;
-        uint64_t empty_mask = 0ULL;
+        std::array<uint64_t, 4> empty_mask4 = {0ULL, 0ULL, 0ULL, 0ULL};
         for (int b = 0; b < nb; ++b) {
           if (col_h[b].count > 0) {
             ord[k_act++] = static_cast<uint8_t>(b);
           } else {
-            empty_mask |= (1ULL << b);
+            empty_mask4[b >> 6] |= (1ULL << (b & 63));
           }
         }
         if (k_act >= 3 && node_stats.count >= std::max(8 * min_cnt, 16 * k_act)) {
           double lam_cat = eff_lam_l + 15.0 * h_bar;
-          double key[24];
+          double key[256];
           for (int p = 0; p < k_act; ++p) {
-            uint8_t b = ord[p];
-            key[b] = col_h[b].G / (col_h[b].H + lam_cat);
+            uint8_t bv = ord[p];
+            key[bv] = col_h[bv].G / (col_h[bv].H + lam_cat);
           }
           std::sort(ord, ord + k_act, [&](uint8_t a, uint8_t b) {
             return (key[a] != key[b]) ? (key[a] < key[b]) : (a < b);
           });
-          double cat_gamma_pen = gamma_pen +
-                                 (1.0 * static_cast<double>(k_act - 2) +
-                                  0.5 * std::log2(static_cast<double>(k_act))) * sigma2;
+          double cat_pen = (1.0 * static_cast<double>(k_act - 2) +
+                            0.5 * std::log2(static_cast<double>(k_act))) * sigma2;
+          const bool use_hi_cat = (nb > 64);
           for (int dir = 0; dir < max_dir; ++dir) {
             bool miss_left = (dir == 0);
-            BinAcc left;
-            left.reset(q_dim);
-            if (miss_left) left.add_from(miss_acc, q_dim);
-            uint64_t mask = 0ULL;
+            AccT left;
+            reset_acc(left, q_dim);
+            if (miss_left) add_acc(left, miss_acc, q_dim);
+            std::array<uint64_t, 4> mask4 = {0ULL, 0ULL, 0ULL, 0ULL};
             for (int p = 0; p < k_act - 1; ++p) {
-              uint8_t b = ord[p];
-              mask |= (1ULL << b);
-              left.add_from(col_h[b], q_dim);
-              int r_cnt = p_count - left.count;
+              uint8_t bv = ord[p];
+              mask4[bv >> 6] |= (1ULL << (bv & 63));
+              add_acc(left, col_h[bv], q_dim);
+              int r_cnt = p_count - static_cast<int>(left.count);
               double r_H = p_H - left.H;
               if (r_cnt < min_cnt || r_H < eff_min_hess) break;
               if (left.count < min_cnt || left.H < eff_min_hess) continue;
 
-              double gain = (score_split_pair(left) - parent_score) - cat_gamma_pen;
+              double gain = compute_split_gain(left) - cat_pen;
               if (gain > cb.gain) {
                 cb.valid = true;
                 cb.is_cat_split = true;
+                cb.is_hi_cat = use_hi_cat;
                 cb.feature = j;
                 cb.bin_thr = 0;
-                cb.cat_left_mask = (left.count > r_cnt) ? (mask | empty_mask) : mask;
                 cb.missing_go_left = miss_left;
                 cb.gain = gain;
+                if (!use_hi_cat) {
+                  cb.cat_left_mask = (left.count > r_cnt) ? (mask4[0] | empty_mask4[0]) : mask4[0];
+                } else {
+                  for (int w = 0; w < 4; ++w) {
+                    cb.hi_cat_mask[w] = (left.count > r_cnt) ? (mask4[w] | empty_mask4[w]) : mask4[w];
+                  }
+                }
               }
             }
           }
@@ -1743,79 +2000,99 @@ private:
     return best;
   }
 
+  template <typename AccT>
   struct PendingNode {
     int node_id = 0;
     int depth = 0;
-    NodePrior prior;
+    int hist_slot = -1;
+    int buf_id = 0;
+    int begin = 0;
+    int end = 0;
+    double parent_b_hat = 0.0;
     NodeStats stats;
-    std::vector<int> rows;
-    std::vector<BinAcc> hist;
     SplitEval split;
   };
 
-  void fit_adaptive_tree(const DualFeatureGrid& feature_grid, const EncodedGrid& grid,
-                         const std::vector<int>& sub_idx, const std::vector<int>& cols,
-                         const double* g_sub, const double* h_sub, const Eigen::MatrixXd* psi_mat,
-                         int max_depth, int max_leaves, int min_cnt,
-                         RegimeTree& tree, std::vector<SplitKnot>& out_knots,
-                         double round_lr_scale = 1.0, bool allow_inner_omp = false) const {
-    tree.nodes.clear();
-    tree.nodes.reserve(max_leaves * 2 + 1);
-    const int m_rows = static_cast<int>(sub_idx.size());
-    if (m_rows <= 0) return;
+  struct LeafFinalizeTask {
+    int node_id = 0;
+    int depth = 0;
+    int buf_id = 0;
+    int begin = 0;
+    int end = 0;
+    double parent_b_hat = 0.0;
+    NodeStats stats;
+  };
 
-    std::vector<TreeRowData> rdata = build_tree_row_data(sub_idx, g_sub, h_sub, psi_mat, allow_inner_omp);
-    std::vector<int> root_local(m_rows);
-    std::iota(root_local.begin(), root_local.end(), 0);
-
-    NodeStats root_stats = compute_node_stats(root_local, rdata, allow_inner_omp);
-    double h_bar = std::max(1e-4, root_stats.H / std::max(1.0, static_cast<double>(m_rows)));
-    double h_ref = (task == TaskType::Regression)
-                       ? h_bar
-                       : std::max(h_bar, root_stats.H2 / std::max(1e-12, root_stats.H));
-    double sigma2_root = (task == TaskType::Regression)
-                             ? std::max(1e-10, root_stats.g2_over_h / std::max(1.0, static_cast<double>(m_rows)))
-                             : 1.0;
-    if (task == TaskType::Regression) {
-      const double g2_cap = 25.0 * sigma2_root;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 1) if (allow_inner_omp && m_rows >= 8192)
-#endif
-      for (int li = 0; li < m_rows; ++li) {
-        if (rdata[li].g2_over_h > g2_cap) rdata[li].g2_over_h = g2_cap;
-      }
-    }
-    double eff_lam_l = cfg.lambda_level * h_bar;
-    double eff_lam_s = cfg.lambda_slope * h_ref;
-    double tau0 = 2.0 * h_bar;
-    double tau1 = 4.0 * h_ref;
+  template <typename AccT>
+  void fit_adaptive_tree_t(const DualFeatureGrid& feature_grid, const EncodedGrid& grid,
+                           std::vector<TreeRowData>& rdata, std::vector<double>& row_g2,
+                           const NodeStats& root_stats, const std::vector<int>& cols,
+                           int m_rows, int max_depth, int max_leaves, int min_cnt,
+                           RegimeTree& tree, std::vector<SplitKnot>& out_knots,
+                           double round_lr_scale, bool allow_inner_omp) const {
+    const double h_bar = std::max(1e-4, root_stats.H / std::max(1.0, static_cast<double>(m_rows)));
+    const double h_ref = (task == TaskType::Regression)
+                             ? h_bar
+                             : std::max(h_bar, root_stats.H2 / std::max(1e-12, root_stats.H));
+    const double sigma2_root = (task == TaskType::Regression)
+                                   ? std::max(1e-10, root_stats.g2_over_h / std::max(1.0, static_cast<double>(m_rows)))
+                                   : 1.0;
+    const double eff_lam_l = cfg.lambda_level * h_bar;
+    const double eff_lam_s = cfg.lambda_slope * h_ref;
+    const double tau0 = ((m_rows >= 10000) ? 1.5 : 2.0) * h_bar;
 
     RegimeNode root_node;
-    NodePrior zero_prior;
-    NodePrior root_prior = compute_node_prior(root_stats, zero_prior,
-                                              eff_lam_l, eff_lam_s, tau0, tau1, sigma2_root, true, root_node,
-                                              round_lr_scale);
     tree.nodes.push_back(root_node);
 
     ColHistLayout layout;
     layout.build(feature_grid, cols);
-    std::vector<BinAcc> part_scratch;
+    std::vector<AccT> part_scratch;
 
-    PendingNode p0;
+    std::vector<int> buf[2] = {std::vector<int>(m_rows), std::vector<int>(m_rows)};
+    std::iota(buf[0].begin(), buf[0].end(), 0);
+    std::vector<uint8_t> part_flags(m_rows, 0);
+
+    std::vector<std::vector<AccT>> hist_slabs;
+    std::vector<int> free_slabs;
+    auto alloc_slab = [&]() -> int {
+      if (!free_slabs.empty()) {
+        int s = free_slabs.back();
+        free_slabs.pop_back();
+        return s;
+      }
+      int s = static_cast<int>(hist_slabs.size());
+      hist_slabs.emplace_back();
+      return s;
+    };
+    auto release_slab = [&](int s) {
+      if (s >= 0) free_slabs.push_back(s);
+    };
+
+    std::vector<PendingNode<AccT>> pool;
+    std::vector<LeafFinalizeTask> final_leaves;
+
+    PendingNode<AccT> p0;
     p0.node_id = 0;
     p0.depth = 0;
-    p0.prior = root_prior;
+    p0.hist_slot = alloc_slab();
+    p0.buf_id = 0;
+    p0.begin = 0;
+    p0.end = m_rows;
+    p0.parent_b_hat = 0.0;
     p0.stats = root_stats;
-    p0.rows = std::move(root_local);
-    build_histograms(grid, p0.rows, cols, layout, rdata, p0.hist, part_scratch, allow_inner_omp);
-    p0.split = find_best_split(feature_grid, cols, layout, p0.hist, p0.stats, 0, h_bar, h_ref, sigma2_root, min_cnt,
-                               allow_inner_omp);
-
-    std::vector<PendingNode> pool;
-    pool.push_back(std::move(p0));
+    build_histograms_t(grid, buf[0].data(), m_rows, cols, layout, rdata, hist_slabs[p0.hist_slot], part_scratch,
+                       allow_inner_omp);
+    p0.split = find_best_split_t(feature_grid, cols, layout, hist_slabs[p0.hist_slot], p0.stats, 0, h_bar, h_ref,
+                                 sigma2_root, min_cnt, allow_inner_omp);
+    if (max_leaves > 1 && p0.depth < max_depth && p0.split.valid) {
+      pool.push_back(std::move(p0));
+    } else {
+      release_slab(p0.hist_slot);
+      final_leaves.push_back(LeafFinalizeTask{0, 0, 0, 0, m_rows, 0.0, root_stats});
+    }
 
     int num_leaves = 1;
-    while (num_leaves < max_leaves) {
+    while (num_leaves < max_leaves && !pool.empty()) {
       int best_idx = -1;
       double best_g = 0.0;
       for (int k = 0; k < static_cast<int>(pool.size()); ++k) {
@@ -1826,177 +2103,311 @@ private:
       }
       if (best_idx < 0) break;
 
-      PendingNode cur = std::move(pool[best_idx]);
+      PendingNode<AccT> cur = pool[best_idx];
       pool.erase(pool.begin() + best_idx);
 
       const SplitEval& sp = cur.split;
       out_knots.push_back(SplitKnot{sp.feature, sp.bin_thr, 0.0f, sp.gain, sp.is_cat_split});
 
-      std::vector<int> left_rows, right_rows;
-      left_rows.reserve(cur.rows.size());
-      right_rows.reserve(cur.rows.size());
-      double l_g2 = 0.0, r_g2 = 0.0;
+      const int cur_len = cur.end - cur.begin;
+      const int src_b = cur.buf_id;
+      const int dst_b = src_b ^ 1;
+      const int* src_ptr = buf[src_b].data() + cur.begin;
+      int* dst_ptr = buf[dst_b].data() + cur.begin;
+      uint8_t* pf_ptr = part_flags.data() + cur.begin;
       const uint8_t* bcol = grid.bin_col(sp.feature);
-      if (sp.is_cat_split) {
-        const uint64_t mask = sp.cat_left_mask;
-        const bool miss_l = sp.missing_go_left;
-        for (int li : cur.rows) {
-          const TreeRowData& rd = rdata[li];
-          uint8_t b = bcol[rd.row_idx];
-          bool go_left = (b == kMissingBin) ? miss_l : ((b < 64) ? (((mask >> b) & 1ULL) != 0ULL) : false);
-          if (go_left) {
-            left_rows.push_back(li);
-            l_g2 += rd.g2_over_h;
+      const bool is_reg = !row_g2.empty();
+      const double* g2_ptr = is_reg ? row_g2.data() : nullptr;
+
+      constexpr int kPartBlk = 8192;
+      const int n_pblk = (!allow_inner_omp || cur_len < 2 * kPartBlk) ? 1 : ((cur_len + kPartBlk - 1) / kPartBlk);
+      std::vector<int> blk_nl(n_pblk, 0);
+      std::vector<double> blk_lg2(n_pblk, 0.0), blk_rg2(n_pblk, 0.0);
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1) if (n_pblk >= 2)
+#endif
+      for (int blk = 0; blk < n_pblk; ++blk) {
+        int r0 = (n_pblk == 1) ? 0 : (blk * kPartBlk);
+        int r1 = (n_pblk == 1) ? cur_len : std::min(cur_len, r0 + kPartBlk);
+        int cnt_l = 0;
+        double lg2 = 0.0, rg2 = 0.0;
+        if (sp.is_cat_split) {
+          const bool miss_l = sp.missing_go_left;
+          if (sp.is_hi_cat) {
+            const auto& hm = sp.hi_cat_mask;
+            for (int i = r0; i < r1; ++i) {
+              int li = src_ptr[i];
+              uint8_t bv = bcol[rdata[li].row_idx];
+              bool gl = (bv == kMissingBin) ? miss_l : ((bv < 254) ? (((hm[bv >> 6] >> (bv & 63)) & 1ULL) != 0ULL) : false);
+              pf_ptr[i] = gl ? 1 : 0;
+              cnt_l += gl ? 1 : 0;
+              if (is_reg) { if (gl) lg2 += g2_ptr[li]; else rg2 += g2_ptr[li]; }
+            }
           } else {
-            right_rows.push_back(li);
-            r_g2 += rd.g2_over_h;
+            const uint64_t mask = sp.cat_left_mask;
+            for (int i = r0; i < r1; ++i) {
+              int li = src_ptr[i];
+              uint8_t bv = bcol[rdata[li].row_idx];
+              bool gl = (bv == kMissingBin) ? miss_l : ((bv < 64) ? (((mask >> bv) & 1ULL) != 0ULL) : false);
+              pf_ptr[i] = gl ? 1 : 0;
+              cnt_l += gl ? 1 : 0;
+              if (is_reg) { if (gl) lg2 += g2_ptr[li]; else rg2 += g2_ptr[li]; }
+            }
+          }
+        } else {
+          const uint8_t thr = sp.bin_thr;
+          const bool miss_l = sp.missing_go_left;
+          for (int i = r0; i < r1; ++i) {
+            int li = src_ptr[i];
+            uint8_t bv = bcol[rdata[li].row_idx];
+            bool gl = (bv == kMissingBin) ? miss_l : (bv <= thr);
+            pf_ptr[i] = gl ? 1 : 0;
+            cnt_l += gl ? 1 : 0;
+            if (is_reg) { if (gl) lg2 += g2_ptr[li]; else rg2 += g2_ptr[li]; }
           }
         }
-      } else {
-        const uint8_t thr = sp.bin_thr;
-        const bool miss_l = sp.missing_go_left;
-        for (int li : cur.rows) {
-          const TreeRowData& rd = rdata[li];
-          uint8_t b = bcol[rd.row_idx];
-          bool go_left = (b == kMissingBin) ? miss_l : (b <= thr);
-          if (go_left) {
-            left_rows.push_back(li);
-            l_g2 += rd.g2_over_h;
-          } else {
-            right_rows.push_back(li);
-            r_g2 += rd.g2_over_h;
-          }
+        blk_nl[blk] = cnt_l;
+        blk_lg2[blk] = lg2;
+        blk_rg2[blk] = rg2;
+      }
+
+      int nL = 0;
+      double l_g2 = 0.0, r_g2 = 0.0;
+      std::vector<int> off_l(n_pblk, 0), off_r(n_pblk, 0);
+      for (int blk = 0; blk < n_pblk; ++blk) {
+        int r0 = (n_pblk == 1) ? 0 : (blk * kPartBlk);
+        int r1 = (n_pblk == 1) ? cur_len : std::min(cur_len, r0 + kPartBlk);
+        int bl = blk_nl[blk];
+        int br = (r1 - r0) - bl;
+        off_l[blk] = nL;
+        off_r[blk] = r0 - nL;
+        nL += bl;
+        l_g2 += blk_lg2[blk];
+        r_g2 += blk_rg2[blk];
+        (void)br;
+      }
+      const int nR = cur_len - nL;
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1) if (n_pblk >= 2)
+#endif
+      for (int blk = 0; blk < n_pblk; ++blk) {
+        int r0 = (n_pblk == 1) ? 0 : (blk * kPartBlk);
+        int r1 = (n_pblk == 1) ? cur_len : std::min(cur_len, r0 + kPartBlk);
+        int wl = off_l[blk];
+        int wr = nL + off_r[blk];
+        for (int i = r0; i < r1; ++i) {
+          int li = src_ptr[i];
+          if (pf_ptr[i]) dst_ptr[wl++] = li;
+          else dst_ptr[wr++] = li;
         }
       }
 
+      const int l_begin = cur.begin;
+      const int l_end = cur.begin + nL;
+      const int r_begin = l_end;
+      const int r_end = cur.end;
+
       int l_id = static_cast<int>(tree.nodes.size());
       int r_id = l_id + 1;
-      tree.nodes[cur.node_id].is_leaf = false;
-      tree.nodes[cur.node_id].is_cat_split = sp.is_cat_split;
-      tree.nodes[cur.node_id].feature = sp.feature;
-      tree.nodes[cur.node_id].bin_thr = sp.bin_thr;
-      tree.nodes[cur.node_id].cat_left_mask = sp.cat_left_mask;
-      tree.nodes[cur.node_id].missing_go_left = sp.missing_go_left;
-      tree.nodes[cur.node_id].left_child = l_id;
-      tree.nodes[cur.node_id].right_child = r_id;
-      tree.nodes[cur.node_id].gain = sp.gain;
-      tree.nodes[cur.node_id].delta_b = 0.0;
-      for (int m = 0; m < kMaxQ; ++m) tree.nodes[cur.node_id].delta_u[m] = 0.0;
+      RegimeNode& pnd = tree.nodes[cur.node_id];
+      pnd.set_leaf(false);
+      pnd.set_cat_split(sp.is_cat_split);
+      pnd.set_hi_cat(sp.is_cat_split && sp.is_hi_cat);
+      pnd.set_missing_go_left(sp.missing_go_left);
+      pnd.feature = sp.feature;
+      pnd.bin_thr = sp.bin_thr;
+      pnd.left_child = l_id;
+      pnd.right_child = r_id;
+      if (sp.is_cat_split && sp.is_hi_cat) {
+        uint64_t midx = static_cast<uint64_t>(tree.hi_cat_masks.size());
+        tree.hi_cat_masks.push_back(sp.hi_cat_mask);
+        pnd.cat_left_mask = midx;
+      } else {
+        pnd.cat_left_mask = sp.cat_left_mask;
+      }
+      pnd.delta_b = 0.0f;
+      for (int m = 0; m < kMaxQ; ++m) {
+        pnd.delta_u[m] = 0.0f;
+        pnd.psi_mu[m] = 0.0f;
+        pnd.psi_rad[m] = 0.0f;
+      }
 
       RegimeNode ln, rn;
+      tree.nodes.push_back(ln);
+      tree.nodes.push_back(rn);
+      num_leaves += 1;
+
+      double cur_lam_l = eff_lam_l * (1.0 + 0.15 * cur.depth);
+      double cur_b_hat = std::clamp((-cur.stats.G + tau0 * cur.parent_b_hat) / (cur.stats.H + cur_lam_l + tau0),
+                                    -5.0, 5.0);
+
       int next_d = cur.depth + 1;
-      double lam_l_d = eff_lam_l * (1.0 + 0.15 * next_d);
-      double lam_s_d = eff_lam_s * (1.0 + 0.35 * next_d);
-      bool will_expand = !cols.empty() && next_d < max_depth && (num_leaves + 1) < max_leaves &&
-                         (static_cast<int>(left_rows.size()) >= 2 * min_cnt ||
-                          static_cast<int>(right_rows.size()) >= 2 * min_cnt);
+      bool will_expand = !cols.empty() && next_d < max_depth && (num_leaves) < max_leaves &&
+                         (nL >= 2 * min_cnt || nR >= 2 * min_cnt);
       if (will_expand) {
-        PendingNode pl, pr;
-        pl.node_id = l_id; pl.depth = next_d; pl.rows = std::move(left_rows);
-        pr.node_id = r_id; pr.depth = next_d; pr.rows = std::move(right_rows);
-
-        bool left_smaller = (pl.rows.size() <= pr.rows.size());
-        std::vector<BinAcc>& small_h = left_smaller ? pl.hist : pr.hist;
-        std::vector<BinAcc>& large_h = left_smaller ? pr.hist : pl.hist;
-        const std::vector<int>& small_rows = left_smaller ? pl.rows : pr.rows;
-
-        build_histograms(grid, small_rows, cols, layout, rdata, small_h, part_scratch, allow_inner_omp);
-        large_h.resize(layout.total_slots);
-        for (size_t s = 0; s < layout.total_slots; ++s) {
-          large_h[s].sub_from(cur.hist[s], small_h[s], q_dim);
+        bool left_smaller = (nL <= nR);
+        int small_slab = alloc_slab();
+        int large_slab = cur.hist_slot; // Reuse parent's slab in-place via sub_inplace!
+        const int* small_rows_ptr = buf[dst_b].data() + (left_smaller ? l_begin : r_begin);
+        const int small_n = left_smaller ? nL : nR;
+        build_histograms_t(grid, small_rows_ptr, small_n, cols, layout, rdata,
+                           hist_slabs[small_slab], part_scratch, allow_inner_omp);
+        AccT* l_ptr = hist_slabs[large_slab].data();
+        const AccT* s_ptr = hist_slabs[small_slab].data();
+        for (size_t sl = 0; sl < layout.total_slots; ++sl) {
+          sub_acc_inplace(l_ptr[sl], s_ptr[sl], q_dim);
         }
 
+        int l_slab = left_smaller ? small_slab : large_slab;
+        int r_slab = left_smaller ? large_slab : small_slab;
         const int nb0 = layout.col_nb[0];
-        NodeStats l_stats = node_stats_from_hist(pl.hist, nb0, l_g2);
-        NodeStats r_stats = node_stats_from_hist(pr.hist, nb0, r_g2);
-        NodePrior lp = compute_node_prior(l_stats, cur.prior,
-                                          lam_l_d, lam_s_d, tau0, tau1, sigma2_root, true, ln, round_lr_scale);
-        NodePrior rp = compute_node_prior(r_stats, cur.prior,
-                                          lam_l_d, lam_s_d, tau0, tau1, sigma2_root, true, rn, round_lr_scale);
-        tree.nodes.push_back(ln);
-        tree.nodes.push_back(rn);
-        num_leaves += 1;
+        NodeStats l_stats = node_stats_from_hist_t(hist_slabs[l_slab].data(), nb0, l_g2, cur.stats.H2 * (static_cast<double>(nL) / std::max(1, cur_len)));
+        NodeStats r_stats = node_stats_from_hist_t(hist_slabs[r_slab].data(), nb0, r_g2, cur.stats.H2 * (static_cast<double>(nR) / std::max(1, cur_len)));
 
-        pl.prior = lp; pl.stats = l_stats;
-        pr.prior = rp; pr.stats = r_stats;
-
-        if (static_cast<int>(pl.rows.size()) >= 2 * min_cnt) {
-          pl.split = find_best_split(feature_grid, cols, layout, pl.hist, pl.stats, pl.depth, h_bar, h_ref, sigma2_root,
-                                     min_cnt, allow_inner_omp);
-          if (pl.split.valid) pool.push_back(std::move(pl));
+        if (nL >= 2 * min_cnt) {
+          PendingNode<AccT> pl;
+          pl.node_id = l_id; pl.depth = next_d; pl.hist_slot = l_slab;
+          pl.buf_id = dst_b; pl.begin = l_begin; pl.end = l_end;
+          pl.parent_b_hat = cur_b_hat; pl.stats = l_stats;
+          pl.split = find_best_split_t(feature_grid, cols, layout, hist_slabs[l_slab], l_stats, next_d,
+                                       h_bar, h_ref, sigma2_root, min_cnt, allow_inner_omp);
+          if (pl.split.valid) {
+            pool.push_back(std::move(pl));
+          } else {
+            release_slab(l_slab);
+            final_leaves.push_back(LeafFinalizeTask{l_id, next_d, dst_b, l_begin, l_end, cur_b_hat, l_stats});
+          }
+        } else {
+          release_slab(l_slab);
+          final_leaves.push_back(LeafFinalizeTask{l_id, next_d, dst_b, l_begin, l_end, cur_b_hat, l_stats});
         }
-        if (static_cast<int>(pr.rows.size()) >= 2 * min_cnt) {
-          pr.split = find_best_split(feature_grid, cols, layout, pr.hist, pr.stats, pr.depth, h_bar, h_ref, sigma2_root,
-                                     min_cnt, allow_inner_omp);
-          if (pr.split.valid) pool.push_back(std::move(pr));
+
+        if (nR >= 2 * min_cnt) {
+          PendingNode<AccT> pr;
+          pr.node_id = r_id; pr.depth = next_d; pr.hist_slot = r_slab;
+          pr.buf_id = dst_b; pr.begin = r_begin; pr.end = r_end;
+          pr.parent_b_hat = cur_b_hat; pr.stats = r_stats;
+          pr.split = find_best_split_t(feature_grid, cols, layout, hist_slabs[r_slab], r_stats, next_d,
+                                       h_bar, h_ref, sigma2_root, min_cnt, allow_inner_omp);
+          if (pr.split.valid) {
+            pool.push_back(std::move(pr));
+          } else {
+            release_slab(r_slab);
+            final_leaves.push_back(LeafFinalizeTask{r_id, next_d, dst_b, r_begin, r_end, cur_b_hat, r_stats});
+          }
+        } else {
+          release_slab(r_slab);
+          final_leaves.push_back(LeafFinalizeTask{r_id, next_d, dst_b, r_begin, r_end, cur_b_hat, r_stats});
         }
       } else {
-        NodeStats l_stats = compute_node_stats(left_rows, rdata, allow_inner_omp);
-        NodeStats r_stats = compute_node_stats(right_rows, rdata, allow_inner_omp);
-        compute_node_prior(l_stats, cur.prior,
-                           lam_l_d, lam_s_d, tau0, tau1, sigma2_root, true, ln, round_lr_scale);
-        compute_node_prior(r_stats, cur.prior,
-                           lam_l_d, lam_s_d, tau0, tau1, sigma2_root, true, rn, round_lr_scale);
-        tree.nodes.push_back(ln);
-        tree.nodes.push_back(rn);
-        num_leaves += 1;
+        release_slab(cur.hist_slot);
+        NodeStats l_stats = compute_node_stats(buf[dst_b].data() + l_begin, nL, rdata, g2_ptr, allow_inner_omp);
+        NodeStats r_stats = compute_node_stats(buf[dst_b].data() + r_begin, nR, rdata, g2_ptr, allow_inner_omp);
+        final_leaves.push_back(LeafFinalizeTask{l_id, next_d, dst_b, l_begin, l_end, cur_b_hat, l_stats});
+        final_leaves.push_back(LeafFinalizeTask{r_id, next_d, dst_b, r_begin, r_end, cur_b_hat, r_stats});
+      }
+    }
+
+    for (auto& rem : pool) {
+      release_slab(rem.hist_slot);
+      final_leaves.push_back(LeafFinalizeTask{rem.node_id, rem.depth, rem.buf_id, rem.begin, rem.end,
+                                              rem.parent_b_hat, rem.stats});
+    }
+
+    const int n_final = static_cast<int>(final_leaves.size());
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1) if (allow_inner_omp && n_final >= 4 && m_rows >= 4096)
+#endif
+    for (int fi = 0; fi < n_final; ++fi) {
+      const auto& lf = final_leaves[fi];
+      RegimeNode& nd = tree.nodes[lf.node_id];
+      double sigma2_leaf = (task == TaskType::Regression)
+                               ? std::max({1e-10, 0.1 * sigma2_root,
+                                           lf.stats.g2_over_h / static_cast<double>(std::max(1, lf.stats.count))})
+                               : 1.0;
+      double lam_l_d = eff_lam_l * (1.0 + 0.15 * lf.depth);
+      double lam_s_d = eff_lam_s * (1.0 + 0.35 * lf.depth);
+      double db = 0.0;
+      double du[kMaxQ] = {0.0};
+      float mu[kMaxQ] = {0.0f};
+      float rad[kMaxQ] = {0.0f};
+      finalize_leaf_params(buf[lf.buf_id].data() + lf.begin, lf.end - lf.begin, rdata, lf.stats,
+                           lf.parent_b_hat, lam_l_d, lam_s_d, tau0, sigma2_leaf, round_lr_scale,
+                           db, du, mu, rad);
+      nd.delta_b = static_cast<float>(db);
+      for (int m = 0; m < kMaxQ; ++m) {
+        nd.delta_u[m] = static_cast<float>(du[m]);
+        nd.psi_mu[m] = mu[m];
+        nd.psi_rad[m] = rad[m];
       }
     }
   }
 
-  void fit_oblivious_tree(const DualFeatureGrid& feature_grid, const EncodedGrid& grid,
-                          const std::vector<int>& sub_idx, const std::vector<int>& cols,
-                          const double* g_sub, const double* h_sub, const Eigen::MatrixXd* psi_mat,
-                          int max_depth, int min_cnt,
-                          RegimeTree& tree, std::vector<SplitKnot>& out_knots,
-                          double round_lr_scale = 1.0, bool allow_inner_omp = false) const {
+  void fit_adaptive_tree(const DualFeatureGrid& feature_grid, const EncodedGrid& grid,
+                         const std::vector<int>& sub_idx, const std::vector<int>& cols,
+                         const double* g_sub, const double* h_sub, const double* psi_rm,
+                         int max_depth, int max_leaves, int min_cnt,
+                         RegimeTree& tree, std::vector<SplitKnot>& out_knots,
+                         double round_lr_scale = 1.0, bool allow_inner_omp = false) const {
+    tree.nodes.clear();
+    tree.hi_cat_masks.clear();
+    tree.nodes.reserve(max_leaves * 2 + 1);
     const int m_rows = static_cast<int>(sub_idx.size());
-    tree.obv_feature.clear();
-    tree.obv_bin_thr.clear();
-    tree.obv_miss_left.clear();
-    if (m_rows <= 0) {
-      tree.depth = 0;
-      tree.obv_leaf_b.assign(1, 0.0);
-      tree.obv_leaf_u.assign(std::max(1, q_dim), 0.0);
-      return;
-    }
+    if (m_rows <= 0) return;
 
-    std::vector<TreeRowData> rdata = build_tree_row_data(sub_idx, g_sub, h_sub, psi_mat, allow_inner_omp);
-    std::vector<int> root_local(m_rows);
-    std::iota(root_local.begin(), root_local.end(), 0);
-
-    NodeStats root_stats = compute_node_stats(root_local, rdata, allow_inner_omp);
-    double h_bar = std::max(1e-4, root_stats.H / std::max(1.0, static_cast<double>(m_rows)));
-    double h_ref = (task == TaskType::Regression)
-                       ? h_bar
-                       : std::max(h_bar, root_stats.H2 / std::max(1e-12, root_stats.H));
-    double sigma2_root = (task == TaskType::Regression)
-                             ? std::max(1e-10, root_stats.g2_over_h / std::max(1.0, static_cast<double>(m_rows)))
-                             : 1.0;
-    if (task == TaskType::Regression) {
-      const double g2_cap = 25.0 * sigma2_root;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 1) if (allow_inner_omp && m_rows >= 8192)
-#endif
+    std::vector<TreeRowData> rdata;
+    std::vector<double> row_g2;
+    NodeStats root_stats;
+    build_tree_row_data_and_root(sub_idx, g_sub, h_sub, psi_rm, allow_inner_omp, rdata, row_g2, root_stats);
+    if (!row_g2.empty()) {
+      double sigma2_r = std::max(1e-10, root_stats.g2_over_h / std::max(1.0, static_cast<double>(m_rows)));
+      const double g2_cap = 25.0 * sigma2_r;
       for (int li = 0; li < m_rows; ++li) {
-        if (rdata[li].g2_over_h > g2_cap) rdata[li].g2_over_h = g2_cap;
+        if (row_g2[li] > g2_cap) row_g2[li] = g2_cap;
       }
     }
-    double eff_min_hess = cfg.min_child_hess * std::max(h_bar, 0.25 * h_ref);
-    double eff_lam_l = cfg.lambda_level * h_bar;
-    double eff_lam_s = cfg.lambda_slope * h_ref;
-    double tau0 = 2.0 * h_bar;
-    double tau1 = 4.0 * h_ref;
+
+    if (q_dim > 0) {
+      fit_adaptive_tree_t<SlopeBinAcc>(feature_grid, grid, rdata, row_g2, root_stats, cols,
+                                       m_rows, max_depth, max_leaves, min_cnt, tree, out_knots,
+                                       round_lr_scale, allow_inner_omp);
+    } else {
+      fit_adaptive_tree_t<PlainBinAcc>(feature_grid, grid, rdata, row_g2, root_stats, cols,
+                                       m_rows, max_depth, max_leaves, min_cnt, tree, out_knots,
+                                       round_lr_scale, allow_inner_omp);
+    }
+  }
+
+  template <typename AccT>
+  void fit_oblivious_tree_t(const DualFeatureGrid& feature_grid, const EncodedGrid& grid,
+                            const std::vector<TreeRowData>& rdata, const std::vector<double>& row_g2,
+                            const NodeStats& root_stats, const std::vector<int>& cols,
+                            int m_rows, int max_depth, int min_cnt,
+                            RegimeTree& tree, std::vector<SplitKnot>& out_knots,
+                            double round_lr_scale, bool allow_inner_omp) const {
+    const double h_bar = std::max(1e-4, root_stats.H / std::max(1.0, static_cast<double>(m_rows)));
+    const double h_ref = (task == TaskType::Regression)
+                             ? h_bar
+                             : std::max(h_bar, root_stats.H2 / std::max(1e-12, root_stats.H));
+    const double sigma2_root = (task == TaskType::Regression)
+                                   ? std::max(1e-10, root_stats.g2_over_h / std::max(1.0, static_cast<double>(m_rows)))
+                                   : 1.0;
+    const double eff_min_hess = cfg.min_child_hess * std::max(h_bar, 0.25 * h_ref);
+    const double eff_lam_l = cfg.lambda_level * h_bar;
+    const double eff_lam_s = cfg.lambda_slope * h_ref;
+    const double tau0 = ((m_rows >= 10000) ? 1.5 : 2.0) * h_bar;
 
     ColHistLayout layout;
     layout.build(feature_grid, cols);
-    std::vector<BinAcc> part_scratch;
+    std::vector<AccT> part_scratch;
 
     int eff_d = std::clamp(max_depth, 1, 5);
     std::vector<int> leaf_of(m_rows, 0);
     int n_leaves = 1;
-    std::vector<std::vector<BinAcc>> prev_leaf_hists;
-    std::vector<std::vector<BinAcc>> leaf_hists;
+    std::vector<std::vector<AccT>> prev_leaf_hists;
+    std::vector<std::vector<AccT>> leaf_hists;
 
     int n_c = static_cast<int>(cols.size());
     for (int d = 0; d < eff_d; ++d) {
@@ -2008,7 +2419,8 @@ private:
 
       leaf_hists.resize(n_leaves);
       if (d == 0) {
-        build_histograms(grid, leaf_rows[0], cols, layout, rdata, leaf_hists[0], part_scratch, allow_inner_omp);
+        build_histograms_t(grid, leaf_rows[0].data(), static_cast<int>(leaf_rows[0].size()),
+                           cols, layout, rdata, leaf_hists[0], part_scratch, allow_inner_omp);
       } else {
         int prev_leaves = n_leaves >> 1;
         if (!allow_inner_omp || prev_leaves < 2 || m_rows < 8192) {
@@ -2018,18 +2430,16 @@ private:
             bool left_smaller = (leaf_rows[l_ch].size() <= leaf_rows[r_ch].size());
             int small_ch = left_smaller ? l_ch : r_ch;
             int large_ch = left_smaller ? r_ch : l_ch;
-            build_histograms(grid, leaf_rows[small_ch], cols, layout, rdata, leaf_hists[small_ch], part_scratch,
-                             allow_inner_omp);
-            leaf_hists[large_ch].resize(layout.total_slots);
-            const auto& parent_h = prev_leaf_hists[pl];
-            const auto& small_h = leaf_hists[small_ch];
-            auto& large_h = leaf_hists[large_ch];
+            build_histograms_t(grid, leaf_rows[small_ch].data(), static_cast<int>(leaf_rows[small_ch].size()),
+                               cols, layout, rdata, leaf_hists[small_ch], part_scratch, allow_inner_omp);
+            leaf_hists[large_ch] = std::move(prev_leaf_hists[pl]);
+            AccT* l_ptr = leaf_hists[large_ch].data();
+            const AccT* s_ptr = leaf_hists[small_ch].data();
             for (size_t s = 0; s < layout.total_slots; ++s) {
-              large_h[s].sub_from(parent_h[s], small_h[s], q_dim);
+              sub_acc_inplace(l_ptr[s], s_ptr[s], q_dim);
             }
           }
         } else {
-          // Parallelize across child leaves at d >= 2
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 1)
 #endif
@@ -2039,14 +2449,14 @@ private:
             bool left_smaller = (leaf_rows[l_ch].size() <= leaf_rows[r_ch].size());
             int small_ch = left_smaller ? l_ch : r_ch;
             int large_ch = left_smaller ? r_ch : l_ch;
-            std::vector<BinAcc> local_scratch;
-            build_histograms(grid, leaf_rows[small_ch], cols, layout, rdata, leaf_hists[small_ch], local_scratch, false);
-            leaf_hists[large_ch].resize(layout.total_slots);
-            const auto& parent_h = prev_leaf_hists[pl];
-            const auto& small_h = leaf_hists[small_ch];
-            auto& large_h = leaf_hists[large_ch];
+            std::vector<AccT> local_scratch;
+            build_histograms_t(grid, leaf_rows[small_ch].data(), static_cast<int>(leaf_rows[small_ch].size()),
+                               cols, layout, rdata, leaf_hists[small_ch], local_scratch, false);
+            leaf_hists[large_ch] = std::move(prev_leaf_hists[pl]);
+            AccT* l_ptr = leaf_hists[large_ch].data();
+            const AccT* s_ptr = leaf_hists[small_ch].data();
             for (size_t s = 0; s < layout.total_slots; ++s) {
-              large_h[s].sub_from(parent_h[s], small_h[s], q_dim);
+              sub_acc_inplace(l_ptr[s], s_ptr[s], q_dim);
             }
           }
         }
@@ -2056,19 +2466,21 @@ private:
       double lam_s_d = eff_lam_s * (1.0 + 0.35 * d);
       double gamma_pen = cfg.min_split_t2 * sigma2_root;
 
-      std::vector<BinAcc> parents(n_leaves);
+      std::vector<AccT> parents(n_leaves);
       std::vector<double> p_mu(static_cast<size_t>(n_leaves) * kMaxQ, 0.0);
       std::vector<double> parent_scores(n_leaves, -1e18);
       for (int l = 0; l < n_leaves; ++l) {
-        parents[l].reset(q_dim);
+        reset_acc(parents[l], q_dim);
         if (n_c > 0) {
           int nb0 = layout.col_nb[0];
-          for (int s = 0; s <= nb0; ++s) parents[l].add_from(leaf_hists[l][s], q_dim);
+          for (int s = 0; s <= nb0; ++s) add_acc(parents[l], leaf_hists[l][s], q_dim);
         }
         double inv_Hp = 1.0 / std::max(1e-12, parents[l].H);
         double* mu_l = p_mu.data() + static_cast<size_t>(l) * kMaxQ;
-        for (int m = 0; m < q_dim; ++m) mu_l[m] = parents[l].W[m] * inv_Hp;
-        parent_scores[l] = eval_side_score(parents[l], mu_l, lam_l_d, lam_s_d, eff_min_hess, min_cnt);
+        if constexpr (std::is_same_v<AccT, SlopeBinAcc>) {
+          for (int m = 0; m < q_dim; ++m) mu_l[m] = parents[l].W[m] * inv_Hp;
+        }
+        parent_scores[l] = eval_side_score_t(parents[l], mu_l, lam_l_d, lam_s_d, eff_min_hess, min_cnt);
       }
 
       struct ObvSplitCand {
@@ -2099,29 +2511,29 @@ private:
         ObvSplitCand& cb = col_best[ci];
         int max_dir = has_miss ? 2 : 1;
         int max_b_split = has_miss ? (nb - 1) : (nb - 2);
-        std::vector<BinAcc> lefts(n_leaves);
+        std::vector<AccT> lefts(n_leaves);
         for (int dir = 0; dir < max_dir; ++dir) {
           bool miss_left = (dir == 0);
           for (int l = 0; l < n_leaves; ++l) {
-            lefts[l].reset(q_dim);
-            if (miss_left) lefts[l].add_from(leaf_hists[l][col_miss_idx], q_dim);
+            reset_acc(lefts[l], q_dim);
+            if (miss_left) add_acc(lefts[l], leaf_hists[l][col_miss_idx], q_dim);
           }
 
           for (int b = 0; b <= max_b_split; ++b) {
             double raw_gain = 0.0;
             int n_split = 0;
             for (int l = 0; l < n_leaves; ++l) {
-              const BinAcc* col_h = leaf_hists[l].data() + layout.col_off[ci];
-              if (col_h[b].count > 0) lefts[l].add_from(col_h[b], q_dim);
-              int r_cnt = parents[l].count - lefts[l].count;
+              const AccT* col_h = leaf_hists[l].data() + layout.col_off[ci];
+              if (col_h[b].count > 0) add_acc(lefts[l], col_h[b], q_dim);
+              int r_cnt = static_cast<int>(parents[l].count - lefts[l].count);
               double r_H = parents[l].H - lefts[l].H;
               if (lefts[l].count < min_cnt || r_cnt < min_cnt ||
                   lefts[l].H < eff_min_hess || r_H < eff_min_hess) continue;
-              BinAcc right;
-              right.sub_from(parents[l], lefts[l], q_dim);
+              AccT right;
+              sub_acc_from(right, parents[l], lefts[l], q_dim);
               const double* mu_l = p_mu.data() + static_cast<size_t>(l) * kMaxQ;
-              double sl = eval_side_score(lefts[l], mu_l, lam_l_d, lam_s_d, eff_min_hess, min_cnt);
-              double sr = eval_side_score(right, mu_l, lam_l_d, lam_s_d, eff_min_hess, min_cnt);
+              double sl = eval_side_score_t(lefts[l], mu_l, lam_l_d, lam_s_d, eff_min_hess, min_cnt);
+              double sr = eval_side_score_t(right, mu_l, lam_l_d, lam_s_d, eff_min_hess, min_cnt);
               raw_gain += (sl + sr - parent_scores[l]);
               n_split++;
             }
@@ -2174,6 +2586,10 @@ private:
     int final_leaves = 1 << tree.depth;
     tree.obv_leaf_b.assign(final_leaves, 0.0);
     tree.obv_leaf_u.assign(static_cast<size_t>(final_leaves) * std::max(1, q_dim), 0.0);
+    if (q_dim > 0) {
+      tree.obv_leaf_mu.assign(static_cast<size_t>(final_leaves) * q_dim, 0.0f);
+      tree.obv_leaf_rad.assign(static_cast<size_t>(final_leaves) * q_dim, 0.0f);
+    }
 
     std::vector<int> final_cnt(final_leaves, 0);
     for (int k = 0; k < m_rows; ++k) final_cnt[leaf_of[k]]++;
@@ -2181,24 +2597,78 @@ private:
     for (int l = 0; l < final_leaves; ++l) final_rows[l].reserve(final_cnt[l]);
     for (int k = 0; k < m_rows; ++k) final_rows[leaf_of[k]].push_back(k);
 
-    RegimeNode dummy_root;
-    NodePrior zero_prior;
-    NodePrior root_prior = compute_node_prior(root_stats, zero_prior,
-                                              eff_lam_l, eff_lam_s, tau0, tau1, sigma2_root, false, dummy_root);
+    double root_b_hat = std::clamp((-root_stats.G) / (root_stats.H + eff_lam_l + tau0), -5.0, 5.0);
+    const double* g2_ptr = row_g2.empty() ? nullptr : row_g2.data();
+    const double lam_l_leaf = eff_lam_l * (1.0 + 0.15 * tree.depth);
+    const double lam_s_leaf = eff_lam_s * (1.0 + 0.35 * tree.depth);
 
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 1) if (allow_inner_omp && final_leaves >= 4 && m_rows >= 4096)
 #endif
     for (int l = 0; l < final_leaves; ++l) {
       if (final_rows[l].empty()) continue;
-      RegimeNode leaf_nd;
-      NodeStats leaf_st = compute_node_stats(final_rows[l], rdata, false);
-      compute_node_prior(leaf_st, root_prior,
-                         eff_lam_l * (1.0 + 0.15 * tree.depth),
-                         eff_lam_s * (1.0 + 0.35 * tree.depth),
-                         tau0, tau1, sigma2_root, true, leaf_nd, round_lr_scale);
-      tree.obv_leaf_b[l] = leaf_nd.delta_b;
-      for (int m = 0; m < q_dim; ++m) tree.obv_leaf_u[static_cast<size_t>(l) * q_dim + m] = leaf_nd.delta_u[m];
+      NodeStats leaf_st = compute_node_stats(final_rows[l].data(), static_cast<int>(final_rows[l].size()),
+                                             rdata, g2_ptr, false);
+      double sigma2_leaf = (task == TaskType::Regression)
+                               ? std::max({1e-10, 0.1 * sigma2_root,
+                                           leaf_st.g2_over_h / static_cast<double>(std::max(1, leaf_st.count))})
+                               : 1.0;
+      double db = 0.0;
+      double du[kMaxQ] = {0.0};
+      float mu[kMaxQ] = {0.0f};
+      float rad[kMaxQ] = {0.0f};
+      finalize_leaf_params(final_rows[l].data(), static_cast<int>(final_rows[l].size()), rdata,
+                           leaf_st, root_b_hat, lam_l_leaf, lam_s_leaf, tau0, sigma2_leaf,
+                           round_lr_scale, db, du, mu, rad);
+      tree.obv_leaf_b[l] = db;
+      for (int m = 0; m < q_dim; ++m) {
+        size_t off = static_cast<size_t>(l) * q_dim + m;
+        tree.obv_leaf_u[off] = du[m];
+        tree.obv_leaf_mu[off] = mu[m];
+        tree.obv_leaf_rad[off] = rad[m];
+      }
+    }
+  }
+
+  void fit_oblivious_tree(const DualFeatureGrid& feature_grid, const EncodedGrid& grid,
+                          const std::vector<int>& sub_idx, const std::vector<int>& cols,
+                          const double* g_sub, const double* h_sub, const double* psi_rm,
+                          int max_depth, int min_cnt,
+                          RegimeTree& tree, std::vector<SplitKnot>& out_knots,
+                          double round_lr_scale = 1.0, bool allow_inner_omp = false) const {
+    const int m_rows = static_cast<int>(sub_idx.size());
+    tree.obv_feature.clear();
+    tree.obv_bin_thr.clear();
+    tree.obv_miss_left.clear();
+    tree.obv_leaf_mu.clear();
+    tree.obv_leaf_rad.clear();
+    if (m_rows <= 0) {
+      tree.depth = 0;
+      tree.obv_leaf_b.assign(1, 0.0);
+      tree.obv_leaf_u.assign(std::max(1, q_dim), 0.0);
+      return;
+    }
+
+    std::vector<TreeRowData> rdata;
+    std::vector<double> row_g2;
+    NodeStats root_stats;
+    build_tree_row_data_and_root(sub_idx, g_sub, h_sub, psi_rm, allow_inner_omp, rdata, row_g2, root_stats);
+    if (!row_g2.empty()) {
+      double sigma2_r = std::max(1e-10, root_stats.g2_over_h / std::max(1.0, static_cast<double>(m_rows)));
+      const double g2_cap = 25.0 * sigma2_r;
+      for (int li = 0; li < m_rows; ++li) {
+        if (row_g2[li] > g2_cap) row_g2[li] = g2_cap;
+      }
+    }
+
+    if (q_dim > 0) {
+      fit_oblivious_tree_t<SlopeBinAcc>(feature_grid, grid, rdata, row_g2, root_stats, cols,
+                                        m_rows, max_depth, min_cnt, tree, out_knots,
+                                        round_lr_scale, allow_inner_omp);
+    } else {
+      fit_oblivious_tree_t<PlainBinAcc>(feature_grid, grid, rdata, row_g2, root_stats, cols,
+                                        m_rows, max_depth, min_cnt, tree, out_knots,
+                                        round_lr_scale, allow_inner_omp);
     }
   }
 };

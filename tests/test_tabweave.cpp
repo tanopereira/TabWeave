@@ -699,6 +699,154 @@ void run_test8_capi_safety_and_edge_cases() {
   }
 }
 
+void run_test9_wave2_chunked_cat_and_mode_grid() {
+  std::printf("\n[Test 9] Wave 2 Chunked Predict, nb=40 Fisher Splits & Mode-Isolating Grid...\n");
+
+  // 9a. N_test = 40000 (> kTestChunk = 32768) chunked predict exactness + 1v8 determinism
+  {
+    std::mt19937 rng(9001);
+    std::normal_distribution<double> norm(0.0, 1.0);
+    const int N_tr = 1200, N_te = 40000, D = 6;
+    std::vector<double> X_tr(static_cast<size_t>(N_tr) * D), y_tr(N_tr);
+    std::vector<double> X_te(static_cast<size_t>(N_te) * D);
+    for (int i = 0; i < N_tr; ++i) {
+      for (int j = 0; j < D; ++j) X_tr[static_cast<size_t>(j) * N_tr + i] = norm(rng);
+      double x0 = X_tr[0 * N_tr + i], x1 = X_tr[1 * N_tr + i];
+      y_tr[i] = ((x0 > 0.0) ? x1 : -x1) + 0.3 * X_tr[2 * N_tr + i] * X_tr[2 * N_tr + i];
+    }
+    for (int i = 0; i < N_te; ++i) {
+      for (int j = 0; j < D; ++j) X_te[static_cast<size_t>(j) * N_te + i] = norm(rng);
+    }
+
+    const int K_sub = 5000;
+    std::vector<double> X_head(static_cast<size_t>(K_sub) * D);
+    std::vector<double> X_tail(static_cast<size_t>(K_sub) * D);
+    for (int j = 0; j < D; ++j) {
+      for (int i = 0; i < K_sub; ++i) {
+        X_head[static_cast<size_t>(j) * K_sub + i] = X_te[static_cast<size_t>(j) * N_te + i];
+        X_tail[static_cast<size_t>(j) * K_sub + i] = X_te[static_cast<size_t>(j) * N_te + (N_te - K_sub + i)];
+      }
+    }
+
+    tabweave::ModelConfig cfg;
+    cfg.task = tabweave::TaskType::Regression;
+    cfg.stage = tabweave::AblationStage::Stage5_FullBlend;
+    cfg.n_rounds = 40;
+    cfg.seed = 909;
+    cfg.n_threads = 1;
+    tabweave::TabWeaveModel m1;
+    m1.fit(X_tr.data(), y_tr.data(), N_tr, D, cfg);
+    Eigen::MatrixXd p1_full = m1.predict(X_te.data(), N_te, D);
+
+    cfg.n_threads = 8;
+    tabweave::TabWeaveModel m8;
+    m8.fit(X_tr.data(), y_tr.data(), N_tr, D, cfg);
+    Eigen::MatrixXd p8_full = m8.predict(X_te.data(), N_te, D);
+    Eigen::MatrixXd p8_head = m8.predict(X_head.data(), K_sub, D);
+    Eigen::MatrixXd p8_tail = m8.predict(X_tail.data(), K_sub, D);
+
+    double max_1v8 = (p1_full - p8_full).cwiseAbs().maxCoeff();
+    double max_head = (p8_full.topRows(K_sub) - p8_head).cwiseAbs().maxCoeff();
+    double max_tail = (p8_full.bottomRows(K_sub) - p8_tail).cwiseAbs().maxCoeff();
+    std::printf("  Test9a (Chunked N=40000) -> head_err=%.3e, tail_err=%.3e, |t1-t8|=%.3e\n",
+                max_head, max_tail, max_1v8);
+    check_cond(max_head < 1e-6 && max_tail < 1e-6,
+               "Chunked N=40000 predict matches single-chunk head and tail predictions identically");
+    check_cond(max_1v8 == 0.0, "Chunked N=40000 predict is bitwise deterministic across 1 vs 8 threads");
+  }
+
+  // 9b. nb = 40 integer categorical Fisher subset split (32 < nb <= 64) + 1v8 determinism
+  {
+    std::mt19937 rng(9002);
+    std::uniform_int_distribution<int> cat40(0, 39);
+    std::normal_distribution<double> norm(0.0, 1.0);
+    std::uniform_real_distribution<double> uni(0.0, 1.0);
+    const int N_tr = 3200, N_te = 800, D = 4;
+    std::vector<double> X_tr(static_cast<size_t>(N_tr) * D), y_tr(N_tr);
+    std::vector<double> X_te(static_cast<size_t>(N_te) * D), y_te(N_te);
+    auto gen = [&](int N, std::vector<double>& X, std::vector<double>& y) {
+      for (int i = 0; i < N; ++i) {
+        int c = cat40(rng);
+        X[0 * N + i] = static_cast<double>(c);
+        for (int j = 1; j < D; ++j) X[static_cast<size_t>(j) * N + i] = norm(rng);
+        double eff = (c % 4 == 0) ? 3.2 : ((c % 4 == 1) ? 1.2 : ((c % 4 == 2) ? -1.2 : -3.2));
+        double logit = eff + 0.5 * X[1 * N + i] + 0.25 * X[2 * N + i];
+        double p = 1.0 / (1.0 + std::exp(-logit));
+        y[i] = (uni(rng) < p) ? 1.0 : 0.0;
+      }
+    };
+    gen(N_tr, X_tr, y_tr);
+    gen(N_te, X_te, y_te);
+
+    tabweave::ModelConfig cfg;
+    cfg.task = tabweave::TaskType::Binary;
+    cfg.stage = tabweave::AblationStage::Stage5_FullBlend;
+    cfg.seed = 919;
+    cfg.n_threads = 1;
+    tabweave::TabWeaveModel m1;
+    m1.fit(X_tr.data(), y_tr.data(), N_tr, D, cfg);
+    Eigen::MatrixXd p1 = m1.predict(X_te.data(), N_te, D);
+
+    cfg.n_threads = 8;
+    tabweave::TabWeaveModel m8;
+    m8.fit(X_tr.data(), y_tr.data(), N_tr, D, cfg);
+    Eigen::MatrixXd p8 = m8.predict(X_te.data(), N_te, D);
+
+    double auc = tabweave::math::compute_roc_auc(N_te, y_te.data(), p8.data());
+    double max_diff = (p1 - p8).cwiseAbs().maxCoeff();
+    bool disc_ok = m8.grid_spec.cols[0].is_discrete && m8.grid_spec.cols[0].n_bins == 40;
+    bool used_cat_split = false;
+    for (const auto& tr : m8.wave1_leaf.trees_A) {
+      for (const auto& nd : tr.nodes) {
+        if (!nd.is_leaf() && nd.is_cat_split() && nd.feature == 0) used_cat_split = true;
+      }
+    }
+    for (const auto& tr : m8.wave1_leaf.trees_B) {
+      for (const auto& nd : tr.nodes) {
+        if (!nd.is_leaf() && nd.is_cat_split() && nd.feature == 0) used_cat_split = true;
+      }
+    }
+    std::printf("  Test9b (nb=40 Fisher Cat) -> is_discrete=%d, nb=%d, used_cat=%d, AUC=%.4f, |t1-t8|=%.3e\n",
+                m8.grid_spec.cols[0].is_discrete ? 1 : 0, m8.grid_spec.cols[0].n_bins,
+                used_cat_split ? 1 : 0, auc, max_diff);
+    check_cond(disc_ok && used_cat_split, "nb=40 integer feature is marked is_discrete(40) and triggers Fisher cat splits");
+    check_cond(auc > 0.90, "nb=40 Fisher categorical binary v0.5 achieves AUC > 0.90");
+    check_cond(max_diff == 0.0, "nb=40 Fisher categorical predictions are bitwise identical across 1 vs 8 threads");
+  }
+
+  // 9c. 70% zero-mass RLE mode-isolation quantile grid test
+  {
+    std::mt19937 rng(9003);
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+    std::uniform_real_distribution<double> tail_dist(0.25, 10.0);
+    const int N = 4000;
+    std::vector<double> x0(N);
+    for (int i = 0; i < N; ++i) {
+      x0[i] = (u01(rng) < 0.70) ? 0.0 : tail_dist(rng);
+    }
+    tabweave::DualFeatureGrid grid_spec;
+    grid_spec.fit(x0.data(), N, 1, 64);
+    tabweave::EncodedGrid enc = grid_spec.encode(x0.data(), N, 1, true);
+    uint8_t zero_bin = 255;
+    bool zero_same = true, tail_disjoint = true;
+    const uint8_t* bcol = enc.bin_col(0);
+    for (int i = 0; i < N; ++i) {
+      if (x0[i] == 0.0) {
+        if (zero_bin == 255) zero_bin = bcol[i];
+        else if (bcol[i] != zero_bin) zero_same = false;
+      }
+    }
+    for (int i = 0; i < N; ++i) {
+      if (x0[i] > 0.0 && bcol[i] == zero_bin) tail_disjoint = false;
+    }
+    std::printf("  Test9c (70%% Zero-Mass Mode Grid) -> n_bins=%d, zero_bin=%u, same=%d, disjoint=%d\n",
+                grid_spec.cols[0].n_bins, static_cast<unsigned>(zero_bin),
+                zero_same ? 1 : 0, tail_disjoint ? 1 : 0);
+    check_cond(zero_same && tail_disjoint && grid_spec.cols[0].n_bins >= 16,
+               "70% zero-mass column isolates exact 0.0 in one bin and keeps >= 16 tail bins");
+  }
+}
+
 } // namespace
 
 int main() {
@@ -711,6 +859,7 @@ int main() {
   run_test6_large_determinism_and_hi_card();
   run_test7_fisher_cat_and_imbalanced_large_det();
   run_test8_capi_safety_and_edge_cases();
+  run_test9_wave2_chunked_cat_and_mode_grid();
   std::printf("=== ALL TESTS PASSED ===\n");
   return 0;
 }

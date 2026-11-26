@@ -81,6 +81,13 @@ public:
   Eigen::MatrixXd train_loo_eta;
   Eigen::MatrixXd train_psi;
 
+  void clear_train_cache() {
+    disc_te.clear_train_cache();
+    train_in_sample_eta.resize(0, 0);
+    train_loo_eta.resize(0, 0);
+    train_psi.resize(0, 0);
+  }
+
   // Build design matrix Phi(N, p_total) from EncodedGrid (last col is intercept = 1.0)
   Eigen::MatrixXd build_basis(const EncodedGrid& grid, bool apply_col_std = true,
                               bool use_train_oof = false) const {
@@ -410,7 +417,7 @@ public:
     solve_gcv_newton(Phi, y_work, use_ts_refinement, &shared_fold, k_cv_anchor);
 
     // 6. Build and calibrate latent space psi(X) from strictly OOF anchor logits
-    fit_latent_projection(grid, train_loo_eta);
+    fit_latent_projection(grid, train_loo_eta, &feature_grid, &y_work, nullptr);
   }
 
   Eigen::MatrixXd predict_eta(const EncodedGrid& grid) const {
@@ -819,7 +826,7 @@ private:
       for (int k = 1; k <= alloc; ++k) {
         int b_idx = std::clamp((k * cs.n_bins) / (alloc + 1), 1, cs.n_bins - 1);
         double thr_raw = cs.edges[b_idx];
-        float thr_z = static_cast<float>(math::soft_clip((thr_raw - cs.center) * cs.inv_scale, feature_grid.soft_clip_bound));
+        float thr_z = static_cast<float>(cs.transform_z(thr_raw, feature_grid.soft_clip_bound));
         hinges.push_back(HingeSpec{j, thr_z, (k % 2 == 1) ? 1.0f : -1.0f, 1.0});
       }
     }
@@ -1738,21 +1745,41 @@ private:
     }
   }
 
-  void fit_latent_projection(const EncodedGrid& grid, const Eigen::MatrixXd& eta_anchor) {
+  void fit_latent_projection(const EncodedGrid& grid, const Eigen::MatrixXd& eta_anchor,
+                             const DualFeatureGrid* feature_grid = nullptr,
+                             const std::vector<double>* y_work = nullptr,
+                             const std::vector<bool>* is_binary_col = nullptr) {
     int N = grid.n_rows;
     latent_dim = std::min(4, std::max(1, n_cols));
     int q = latent_dim;
 
-    std::vector<int> order(n_cols);
-    std::iota(order.begin(), order.end(), 0);
-    std::sort(order.begin(), order.end(), [&](int a, int b) {
+    auto is_bin_col = [&](int j) -> bool {
+      if (is_binary_col && j >= 0 && j < static_cast<int>(is_binary_col->size()) && (*is_binary_col)[j]) return true;
+      if (feature_grid && j >= 0 && j < static_cast<int>(feature_grid->cols.size())) {
+        return (!feature_grid->cols[j].is_constant && feature_grid->cols[j].n_bins <= 2);
+      }
+      return false;
+    };
+
+    std::vector<int> cont_cols;
+    std::vector<int> bin_cols;
+    for (int j = 0; j < n_cols; ++j) {
+      if (is_bin_col(j)) bin_cols.push_back(j);
+      else cont_cols.push_back(j);
+    }
+    auto by_score = [&](int a, int b) {
       if (feat_scores[a] != feat_scores[b]) return feat_scores[a] > feat_scores[b];
       return a < b;
-    });
-    int M = std::min(n_cols, 12);
+    };
+    std::sort(cont_cols.begin(), cont_cols.end(), by_score);
+    std::sort(bin_cols.begin(), bin_cols.end(), by_score);
+
+    // Exclude 0/1 binary dummies from psi_1..3 whenever non-binary features exist (F2)
+    std::vector<int> pool_cols = !cont_cols.empty() ? std::move(cont_cols) : std::move(bin_cols);
+    int M = std::min(static_cast<int>(pool_cols.size()), 12);
     latent_source_cols.clear();
     for (int m = 0; m < M; ++m) {
-      latent_source_cols.push_back(order[m]);
+      latent_source_cols.push_back(pool_cols[m]);
     }
 
     use_anchor_in_latent = true;
@@ -1790,7 +1817,68 @@ private:
       deflate_rem(centered.col(0));
     }
 
-    for (int k = (use_anchor_in_latent ? 1 : 0); k < q; ++k) {
+    int k_start = use_anchor_in_latent ? 1 : 0;
+    // On dense continuous tables (M >= 12), allocate psi_1 to a supervised PLS residual direction orthogonalized to psi_0 (F2)
+    if (M >= 12 && y_work && static_cast<int>(y_work->size()) == N && k_start < q) {
+      Eigen::VectorXd res_y(N);
+      if (task == TaskType::Regression) {
+        double inv_ys = (y_std > 1e-8) ? (1.0 / y_std) : 1.0;
+        for (int i = 0; i < N; ++i) {
+          res_y(i) = (*y_work)[i] - (eta_anchor(i, 0) - y_mean) * inv_ys;
+        }
+      } else if (task == TaskType::Binary) {
+        for (int i = 0; i < N; ++i) {
+          double p = 1.0 / (1.0 + std::exp(-std::clamp(eta_anchor(i, 0), -25.0, 25.0)));
+          res_y(i) = (*y_work)[i] - p;
+        }
+      } else {
+        for (int i = 0; i < N; ++i) {
+          int cls = std::clamp(static_cast<int>(std::llround((*y_work)[i])), 0, std::max(1, out_dim) - 1);
+          double max_e = eta_anchor.row(i).maxCoeff();
+          double se = 0.0;
+          for (int c = 0; c < out_dim; ++c) se += std::exp(eta_anchor(i, c) - max_e);
+          double p_c = std::exp(eta_anchor(i, cls) - max_e) / std::max(1e-30, se);
+          res_y(i) = 1.0 - p_c;
+        }
+      }
+      res_y.array() -= res_y.mean();
+      if (use_anchor_in_latent) {
+        double c0_sq = centered.col(0).squaredNorm();
+        if (c0_sq > 1e-12) res_y -= (res_y.dot(centered.col(0)) / c0_sq) * centered.col(0);
+      }
+      Eigen::VectorXd w_pls(M);
+      for (int u = 0; u < M; ++u) {
+        w_pls(u) = rem.col(u).dot(res_y) / (orig_sq(u) + 1e-8 * N);
+      }
+      double wn = w_pls.norm();
+      if (wn > 1e-12) {
+        w_pls /= wn;
+        P_psi_gs.block(1, k_start, M, 1) = w_pls;
+        Eigen::VectorXd col_k = centered * P_psi_gs.col(k_start);
+        if (use_anchor_in_latent) {
+          double denom = centered.col(0).squaredNorm();
+          if (denom > 1e-10) {
+            double proj = col_k.dot(centered.col(0)) / denom;
+            P_psi_gs.col(k_start) -= proj * P_psi_gs.col(0);
+            col_k -= proj * centered.col(0);
+          }
+        }
+        double col_sq = col_k.squaredNorm();
+        double res_sq = res_y.squaredNorm();
+        double dot_yr = col_k.dot(res_y);
+        double r2_pls = (col_sq > 1e-12 && res_sq > 1e-12) ? ((dot_yr * dot_yr) / (col_sq * res_sq)) : 0.0;
+        double min_r2_pls = std::max(0.02, 24.0 / static_cast<double>(std::max(1, N)));
+        if (col_sq > 1e-8 * N && r2_pls > min_r2_pls) {
+          coord_eff_score[k_start] = std::max(r2_pls, 10.0 / std::max(1, N));
+          deflate_rem(col_k);
+          k_start++;
+        } else {
+          P_psi_gs.col(k_start).setZero();
+        }
+      }
+    }
+
+    for (int k = k_start; k < q; ++k) {
       std::vector<double> eff_s(M, 0.0);
       int u_best = -1;
       double best_s = -1.0;
