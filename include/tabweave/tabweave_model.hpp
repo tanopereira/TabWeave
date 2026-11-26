@@ -177,8 +177,8 @@ public:
     if (cfg.verbose >= 1) {
       double s1_m = math::compute_eval_metric(cfg.task, n_train, out_dim, anchor.train_loo_eta.data(), y_train, use_ts);
       math::log_line(cfg.log_fn,
-                     "    [TabWeave C++ %s] Step 1/%d (SmoothBase) | basis=%d (waves=%d, pairs=%d) | OOB %s: %.4f (%.3fs)\n",
-                     tname, total_steps, anchor.p_total, 4 * anchor.n_rff_pairs,
+                     "    [TabWeave C++ %s] Step 1/%d (SmoothBase) | basis=%d (kern=%d, pairs=%d) | OOB %s: %.4f (%.3fs)\n",
+                     tname, total_steps, anchor.p_total, anchor.n_kernel_cols,
                      static_cast<int>(anchor.pairs.size()), mname, s1_m, t_anchor);
     }
     if (cfg.stage == AblationStage::Stage1_SmoothBase) {
@@ -347,37 +347,37 @@ public:
       t_cfg.max_epochs = 12;
       t_cfg.batch_size = 2048;
       t_cfg.patience = 5;
-      t_cfg.lr = 4.5e-3;
+      t_cfg.lr = 6.5e-3;
     } else if (n_train >= 100000) {
       t_cfg.k_folds = 3;
       t_cfg.hidden_dim = 96;
       t_cfg.max_epochs = 14;
       t_cfg.batch_size = 1536;
       t_cfg.patience = 5;
-      t_cfg.lr = 4.5e-3;
+      t_cfg.lr = 6.5e-3;
     } else if (n_train >= 30000) {
       t_cfg.k_folds = 3;
       t_cfg.hidden_dim = 88;
       t_cfg.max_epochs = 18;
       t_cfg.batch_size = 1024;
       t_cfg.patience = 5;
-      t_cfg.lr = 4.2e-3;
+      t_cfg.lr = 7.5e-3;
     } else if (n_train >= 12000) {
       t_cfg.k_folds = 3;
       t_cfg.hidden_dim = 80;
       t_cfg.max_epochs = 20;
       t_cfg.batch_size = 384;
       t_cfg.patience = 6;
-      t_cfg.lr = 4.0e-3;
+      t_cfg.lr = 8.0e-3;
     } else {
       t_cfg.k_folds = 5;
       t_cfg.hidden_dim = (n_train >= 2500) ? 64 : ((n_train >= 600) ? 48 : 32);
       t_cfg.max_epochs = 22;
       t_cfg.batch_size = (n_train >= 3000) ? 192 : ((n_train >= 800) ? 96 : 64);
       t_cfg.patience = 6;
-      t_cfg.lr = (n_train < 500) ? 2.8e-3 : 4.0e-3;
+      t_cfg.lr = (n_train < 500) ? 5.0e-3 : 8.0e-3;
     }
-    t_cfg.weight_decay = (n_train < 500) ? 4e-3 : 2e-3;
+    t_cfg.weight_decay = -1.0; // Auto-compute scale-corrected WD inside ModulatedTrunk::fit (F4)
     if (cfg.hidden_dim > 0) t_cfg.hidden_dim = std::clamp(cfg.hidden_dim, 16, 256);
     if (std::isfinite(cfg.trunk_lr) && cfg.trunk_lr > 0.0) t_cfg.lr = std::clamp(cfg.trunk_lr, 1e-5, 0.2);
     if (std::isfinite(cfg.weight_decay) && cfg.weight_decay >= 0.0) t_cfg.weight_decay = std::clamp(cfg.weight_decay, 0.0, 1.0);
@@ -431,13 +431,24 @@ public:
                                         &anchor.train_psi, cfg.task, out_dim, obv_cfg, cfg.seed + 29);
     wave1_obv_rounds = w2a.best_rounds;
 
-    // Build zero-copy hybrid refinement split grid reusing raw bin columns + subsampled latent quantiles
+    // Rank raw refinement features using combined Step 1 spectral + Step 2 tree-gain importance (F4)
+    std::vector<double> comb_score(d_cols, 0.0);
+    {
+      double s_sum = 0.0, t_sum = 0.0;
+      for (int j = 0; j < d_cols; ++j) {
+        if (j < static_cast<int>(anchor.feat_scores.size()) && anchor.feat_scores[j] > 0.0) s_sum += anchor.feat_scores[j];
+        if (j < static_cast<int>(grid_spec.feat_gain_totals.size()) && grid_spec.feat_gain_totals[j] > 0.0) t_sum += grid_spec.feat_gain_totals[j];
+      }
+      for (int j = 0; j < d_cols; ++j) {
+        double si = (s_sum > 1e-18 && j < static_cast<int>(anchor.feat_scores.size())) ? (std::max(0.0, anchor.feat_scores[j]) / s_sum) : 0.0;
+        double ti = (t_sum > 1e-18 && j < static_cast<int>(grid_spec.feat_gain_totals.size())) ? (std::max(0.0, grid_spec.feat_gain_totals[j]) / t_sum) : si;
+        comb_score[j] = 0.40 * si + 0.60 * ti;
+      }
+    }
     std::vector<int> feat_order(d_cols);
     std::iota(feat_order.begin(), feat_order.end(), 0);
     std::sort(feat_order.begin(), feat_order.end(), [&](int a, int b) {
-      double sa = (a < static_cast<int>(anchor.feat_scores.size())) ? anchor.feat_scores[a] : 0.0;
-      double sb = (b < static_cast<int>(anchor.feat_scores.size())) ? anchor.feat_scores[b] : 0.0;
-      return (sa != sb) ? (sa > sb) : (a < b);
+      return (comb_score[a] != comb_score[b]) ? (comb_score[a] > comb_score[b]) : (a < b);
     });
     int k_raw = std::min(d_cols, 12);
     refine_raw_cols.assign(feat_order.begin(), feat_order.begin() + k_raw);

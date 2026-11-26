@@ -781,6 +781,7 @@ private:
     struct TreeWork { int s; int f; int c; int take; };
     const bool has_row_cap = (cfg.max_subsample_rows > 0);
     const int cap_sub = has_row_cap ? std::max(16, cfg.max_subsample_rows) : std::numeric_limits<int>::max();
+    std::vector<TreeFitScratch> tree_scratches(static_cast<size_t>(n_streams) * k_folds * out_dim);
 
     for (int rnd = 0; rnd < cfg.n_rounds; ++rnd) {
       double round_lr_scale = 1.0;
@@ -841,7 +842,7 @@ private:
         if (gh_jobs[gi].take > max_sub_rows) max_sub_rows = gh_jobs[gi].take;
       }
       const int n_jobs = static_cast<int>(tree_jobs.size());
-      const bool parallel_within_tree = (n_jobs <= 6 && max_sub_rows >= 32768);
+      const bool parallel_within_tree = (n_jobs <= 3 && max_sub_rows >= 32768);
 
       // Parallel Floyd O(min(take, drop)) bitset subsampling (sorted ascending with zero std::sort!)
 #ifdef _OPENMP
@@ -957,7 +958,7 @@ private:
         } else {
           fit_adaptive_tree(feature_grid, grid, sub_idx, col_cand, gc, hc, psi_s,
                             eff_max_depth, eff_max_leaves, min_child_cnt, tree, raw_knots, round_lr_scale,
-                            parallel_within_tree);
+                            parallel_within_tree, &tree_scratches[parallel_within_tree ? 0 : ji]);
         }
         job_knots[ji].reserve(raw_knots.size());
         for (const auto& kn : raw_knots) {
@@ -2023,13 +2024,37 @@ private:
     NodeStats stats;
   };
 
+  struct TreeFitScratch {
+    std::vector<TreeRowData> rdata;
+    std::vector<double> row_g2;
+    std::vector<int> buf[2];
+    std::vector<uint8_t> part_flags;
+    std::vector<std::vector<SlopeBinAcc>> slope_slabs;
+    std::vector<std::vector<PlainBinAcc>> plain_slabs;
+    std::vector<SlopeBinAcc> slope_part;
+    std::vector<PlainBinAcc> plain_part;
+  };
+
+  template <typename AccT>
+  static std::vector<std::vector<AccT>>& scratch_slabs(TreeFitScratch& sc) {
+    if constexpr (std::is_same_v<AccT, SlopeBinAcc>) return sc.slope_slabs;
+    else return sc.plain_slabs;
+  }
+
+  template <typename AccT>
+  static std::vector<AccT>& scratch_part(TreeFitScratch& sc) {
+    if constexpr (std::is_same_v<AccT, SlopeBinAcc>) return sc.slope_part;
+    else return sc.plain_part;
+  }
+
   template <typename AccT>
   void fit_adaptive_tree_t(const DualFeatureGrid& feature_grid, const EncodedGrid& grid,
                            std::vector<TreeRowData>& rdata, std::vector<double>& row_g2,
                            const NodeStats& root_stats, const std::vector<int>& cols,
                            int m_rows, int max_depth, int max_leaves, int min_cnt,
                            RegimeTree& tree, std::vector<SplitKnot>& out_knots,
-                           double round_lr_scale, bool allow_inner_omp) const {
+                           double round_lr_scale, bool allow_inner_omp,
+                           TreeFitScratch& sc) const {
     const double h_bar = std::max(1e-4, root_stats.H / std::max(1.0, static_cast<double>(m_rows)));
     const double h_ref = (task == TaskType::Regression)
                              ? h_bar
@@ -2046,22 +2071,26 @@ private:
 
     ColHistLayout layout;
     layout.build(feature_grid, cols);
-    std::vector<AccT> part_scratch;
+    std::vector<AccT>& part_scratch = scratch_part<AccT>(sc);
 
-    std::vector<int> buf[2] = {std::vector<int>(m_rows), std::vector<int>(m_rows)};
-    std::iota(buf[0].begin(), buf[0].end(), 0);
-    std::vector<uint8_t> part_flags(m_rows, 0);
+    std::vector<int>* buf = sc.buf;
+    if (static_cast<int>(buf[0].size()) < m_rows) buf[0].resize(m_rows);
+    if (static_cast<int>(buf[1].size()) < m_rows) buf[1].resize(m_rows);
+    std::iota(buf[0].begin(), buf[0].begin() + m_rows, 0);
+    if (static_cast<int>(sc.part_flags.size()) < m_rows) sc.part_flags.resize(m_rows, 0);
+    std::vector<uint8_t>& part_flags = sc.part_flags;
 
-    std::vector<std::vector<AccT>> hist_slabs;
+    std::vector<std::vector<AccT>>& hist_slabs = scratch_slabs<AccT>(sc);
     std::vector<int> free_slabs;
+    size_t next_new_slab = 0;
     auto alloc_slab = [&]() -> int {
       if (!free_slabs.empty()) {
         int s = free_slabs.back();
         free_slabs.pop_back();
         return s;
       }
-      int s = static_cast<int>(hist_slabs.size());
-      hist_slabs.emplace_back();
+      int s = static_cast<int>(next_new_slab++);
+      if (next_new_slab > hist_slabs.size()) hist_slabs.emplace_back();
       return s;
     };
     auto release_slab = [&](int s) {
@@ -2350,33 +2379,34 @@ private:
                          const double* g_sub, const double* h_sub, const double* psi_rm,
                          int max_depth, int max_leaves, int min_cnt,
                          RegimeTree& tree, std::vector<SplitKnot>& out_knots,
-                         double round_lr_scale = 1.0, bool allow_inner_omp = false) const {
+                         double round_lr_scale = 1.0, bool allow_inner_omp = false,
+                         TreeFitScratch* ext_scratch = nullptr) const {
     tree.nodes.clear();
     tree.hi_cat_masks.clear();
     tree.nodes.reserve(max_leaves * 2 + 1);
     const int m_rows = static_cast<int>(sub_idx.size());
     if (m_rows <= 0) return;
 
-    std::vector<TreeRowData> rdata;
-    std::vector<double> row_g2;
+    TreeFitScratch local_sc;
+    TreeFitScratch& sc = ext_scratch ? *ext_scratch : local_sc;
     NodeStats root_stats;
-    build_tree_row_data_and_root(sub_idx, g_sub, h_sub, psi_rm, allow_inner_omp, rdata, row_g2, root_stats);
-    if (!row_g2.empty()) {
+    build_tree_row_data_and_root(sub_idx, g_sub, h_sub, psi_rm, allow_inner_omp, sc.rdata, sc.row_g2, root_stats);
+    if (!sc.row_g2.empty()) {
       double sigma2_r = std::max(1e-10, root_stats.g2_over_h / std::max(1.0, static_cast<double>(m_rows)));
       const double g2_cap = 25.0 * sigma2_r;
       for (int li = 0; li < m_rows; ++li) {
-        if (row_g2[li] > g2_cap) row_g2[li] = g2_cap;
+        if (sc.row_g2[li] > g2_cap) sc.row_g2[li] = g2_cap;
       }
     }
 
     if (q_dim > 0) {
-      fit_adaptive_tree_t<SlopeBinAcc>(feature_grid, grid, rdata, row_g2, root_stats, cols,
+      fit_adaptive_tree_t<SlopeBinAcc>(feature_grid, grid, sc.rdata, sc.row_g2, root_stats, cols,
                                        m_rows, max_depth, max_leaves, min_cnt, tree, out_knots,
-                                       round_lr_scale, allow_inner_omp);
+                                       round_lr_scale, allow_inner_omp, sc);
     } else {
-      fit_adaptive_tree_t<PlainBinAcc>(feature_grid, grid, rdata, row_g2, root_stats, cols,
+      fit_adaptive_tree_t<PlainBinAcc>(feature_grid, grid, sc.rdata, sc.row_g2, root_stats, cols,
                                        m_rows, max_depth, max_leaves, min_cnt, tree, out_knots,
-                                       round_lr_scale, allow_inner_omp);
+                                       round_lr_scale, allow_inner_omp, sc);
     }
   }
 
