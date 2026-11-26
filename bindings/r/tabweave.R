@@ -173,28 +173,76 @@ load_tabweave <- function(force_rebuild = FALSE) {
   list(y_num = y_num, levels_target = as.character(levels_target), num_classes = nc)
 }
 
-.tabweave_to_double_matrix <- function(X, feature_names = NULL) {
-  if (is.null(X)) return(NULL)
+.tabweave_prepare_x_matrix <- function(X, feature_names = NULL, cat_levels = NULL) {
+  if (is.null(X)) return(list(mat = NULL, cat_levels = cat_levels))
+  out_cat_levels <- cat_levels
   if (is.data.frame(X)) {
-    cols_list <- lapply(X, function(col) {
-      if (is.factor(col)) as.double(as.integer(col) - 1L)
-      else if (is.character(col)) as.double(as.integer(factor(col)) - 1L)
-      else if (is.logical(col)) as.double(col)
-      else as.double(col)
-    })
+    cn <- names(X)
+    if (!is.null(cn) && anyDuplicated(cn)) {
+      stop("Input data.frame contains duplicate column names.")
+    }
+    if (!is.null(feature_names) && length(feature_names) > 0L && !is.null(cn)) {
+      overlap <- intersect(feature_names, cn)
+      if (length(overlap) == 0L) {
+        stop("X_test/X_val column names have zero overlap with training features.")
+      }
+      missing_cols <- setdiff(feature_names, cn)
+      if (length(missing_cols) > 0L) {
+        warning("Missing feature columns filled with NA: ", paste(missing_cols, collapse = ", "))
+        for (mc in missing_cols) X[[mc]] <- NA_real_
+      }
+      X <- X[, feature_names, drop = FALSE]
+    }
+    if (is.null(out_cat_levels)) {
+      out_cat_levels <- vector("list", ncol(X))
+      names(out_cat_levels) <- names(X)
+      cols_list <- lapply(seq_along(X), function(idx) {
+        col <- X[[idx]]
+        if (is.factor(col)) {
+          lv <- levels(col)
+          out_cat_levels[[idx]] <<- lv
+          as.double(as.integer(col) - 1L)
+        } else if (is.character(col)) {
+          fc <- factor(col)
+          lv <- levels(fc)
+          out_cat_levels[[idx]] <<- lv
+          as.double(as.integer(fc) - 1L)
+        } else if (is.logical(col)) {
+          as.double(col)
+        } else {
+          as.double(col)
+        }
+      })
+    } else {
+      col_names_x <- names(X)
+      cols_list <- lapply(seq_along(X), function(idx) {
+        col <- X[[idx]]
+        cname <- if (!is.null(col_names_x)) col_names_x[idx] else NULL
+        lv <- if (!is.null(cname) && cname %in% names(out_cat_levels)) out_cat_levels[[cname]] else if (idx <= length(out_cat_levels)) out_cat_levels[[idx]] else NULL
+        if (!is.null(lv)) {
+          as.double(match(as.character(col), lv) - 1L)
+        } else if (is.factor(col)) {
+          as.double(as.integer(col) - 1L)
+        } else if (is.character(col)) {
+          as.double(as.integer(factor(col)) - 1L)
+        } else if (is.logical(col)) {
+          as.double(col)
+        } else {
+          as.double(col)
+        }
+      })
+    }
     mat <- do.call(cbind, cols_list)
     rownames(mat) <- NULL
     colnames(mat) <- names(X)
   } else {
     mat <- as.matrix(X)
     storage.mode(mat) <- "double"
-  }
-  cn <- colnames(mat)
-  if (!is.null(cn) && anyDuplicated(cn)) {
-    stop("Input matrix contains duplicate column names.")
-  }
-  if (!is.null(feature_names) && length(feature_names) > 0L) {
-    if (!is.null(cn)) {
+    cn <- colnames(mat)
+    if (!is.null(cn) && anyDuplicated(cn)) {
+      stop("Input matrix contains duplicate column names.")
+    }
+    if (!is.null(feature_names) && length(feature_names) > 0L && !is.null(cn)) {
       overlap <- intersect(feature_names, cn)
       if (length(overlap) == 0L) {
         stop("X_test/X_val column names have zero overlap with training features.")
@@ -209,7 +257,7 @@ load_tabweave <- function(force_rebuild = FALSE) {
       mat <- mat[, feature_names, drop = FALSE]
     }
   }
-  mat
+  list(mat = mat, cat_levels = out_cat_levels)
 }
 
 tabweave_default_threads <- function() {
@@ -280,13 +328,16 @@ tabweave_train <- function(X_train, y_train, X_val = NULL,
                            max_depth = -1L, max_leaves = -1L, n_rounds = -1L,
                            tree_lr = -1.0, lambda_level = -1.0,
                            subsample = -1.0, colsample = -1.0,
-                           hidden_dim = -1L, trunk_lr = -1.0, weight_decay = -1.0) {
+                           hidden_dim = -1L, trunk_lr = -1.0, weight_decay = -1.0,
+                           min_child_cnt = -1L, enable_regime_gain = -1L, regime_alpha = -1.0) {
   load_tabweave()
   task_id <- .tabweave_task_id(task)
   use_ts <- .tabweave_resolve_use_ts(metric, task_id)
-  X_tr <- .tabweave_to_double_matrix(X_train)
+  tr_prep <- .tabweave_prepare_x_matrix(X_train)
+  X_tr <- tr_prep$mat
   fnames <- colnames(X_tr)
-  X_va <- .tabweave_to_double_matrix(X_val, feature_names = fnames)
+  cat_levels <- tr_prep$cat_levels
+  X_va <- .tabweave_prepare_x_matrix(X_val, feature_names = fnames, cat_levels = cat_levels)$mat
 
   tgt <- .tabweave_prepare_target(y_train, task_id, num_class = num_classes)
   nc_use <- if (task_id == 2L) tgt$num_classes else 1L
@@ -308,7 +359,10 @@ tabweave_train <- function(X_train, y_train, X_val = NULL,
     .tabweave_opt_num(colsample, -1.0),
     .tabweave_opt_num(hidden_dim, -1.0),
     .tabweave_opt_num(trunk_lr, -1.0),
-    .tabweave_opt_num(weight_decay, -1.0)
+    .tabweave_opt_num(weight_decay, -1.0),
+    .tabweave_opt_num(min_child_cnt, -1.0),
+    .tabweave_opt_num(enable_regime_gain, -1.0),
+    .tabweave_opt_num(regime_alpha, -1.0)
   ))
 
   raw <- .Call("r_tabweave_train",
@@ -345,6 +399,7 @@ tabweave_train <- function(X_train, y_train, X_val = NULL,
     n_threads = as.integer(n_threads),
     temp_scale = temp_scale,
     feature_names = fnames,
+    cat_levels = cat_levels,
     levels_target = tgt$levels_target
   )
   class(model_obj) <- "tabweave_model"
@@ -370,7 +425,7 @@ tabweave_predict <- function(model, X_test, n_threads = NULL) {
   } else {
     tabweave_default_threads()
   }
-  X_te <- .tabweave_to_double_matrix(X_test, feature_names = model$feature_names)
+  X_te <- .tabweave_prepare_x_matrix(X_test, feature_names = model$feature_names, cat_levels = model$cat_levels)$mat
   preds <- .Call("r_tabweave_predict",
                  model$handle, X_te,
                  as.integer(model$d_cols), as.integer(model$out_dim),
@@ -394,9 +449,10 @@ tabweave_fit_predict <- function(X_train, y_train, X_test,
   task_id <- .tabweave_task_id(task)
   use_ts <- .tabweave_resolve_use_ts(metric, task_id)
 
-  X_tr <- .tabweave_to_double_matrix(X_train)
+  tr_prep <- .tabweave_prepare_x_matrix(X_train)
+  X_tr <- tr_prep$mat
   fnames <- colnames(X_tr)
-  X_te <- .tabweave_to_double_matrix(X_test, feature_names = fnames)
+  X_te <- .tabweave_prepare_x_matrix(X_test, feature_names = fnames, cat_levels = tr_prep$cat_levels)$mat
   tgt <- .tabweave_prepare_target(y_train, task_id, num_class = num_classes)
   nc_use <- if (task_id == 2L) tgt$num_classes else 1L
   th_int <- suppressWarnings(as.integer(n_threads[1L]))
@@ -464,7 +520,10 @@ register_tabweave_evaluator <- function(name = "tabweave", stage = 5L,
         colsample = .tabweave_opt_num(extra$colsample, -1.0),
         hidden_dim = .tabweave_opt_num(extra$hidden_dim, -1.0),
         trunk_lr = .tabweave_opt_num(extra$trunk_lr, -1.0),
-        weight_decay = .tabweave_opt_num(extra$weight_decay, -1.0)
+        weight_decay = .tabweave_opt_num(extra$weight_decay, -1.0),
+        min_child_cnt = .tabweave_opt_num(extra$min_child_cnt, -1.0),
+        enable_regime_gain = .tabweave_opt_num(extra$enable_regime_gain, -1.0),
+        regime_alpha = .tabweave_opt_num(extra$regime_alpha, -1.0)
       )
       if (isFALSE(extra$compute_importances)) {
         fit$importances <- NULL
@@ -523,7 +582,9 @@ register_tabweave_evaluator <- function(name = "tabweave", stage = 5L,
         max_leaves   = list(type = "integer", lower = 16L, upper = 128L),
         n_rounds     = list(type = "integer", lower = 150L, upper = 800L),
         lambda_level = list(type = "numeric", lower = 0.5, upper = 12.0, log = TRUE),
-        subsample    = list(type = "numeric", lower = 0.60, upper = 1.0)
+        subsample    = list(type = "numeric", lower = 0.60, upper = 1.0),
+        min_child_cnt = list(type = "integer", lower = 2L, upper = 40L),
+        regime_alpha  = list(type = "numeric", lower = 0.0, upper = 1.0)
       ),
       tuner_name = paste0(name, "_mbo")
     )
@@ -538,7 +599,9 @@ register_tabweave_evaluator <- function(name = "tabweave", stage = 5L,
         subsample    = list(type = "numeric", lower = 0.55, upper = 1.0),
         colsample    = list(type = "numeric", lower = 0.50, upper = 1.0),
         hidden_dim   = list(type = "discrete", values = c(48L, 64L, 96L, 128L)),
-        trunk_lr     = list(type = "numeric", lower = 1e-3, upper = 1e-2, log = TRUE)
+        trunk_lr     = list(type = "numeric", lower = 1e-3, upper = 1e-2, log = TRUE),
+        min_child_cnt = list(type = "integer", lower = 2L, upper = 40L),
+        regime_alpha  = list(type = "numeric", lower = 0.0, upper = 1.0)
       ),
       tuner_name = paste0(name, "_tabarena")
     )

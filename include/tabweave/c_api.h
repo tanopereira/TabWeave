@@ -26,6 +26,10 @@ TABWEAVE_API int tabweave_set_params(tabweave_handle handle,
                                      double tree_lr, double lambda_level,
                                      double subsample, double colsample,
                                      int hidden_dim, double trunk_lr, double weight_decay);
+TABWEAVE_API int tabweave_set_tree_options(tabweave_handle handle,
+                                           int min_child_cnt,
+                                           int enable_regime_gain,
+                                           double regime_alpha);
 TABWEAVE_API int tabweave_set_metric(tabweave_handle handle, int use_ts_refinement);
 TABWEAVE_API int tabweave_set_verbose(tabweave_handle handle, int verbose, tabweave_log_fn log_fn);
 TABWEAVE_API int tabweave_set_threads(tabweave_handle handle, int n_threads);

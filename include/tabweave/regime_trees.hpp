@@ -6,12 +6,18 @@
 #include <Eigen/Dense>
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <limits>
 #include <numeric>
 #include <random>
 #include <vector>
+
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#define TABWEAVE_HAS_NEON 1
+#endif
 
 namespace tabweave {
 
@@ -37,6 +43,9 @@ struct RegimeTreeConfig {
   bool use_ts_refinement = true;   // true: use TS-Refinement for classification OOB early stopping & blend selection
   double lr_decay_floor = 1.0;     // 1.0 = constant lr (Step 2); < 1.0 = cosine decay to floor * lr (Step 4)
   int fold_perm_seed = 0;          // 0 = sequential i % k_folds; nonzero = deterministic permuted folds
+  int min_child_cnt = -1;          // <= 0 = scale-adaptive default
+  bool compute_u_oob = true;       // false skips unused train_u_oob work
+  bool compute_tree_std = true;    // false skips unused post-fit train_tree_std re-scoring
   int patience = 10;
   int verbose = 0;
   math::LogFn log_fn = nullptr;
@@ -153,11 +162,15 @@ public:
   double w_B = 0.0;
   double w_bias = 0.0;
 
-  double eval_oob_loss(int N, const double* eta, const double* y_w) const {
+  double eval_oob_loss(int N, const double* eta, const double* y_w,
+                       math::TSRefContext* ctx = nullptr, double* inout_beta = nullptr,
+                       double* out_raw_loss = nullptr) const {
     if (cfg.use_ts_refinement && task != TaskType::Regression) {
-      return math::compute_ts_refinement(task, N, out_dim, eta, y_w);
+      return math::compute_ts_refinement(task, N, out_dim, eta, y_w, 1.0, nullptr, ctx, inout_beta, out_raw_loss);
     }
-    return math::compute_task_loss_from_eta(task, N, out_dim, eta, y_w);
+    double rl = math::compute_task_loss_from_eta(task, N, out_dim, eta, y_w);
+    if (out_raw_loss) *out_raw_loss = rl;
+    return rl;
   }
 
   ForestFitResult fit(DualFeatureGrid& feature_grid, const EncodedGrid& grid,
@@ -578,13 +591,20 @@ private:
 
     int eff_max_depth = cfg.max_depth;
     int eff_max_leaves = cfg.max_leaves;
-    int min_child_cnt = (N < 600) ? 4 : ((N >= 100000) ? 20 : 6);
+    int min_child_cnt = (cfg.min_child_cnt > 0)
+                            ? cfg.min_child_cnt
+                            : ((N < 600) ? 4 : ((N >= 100000) ? 20 : 6));
     if (N < 450) {
       eff_max_depth = std::min(eff_max_depth, 3);
       eff_max_leaves = std::min(eff_max_leaves, 8);
     } else if (N < 1200) {
       eff_max_depth = std::min(eff_max_depth, 4);
       eff_max_leaves = std::min(eff_max_leaves, 14);
+    }
+
+    math::TSRefContext ts_ctx;
+    if (cfg.use_ts_refinement && task != TaskType::Regression) {
+      ts_ctx.init(task, N, out_dim, y_work.data(), 1.0);
     }
 
     struct StreamState {
@@ -595,6 +615,7 @@ private:
       Eigen::MatrixXd oob_eta_work;
       double best_loss = 0.0;
       double best_raw_loss = 0.0;
+      double prev_ts_beta = 1.0;
       int best_round = 0;
       size_t best_tree_count = 0;
       size_t best_knot_count = 0;
@@ -617,8 +638,9 @@ private:
       S[s].eta_fold.assign(k_folds, *bases[s]);
       S[s].u_oob = Eigen::MatrixXd::Zero(N, std::max(1, q_dim));
       S[s].oob_eta_work = *bases[s];
-      S[s].best_loss = eval_oob_loss(N, S[s].oob_eta_work.data(), y_work.data());
-      S[s].best_raw_loss = math::compute_task_loss_from_eta(task, N, out_dim, S[s].oob_eta_work.data(), y_work.data());
+      S[s].prev_ts_beta = 1.0;
+      S[s].best_loss = eval_oob_loss(N, S[s].oob_eta_work.data(), y_work.data(),
+                                     &ts_ctx, &S[s].prev_ts_beta, &S[s].best_raw_loss);
       S[s].best_oob_work = S[s].oob_eta_work;
       S[s].best_u_oob = S[s].u_oob;
       S[s].fold_pool = train_rows_fold;
@@ -633,7 +655,7 @@ private:
     const bool use_ts = (cfg.use_ts_refinement && task != TaskType::Regression);
     const char* metric_lbl = math::loss_metric_name(task, use_ts);
 
-    struct TreeWork { int s; int f; int c; bool sort_sub; };
+    struct TreeWork { int s; int f; int c; int take; };
     const bool has_row_cap = (cfg.max_subsample_rows > 0);
     const int cap_sub = has_row_cap ? std::max(16, cfg.max_subsample_rows) : std::numeric_limits<int>::max();
 
@@ -663,27 +685,20 @@ private:
         }
 
         for (int f = 0; f < k_folds; ++f) {
-          auto& pool = S[s].fold_pool[f];
+          const auto& pool = S[s].fold_pool[f];
           const int pool_n = static_cast<int>(pool.size());
-          bool did_sample = false;
+          int take = pool_n;
           if ((cfg.subsample < 0.999 && pool_n > 32) || (has_row_cap && pool_n > cap_sub)) {
-            int take = std::max(16, static_cast<int>(std::ceil(cfg.subsample * pool_n)));
+            take = std::max(16, static_cast<int>(std::ceil(cfg.subsample * pool_n)));
             take = std::min({take, cap_sub, pool_n});
-            for (int k = 0; k < take; ++k) {
-              std::uniform_int_distribution<int> dist(k, pool_n - 1);
-              int rpick = dist(S[s].rng);
-              std::swap(pool[k], pool[rpick]);
-            }
-            S[s].fold_sub_idx[f].assign(pool.begin(), pool.begin() + take);
-            did_sample = true;
-          } else {
-            S[s].fold_sub_idx[f] = pool;
           }
-          if (!S[s].fold_sub_idx[f].empty()) {
-            gh_jobs.push_back(TreeWork{s, f, 0, did_sample});
+          if (pool_n > 0 && take > 0) {
+            gh_jobs.push_back(TreeWork{s, f, 0, take});
             for (int c = 0; c < out_dim; ++c) {
-              tree_jobs.push_back(TreeWork{s, f, c, false});
+              tree_jobs.push_back(TreeWork{s, f, c, take});
             }
+          } else {
+            S[s].fold_sub_idx[f].clear();
           }
         }
       }
@@ -692,27 +707,92 @@ private:
       const int n_gh = static_cast<int>(gh_jobs.size());
       int max_sub_rows = 0;
       for (int gi = 0; gi < n_gh; ++gi) {
-        int sr = static_cast<int>(S[gh_jobs[gi].s].fold_sub_idx[gh_jobs[gi].f].size());
-        if (sr > max_sub_rows) max_sub_rows = sr;
+        if (gh_jobs[gi].take > max_sub_rows) max_sub_rows = gh_jobs[gi].take;
       }
       const int n_jobs = static_cast<int>(tree_jobs.size());
       const bool parallel_within_tree = (n_jobs < 6 && max_sub_rows >= 32768);
+
+      // Parallel Floyd O(min(take, drop)) bitset subsampling (sorted ascending with zero std::sort!)
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (n_gh >= 2 && N >= 200)
+#pragma omp parallel for schedule(dynamic, 1) if (n_gh >= 2 && N >= 200)
 #endif
       for (int gi = 0; gi < n_gh; ++gi) {
         int s = gh_jobs[gi].s;
         int f = gh_jobs[gi].f;
+        int take = gh_jobs[gi].take;
+        const auto& pool = S[s].fold_pool[f];
+        const int pool_n = static_cast<int>(pool.size());
         auto& sub_idx = S[s].fold_sub_idx[f];
-        if (gh_jobs[gi].sort_sub) {
-          std::sort(sub_idx.begin(), sub_idx.end());
+        if (take >= pool_n) {
+          sub_idx = pool;
+        } else {
+          sub_idx.resize(take);
+          const int drop = pool_n - take;
+          const bool sample_drop = (drop < take);
+          const int k_pick = sample_drop ? drop : take;
+          const int n_words = (pool_n + 63) >> 6;
+          std::vector<uint64_t> bits(n_words, 0ULL);
+          uint64_t rng_st = math::splitmix64(
+              (static_cast<uint64_t>(static_cast<uint32_t>(seeds[s])) << 32) ^
+              (static_cast<uint64_t>(rnd) << 8) ^ static_cast<uint64_t>(f) ^ 0x9e3779b97f4a7c15ULL);
+          for (int j = pool_n - k_pick; j < pool_n; ++j) {
+            rng_st = math::splitmix64(rng_st);
+            uint32_t pos = math::lemire_range(rng_st, static_cast<uint32_t>(j + 1));
+            int pick = ((bits[pos >> 6] >> (pos & 63)) & 1ULL) ? j : static_cast<int>(pos);
+            bits[pick >> 6] |= (1ULL << (pick & 63));
+          }
+          int out_k = 0;
+          if (sample_drop) {
+            for (int wi = 0; wi < n_words; ++wi) {
+              int base_i = wi << 6;
+              int rem = std::min(64, pool_n - base_i);
+              uint64_t valid_mask = (rem == 64) ? ~0ULL : ((1ULL << rem) - 1ULL);
+              uint64_t w = (~bits[wi]) & valid_mask;
+              while (w != 0ULL) {
+                int bit = std::countr_zero(w);
+                sub_idx[out_k++] = pool[base_i + bit];
+                w &= (w - 1ULL);
+              }
+            }
+          } else {
+            for (int wi = 0; wi < n_words; ++wi) {
+              int base_i = wi << 6;
+              uint64_t w = bits[wi];
+              while (w != 0ULL) {
+                int bit = std::countr_zero(w);
+                sub_idx[out_k++] = pool[base_i + bit];
+                w &= (w - 1ULL);
+              }
+            }
+          }
         }
-        int sub_m = static_cast<int>(sub_idx.size());
-        S[s].grad_sub[f].resize(sub_m, out_dim);
-        S[s].hes_sub[f].resize(sub_m, out_dim);
-        math::compute_gradients_hessians_indexed(task, N, out_dim, sub_idx,
-                                                 S[s].eta_fold[f].data(), y_work.data(),
-                                                 S[s].grad_sub[f].data(), S[s].hes_sub[f].data());
+        S[s].grad_sub[f].resize(take, out_dim);
+        S[s].hes_sub[f].resize(take, out_dim);
+      }
+
+      // Chunk-parallel vectorized gradient/hessian pass saturating all threads
+      constexpr int kGhChunk = 4096;
+      std::vector<std::pair<int, int>> gh_chunks;
+      for (int gi = 0; gi < n_gh; ++gi) {
+        int m = gh_jobs[gi].take;
+        for (int off = 0; off < m; off += kGhChunk) {
+          gh_chunks.emplace_back(gi, off);
+        }
+      }
+      const int n_gh_chunks = static_cast<int>(gh_chunks.size());
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1) if (n_gh_chunks >= 2 && N >= 512)
+#endif
+      for (int ci_gh = 0; ci_gh < n_gh_chunks; ++ci_gh) {
+        int gi = gh_chunks[ci_gh].first;
+        int off = gh_chunks[ci_gh].second;
+        int s = gh_jobs[gi].s;
+        int f = gh_jobs[gi].f;
+        int m = gh_jobs[gi].take;
+        math::compute_gradients_hessians_indexed_range(
+            task, N, out_dim, S[s].fold_sub_idx[f], off, std::min(m, off + kGhChunk),
+            S[s].eta_fold[f].data(), y_work.data(),
+            S[s].grad_sub[f].data(), S[s].hes_sub[f].data());
       }
 
       std::vector<RegimeTree> job_trees(n_jobs);
@@ -816,15 +896,11 @@ private:
 
       for (int s = 0; s < n_streams; ++s) {
         if (!S[s].active) continue;
-        double oob_loss = eval_oob_loss(N, S[s].oob_eta_work.data(), y_work.data());
-        bool is_single_refine = (n_streams == 1 && !dual_stream_active);
-        double raw_loss = is_single_refine
-                              ? math::compute_task_loss_from_eta(task, N, out_dim, S[s].oob_eta_work.data(), y_work.data())
-                              : oob_loss;
+        double raw_loss = 0.0;
+        double oob_loss = eval_oob_loss(N, S[s].oob_eta_work.data(), y_work.data(),
+                                        &ts_ctx, &S[s].prev_ts_beta, &raw_loss);
         double eval_eps = std::max(1e-12, 1e-6 * std::abs(S[s].best_loss));
-        double raw_eps = std::max(1e-12, 1e-6 * std::abs(S[s].best_raw_loss));
-        bool improved = std::isfinite(oob_loss) && (oob_loss < S[s].best_loss - eval_eps) &&
-                        (!is_single_refine || (std::isfinite(raw_loss) && raw_loss < S[s].best_raw_loss - raw_eps));
+        bool improved = std::isfinite(oob_loss) && (oob_loss < S[s].best_loss - eval_eps);
         if (improved) {
           S[s].best_loss = oob_loss;
           S[s].best_raw_loss = raw_loss;
@@ -847,7 +923,11 @@ private:
                          cfg.log_label, s_lbl, cur_rnd, cfg.n_rounds, metric_lbl,
                          to_raw_metric(oob_loss), to_raw_metric(S[s].best_loss), improved ? "*" : "");
         }
-        if (S[s].stale_rounds >= cfg.patience) {
+        bool is_single_refine = (n_streams == 1 && !dual_stream_active);
+        int eff_patience = (is_single_refine && S[s].best_round == 0)
+                               ? std::min(cfg.patience, 6)
+                               : cfg.patience;
+        if (S[s].stale_rounds >= eff_patience) {
           S[s].active = false;
           if (cfg.verbose >= 2) {
             math::log_line(cfg.log_fn, "      [%s | %s] Early stop at round %d (best round=%d, OOB %s=%.4f)\n",
@@ -859,67 +939,27 @@ private:
     }
 
     if (n_streams == 1 && !dual_stream_active && S[0].best_round > 0) {
-      double init_raw_loss = math::compute_task_loss_from_eta(task, N, out_dim, bases[0]->data(), y_work.data());
-      double best_raw_loss = math::compute_task_loss_from_eta(task, N, out_dim, S[0].best_oob_work.data(), y_work.data());
-      double n_scale = std::sqrt(std::max(1.0, static_cast<double>(N) / 2000.0));
-      double req_margin = std::max(1e-12, (0.0002 / n_scale) * std::abs(init_raw_loss));
-      bool raw_ok = std::isfinite(best_raw_loss) && (best_raw_loss < init_raw_loss - req_margin);
-      bool halves_ok = true;
-      double drop_A = 0.0, drop_B = 0.0;
-      if (raw_ok && N >= 40) {
-        int n_A = (N + 1) / 2;
-        int n_B = N / 2;
-        std::vector<double> y_A(n_A), y_B(n_B);
-        Eigen::MatrixXd init_A(n_A, out_dim), init_B(n_B, out_dim);
-        Eigen::MatrixXd best_A(n_A, out_dim), best_B(n_B, out_dim);
-        int ia = 0, ib = 0;
-        for (int i = 0; i < N; ++i) {
-          if ((i & 1) == 0) {
-            y_A[ia] = y_work[i];
-            for (int oc = 0; oc < out_dim; ++oc) {
-              init_A(ia, oc) = (*bases[0])(i, oc);
-              best_A(ia, oc) = S[0].best_oob_work(i, oc);
-            }
-            ia++;
-          } else {
-            y_B[ib] = y_work[i];
-            for (int oc = 0; oc < out_dim; ++oc) {
-              init_B(ib, oc) = (*bases[0])(i, oc);
-              best_B(ib, oc) = S[0].best_oob_work(i, oc);
-            }
-            ib++;
-          }
-        }
-        double init_rA = math::compute_task_loss_from_eta(task, n_A, out_dim, init_A.data(), y_A.data());
-        double best_rA = math::compute_task_loss_from_eta(task, n_A, out_dim, best_A.data(), y_A.data());
-        double init_rB = math::compute_task_loss_from_eta(task, n_B, out_dim, init_B.data(), y_B.data());
-        double best_rB = math::compute_task_loss_from_eta(task, n_B, out_dim, best_B.data(), y_B.data());
-        drop_A = init_rA - best_rA;
-        drop_B = init_rB - best_rB;
-        double half_eps_A = std::max(1e-12, 1e-6 * std::abs(init_rA));
-        double half_eps_B = std::max(1e-12, 1e-6 * std::abs(init_rB));
-        halves_ok = std::isfinite(best_rA) && std::isfinite(best_rB) &&
-                    (best_rA < init_rA - half_eps_A) && (best_rB < init_rB - half_eps_B);
+      double beta_init = 1.0, beta_cand = 1.0;
+      if (use_ts) {
+        math::compute_ts_refinement(task, N, out_dim, bases[0]->data(), y_work.data(), 1.0, &beta_init, &ts_ctx);
+        math::compute_ts_refinement(task, N, out_dim, S[0].best_oob_work.data(), y_work.data(), 1.0, &beta_cand, &ts_ctx);
       }
-      if (!raw_ok || !halves_ok) {
+      math::PairedOOFResult pr = math::eval_paired_oof_improvement(
+          task, N, out_dim, bases[0]->data(), S[0].best_oob_work.data(), y_work.data(),
+          beta_init, beta_cand);
+      bool ok = std::isfinite(pr.cand_loss) && (pr.mean_d > 0.0) && (pr.t_stat > 1.28);
+      if (!ok) {
         S[0].best_round = 0;
         S[0].best_tree_count = 0;
         S[0].best_knot_count = 0;
-        S[0].best_loss = eval_oob_loss(N, bases[0]->data(), y_work.data());
+        S[0].prev_ts_beta = 1.0;
+        S[0].best_loss = eval_oob_loss(N, bases[0]->data(), y_work.data(), &ts_ctx, &S[0].prev_ts_beta);
         S[0].best_oob_work = *bases[0];
         S[0].best_u_oob.setZero();
         if (cfg.verbose >= 2) {
-          if (!raw_ok) {
-            double drop = init_raw_loss - best_raw_loss;
-            double rel_pct = (std::abs(init_raw_loss) > 1e-12) ? (100.0 * drop / std::abs(init_raw_loss)) : 0.0;
-            math::log_line(cfg.log_fn,
-                           "      [%s | Residual] Rejected by raw-loss margin (drop=%.2e [%.4f%%] < req=%.2e; reset to round 0)\n",
-                           cfg.log_label, drop, rel_pct, req_margin);
-          } else {
-            math::log_line(cfg.log_fn,
-                           "      [%s | Residual] Rejected by two-half raw-loss agreement (dropA=%.2e, dropB=%.2e; reset to round 0)\n",
-                           cfg.log_label, drop_A, drop_B);
-          }
+          math::log_line(cfg.log_fn,
+                         "      [%s | Residual] Rejected by paired-t OOF gate (mean_d=%.2e, t=%.2f <= 1.28; reset to round 0)\n",
+                         cfg.log_label, pr.mean_d, pr.t_stat);
         }
       }
     }
@@ -935,12 +975,12 @@ private:
       outs[s].best_rounds = S[s].best_round;
       outs[s].best_oob_loss = S[s].best_loss;
       outs[s].oob_eta_work = std::move(S[s].best_oob_work);
-      outs[s].u_oob = std::move(S[s].best_u_oob);
+      outs[s].u_oob = cfg.compute_u_oob ? std::move(S[s].best_u_oob) : Eigen::MatrixXd::Zero(N, std::max(1, q_dim));
       outs[s].retained_knots = std::move(S[s].all_knots);
       outs[s].tree_std = Eigen::VectorXd::Zero(N);
 
       const auto& tr_vec = *out_trees_ptrs[s];
-      if (!tr_vec.empty()) {
+      if (cfg.compute_tree_std && !tr_vec.empty()) {
         std::vector<int> tree_bucket(tr_vec.size(), 0);
         std::vector<int> fold_cnt(k_folds, 0);
         std::vector<std::array<int, 4>> fold_b_cnt(k_folds, std::array<int, 4>{0, 0, 0, 0});
@@ -1164,6 +1204,7 @@ private:
   struct NodeStats {
     double G = 0.0;
     double H = 0.0;
+    double H2 = 0.0;
     double g2_over_h = 0.0;
     int count = 0;
     double W[kMaxQ] = {0.0};
@@ -1178,8 +1219,9 @@ private:
     const int m = static_cast<int>(sub_idx.size());
     std::vector<TreeRowData> rdata(m);
     const bool use_psi = (q_dim > 0 && psi_mat != nullptr);
+    const bool is_reg = (task == TaskType::Regression);
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (allow_inner_omp && m >= 8192)
+#pragma omp parallel for schedule(dynamic, 1) if (allow_inner_omp && m >= 8192)
 #endif
     for (int li = 0; li < m; ++li) {
       TreeRowData& rd = rdata[li];
@@ -1189,7 +1231,7 @@ private:
       rd.row_idx = row_i;
       rd.g = gi;
       rd.h = hi;
-      rd.g2_over_h = (gi * gi) / std::max(1e-6, hi);
+      rd.g2_over_h = is_reg ? (gi * gi) : 1.0;
       if (use_psi) {
         for (int q = 0; q < q_dim; ++q) {
           rd.psi[q] = (*psi_mat)(row_i, q);
@@ -1214,6 +1256,7 @@ private:
           double g = rd.g, h = rd.h;
           ns.G += g;
           ns.H += h;
+          ns.H2 += h * h;
           ns.g2_over_h += rd.g2_over_h;
           for (int m = 0; m < 4; ++m) {
             double pm = rd.psi[m];
@@ -1229,6 +1272,7 @@ private:
           double g = rd.g, h = rd.h;
           ns.G += g;
           ns.H += h;
+          ns.H2 += h * h;
           ns.g2_over_h += rd.g2_over_h;
           for (int m = 0; m < q_dim; ++m) {
             double pm = rd.psi[m];
@@ -1241,8 +1285,10 @@ private:
       } else {
         for (int idx = r0; idx < r1; ++idx) {
           const TreeRowData& rd = rdata[local_rows[idx]];
+          double h = rd.h;
           ns.G += rd.g;
-          ns.H += rd.h;
+          ns.H += h;
+          ns.H2 += h * h;
           ns.g2_over_h += rd.g2_over_h;
         }
       }
@@ -1257,7 +1303,7 @@ private:
     const int n_blk = (n_r + kStatBlock - 1) / kStatBlock;
     std::vector<NodeStats> partials(n_blk);
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (allow_inner_omp && n_blk >= 2)
+#pragma omp parallel for schedule(dynamic, 1) if (allow_inner_omp && n_blk >= 2)
 #endif
     for (int blk = 0; blk < n_blk; ++blk) {
       int r0 = blk * kStatBlock;
@@ -1270,6 +1316,7 @@ private:
       const NodeStats& p = partials[blk];
       tot.G += p.G;
       tot.H += p.H;
+      tot.H2 += p.H2;
       tot.g2_over_h += p.g2_over_h;
       tot.count += p.count;
       for (int m = 0; m < q_dim; ++m) {
@@ -1306,7 +1353,9 @@ private:
     NodePrior np;
     np.b_hat = std::clamp((-st.G + tau0 * parent_prior.b_hat) / (st.H + eff_lam_l + tau0), -5.0, 5.0);
     double inv_H = 1.0 / std::max(1e-12, st.H);
-    double sigma2 = std::max({1e-10, 0.1 * sigma2_root, st.g2_over_h / std::max(1.0, static_cast<double>(st.count))});
+    double sigma2 = (task == TaskType::Regression)
+                        ? std::max({1e-10, 0.1 * sigma2_root, st.g2_over_h / std::max(1.0, static_cast<double>(st.count))})
+                        : 1.0;
 
     double mu_arr[kMaxQ] = {0.0};
     for (int m = 0; m < q_dim; ++m) {
@@ -1448,11 +1497,11 @@ private:
                          double eff_lam_l, double eff_lam_s, double eff_min_hess,
                          int min_cnt) const noexcept {
     if (side.H < eff_min_hess || side.count < min_cnt) return -1e18;
-    double score_l = (side.G * side.G) / (side.H + eff_lam_l);
-    if (q_dim <= 0) return score_l;
-
     double inv_H_side = 1.0 / (side.H + eff_lam_l);
     double db_hat = side.G * inv_H_side;
+    double score_l = side.G * db_hat;
+    if (q_dim <= 0) return score_l;
+
     double score_r = 0.0;
     for (int m = 0; m < q_dim; ++m) {
       double W_tilde = side.W[m] - mu_p[m] * side.H;
@@ -1467,7 +1516,7 @@ private:
   SplitEval find_best_split(const DualFeatureGrid& feature_grid, const std::vector<int>& cols,
                             const ColHistLayout& layout, const std::vector<BinAcc>& hist,
                             const NodeStats& node_stats, int depth,
-                            double h_bar, double sigma2_root, int min_cnt,
+                            double h_bar, double h_ref, double sigma2_root, int min_cnt,
                             bool allow_inner_omp) const {
     SplitEval best;
     if (node_stats.count < 2 * min_cnt || cols.empty()) return best;
@@ -1482,21 +1531,111 @@ private:
       parent.Q[m] = node_stats.Q[m];
     }
 
-    double eff_min_hess = cfg.min_child_hess * h_bar;
+    double eff_min_hess = cfg.min_child_hess * std::max(h_bar, 0.25 * h_ref);
     if (parent.H < 2.0 * eff_min_hess) return best;
 
-    double sigma2_node = node_stats.g2_over_h / static_cast<double>(std::max(1, node_stats.count));
-    double sigma2 = std::max({1e-10, 0.1 * sigma2_root, sigma2_node});
+    double sigma2 = (task == TaskType::Regression)
+                        ? std::max({1e-10, 0.1 * sigma2_root,
+                                    node_stats.g2_over_h / static_cast<double>(std::max(1, node_stats.count))})
+                        : 1.0;
 
     double eff_lam_l = cfg.lambda_level * h_bar * (1.0 + 0.15 * depth);
-    double eff_lam_s = cfg.lambda_slope * h_bar * (1.0 + 0.35 * depth);
+    double eff_lam_s = cfg.lambda_slope * h_ref * (1.0 + 0.35 * depth);
 
     double mu_p[kMaxQ] = {0.0};
+    double mu_p2[kMaxQ] = {0.0};
+    double two_mu_p[kMaxQ] = {0.0};
+    double Sp_c[kMaxQ] = {0.0};
+    double Qp_tilde[kMaxQ] = {0.0};
     double inv_Hp = 1.0 / std::max(1e-12, parent.H);
-    for (int m = 0; m < q_dim; ++m) mu_p[m] = parent.W[m] * inv_Hp;
+    for (int m = 0; m < q_dim; ++m) {
+      double mu = parent.W[m] * inv_Hp;
+      mu_p[m] = mu;
+      mu_p2[m] = mu * mu;
+      two_mu_p[m] = 2.0 * mu;
+      Sp_c[m] = parent.S[m] - mu * parent.G;
+      Qp_tilde[m] = std::max(0.0, parent.Q[m] - two_mu_p[m] * parent.W[m] + mu_p2[m] * parent.H);
+    }
 
     double parent_score = eval_side_score(parent, mu_p, eff_lam_l, eff_lam_s, eff_min_hess, min_cnt);
     double gamma_pen = cfg.min_split_t2 * sigma2;
+    const double reg_alpha = cfg.regime_alpha;
+    const int p_count = parent.count;
+    const double p_G = parent.G;
+    const double p_H = parent.H;
+
+    // Algebraic right-child symmetry helper: W_R_tilde == -W_L_tilde, Q_R_tilde == max(0, Qp_tilde - Q_L_tilde)
+    auto score_split_pair = [&](const BinAcc& left) noexcept -> double {
+      double r_G = p_G - left.G;
+      double r_H = std::max(0.0, p_H - left.H);
+      double inv_Hl = 1.0 / (left.H + eff_lam_l);
+      double inv_Hr = 1.0 / (r_H + eff_lam_l);
+      double dbl = left.G * inv_Hl;
+      double dbr = r_G * inv_Hr;
+      double sl_total = left.G * dbl + r_G * dbr;
+      if (q_dim <= 0) return sl_total;
+
+      double sr_total = 0.0;
+#ifdef TABWEAVE_HAS_NEON
+      if (q_dim == 4) {
+        const float64x2_t v_zero = vdupq_n_f64(0.0);
+        const float64x2_t v_lG = vdupq_n_f64(left.G);
+        const float64x2_t v_lH = vdupq_n_f64(left.H);
+        const float64x2_t v_dbl = vdupq_n_f64(dbl);
+        const float64x2_t v_dbr = vdupq_n_f64(dbr);
+        const float64x2_t v_invHl = vdupq_n_f64(inv_Hl);
+        const float64x2_t v_invHr = vdupq_n_f64(inv_Hr);
+        const float64x2_t v_lamS = vdupq_n_f64(eff_lam_s);
+
+        auto eval_2 = [&](int idx) noexcept -> float64x2_t {
+          float64x2_t v_mu = vld1q_f64(mu_p + idx);
+          float64x2_t v_mu2 = vld1q_f64(mu_p2 + idx);
+          float64x2_t v_2mu = vld1q_f64(two_mu_p + idx);
+          float64x2_t v_Sp = vld1q_f64(Sp_c + idx);
+          float64x2_t v_Qp = vld1q_f64(Qp_tilde + idx);
+          float64x2_t v_W = vld1q_f64(left.W + idx);
+          float64x2_t v_S = vld1q_f64(left.S + idx);
+          float64x2_t v_Q = vld1q_f64(left.Q + idx);
+
+          float64x2_t Wt = vfmsq_f64(v_W, v_mu, v_lH);
+          float64x2_t SLc = vfmsq_f64(v_S, v_mu, v_lG);
+          float64x2_t SRc = vsubq_f64(v_Sp, SLc);
+
+          float64x2_t St_l = vfmsq_f64(SLc, v_dbl, Wt);
+          float64x2_t St_r = vfmaq_f64(SRc, v_dbr, Wt); // -dbr * (-Wt) == +dbr * Wt
+
+          float64x2_t Q_t1 = vfmsq_f64(v_Q, v_2mu, v_W);
+          float64x2_t QL_t = vmaxq_f64(v_zero, vfmaq_f64(Q_t1, v_mu2, v_lH));
+          float64x2_t QR_t = vmaxq_f64(v_zero, vsubq_f64(v_Qp, QL_t));
+
+          float64x2_t Wt2 = vmulq_f64(Wt, Wt);
+          float64x2_t Qs_l = vmaxq_f64(v_zero, vfmsq_f64(QL_t, Wt2, v_invHl));
+          float64x2_t Qs_r = vmaxq_f64(v_zero, vfmsq_f64(QR_t, Wt2, v_invHr));
+
+          float64x2_t term_l = vdivq_f64(vmulq_f64(St_l, St_l), vaddq_f64(Qs_l, v_lamS));
+          float64x2_t term_r = vdivq_f64(vmulq_f64(St_r, St_r), vaddq_f64(Qs_r, v_lamS));
+          return vaddq_f64(term_l, term_r);
+        };
+        float64x2_t s_tot = vaddq_f64(eval_2(0), eval_2(2));
+        sr_total = vgetq_lane_f64(s_tot, 0) + vgetq_lane_f64(s_tot, 1);
+        return sl_total + reg_alpha * sr_total;
+      }
+#endif
+      for (int m = 0; m < q_dim; ++m) {
+        double W_t = left.W[m] - mu_p[m] * left.H;
+        double SL_c = left.S[m] - mu_p[m] * left.G;
+        double SR_c = Sp_c[m] - SL_c;
+        double St_l = SL_c - dbl * W_t;
+        double St_r = SR_c + dbr * W_t;
+        double QL_t = std::max(0.0, left.Q[m] - two_mu_p[m] * left.W[m] + mu_p2[m] * left.H);
+        double QR_t = std::max(0.0, Qp_tilde[m] - QL_t);
+        double Wt2 = W_t * W_t;
+        double Qs_l = std::max(0.0, QL_t - Wt2 * inv_Hl);
+        double Qs_r = std::max(0.0, QR_t - Wt2 * inv_Hr);
+        sr_total += (St_l * St_l) / (Qs_l + eff_lam_s) + (St_r * St_r) / (Qs_r + eff_lam_s);
+      }
+      return sl_total + reg_alpha * sr_total;
+    };
 
     const int n_c = static_cast<int>(cols.size());
     std::vector<SplitEval> col_best(n_c);
@@ -1521,15 +1660,14 @@ private:
 
         int max_b_split = (miss_acc.count > 0) ? (nb - 1) : (nb - 2);
         for (int b = 0; b <= max_b_split; ++b) {
-          left.add_from(col_h[b], q_dim);
-          BinAcc right;
-          right.sub_from(parent, left, q_dim);
-          if (left.H < eff_min_hess || right.H < eff_min_hess ||
-              left.count < min_cnt || right.count < min_cnt) continue;
+          if (col_h[b].count == 0 && (b > 0 || !miss_left || miss_acc.count == 0)) continue;
+          if (col_h[b].count > 0) left.add_from(col_h[b], q_dim);
+          int r_cnt = p_count - left.count;
+          double r_H = p_H - left.H;
+          if (r_cnt < min_cnt || r_H < eff_min_hess) break;
+          if (left.count < min_cnt || left.H < eff_min_hess) continue;
 
-          double sl = eval_side_score(left, mu_p, eff_lam_l, eff_lam_s, eff_min_hess, min_cnt);
-          double sr = eval_side_score(right, mu_p, eff_lam_l, eff_lam_s, eff_min_hess, min_cnt);
-          double gain = (sl + sr - parent_score) - gamma_pen;
+          double gain = (score_split_pair(left) - parent_score) - gamma_pen;
           if (gain > cb.gain) {
             cb.valid = true;
             cb.is_cat_split = false;
@@ -1576,20 +1714,18 @@ private:
               uint8_t b = ord[p];
               mask |= (1ULL << b);
               left.add_from(col_h[b], q_dim);
-              BinAcc right;
-              right.sub_from(parent, left, q_dim);
-              if (left.H < eff_min_hess || right.H < eff_min_hess ||
-                  left.count < min_cnt || right.count < min_cnt) continue;
+              int r_cnt = p_count - left.count;
+              double r_H = p_H - left.H;
+              if (r_cnt < min_cnt || r_H < eff_min_hess) break;
+              if (left.count < min_cnt || left.H < eff_min_hess) continue;
 
-              double sl = eval_side_score(left, mu_p, eff_lam_l, eff_lam_s, eff_min_hess, min_cnt);
-              double sr = eval_side_score(right, mu_p, eff_lam_l, eff_lam_s, eff_min_hess, min_cnt);
-              double gain = (sl + sr - parent_score) - cat_gamma_pen;
+              double gain = (score_split_pair(left) - parent_score) - cat_gamma_pen;
               if (gain > cb.gain) {
                 cb.valid = true;
                 cb.is_cat_split = true;
                 cb.feature = j;
                 cb.bin_thr = 0;
-                cb.cat_left_mask = (left.count > right.count) ? (mask | empty_mask) : mask;
+                cb.cat_left_mask = (left.count > r_cnt) ? (mask | empty_mask) : mask;
                 cb.missing_go_left = miss_left;
                 cb.gain = gain;
               }
@@ -1634,11 +1770,25 @@ private:
 
     NodeStats root_stats = compute_node_stats(root_local, rdata, allow_inner_omp);
     double h_bar = std::max(1e-4, root_stats.H / std::max(1.0, static_cast<double>(m_rows)));
-    double sigma2_root = std::max(1e-10, root_stats.g2_over_h / std::max(1.0, static_cast<double>(m_rows)));
+    double h_ref = (task == TaskType::Regression)
+                       ? h_bar
+                       : std::max(h_bar, root_stats.H2 / std::max(1e-12, root_stats.H));
+    double sigma2_root = (task == TaskType::Regression)
+                             ? std::max(1e-10, root_stats.g2_over_h / std::max(1.0, static_cast<double>(m_rows)))
+                             : 1.0;
+    if (task == TaskType::Regression) {
+      const double g2_cap = 25.0 * sigma2_root;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1) if (allow_inner_omp && m_rows >= 8192)
+#endif
+      for (int li = 0; li < m_rows; ++li) {
+        if (rdata[li].g2_over_h > g2_cap) rdata[li].g2_over_h = g2_cap;
+      }
+    }
     double eff_lam_l = cfg.lambda_level * h_bar;
-    double eff_lam_s = cfg.lambda_slope * h_bar;
+    double eff_lam_s = cfg.lambda_slope * h_ref;
     double tau0 = 2.0 * h_bar;
-    double tau1 = 4.0 * h_bar;
+    double tau1 = 4.0 * h_ref;
 
     RegimeNode root_node;
     NodePrior zero_prior;
@@ -1658,7 +1808,7 @@ private:
     p0.stats = root_stats;
     p0.rows = std::move(root_local);
     build_histograms(grid, p0.rows, cols, layout, rdata, p0.hist, part_scratch, allow_inner_omp);
-    p0.split = find_best_split(feature_grid, cols, layout, p0.hist, p0.stats, 0, h_bar, sigma2_root, min_cnt,
+    p0.split = find_best_split(feature_grid, cols, layout, p0.hist, p0.stats, 0, h_bar, h_ref, sigma2_root, min_cnt,
                                allow_inner_omp);
 
     std::vector<PendingNode> pool;
@@ -1771,12 +1921,12 @@ private:
         pr.prior = rp; pr.stats = r_stats;
 
         if (static_cast<int>(pl.rows.size()) >= 2 * min_cnt) {
-          pl.split = find_best_split(feature_grid, cols, layout, pl.hist, pl.stats, pl.depth, h_bar, sigma2_root,
+          pl.split = find_best_split(feature_grid, cols, layout, pl.hist, pl.stats, pl.depth, h_bar, h_ref, sigma2_root,
                                      min_cnt, allow_inner_omp);
           if (pl.split.valid) pool.push_back(std::move(pl));
         }
         if (static_cast<int>(pr.rows.size()) >= 2 * min_cnt) {
-          pr.split = find_best_split(feature_grid, cols, layout, pr.hist, pr.stats, pr.depth, h_bar, sigma2_root,
+          pr.split = find_best_split(feature_grid, cols, layout, pr.hist, pr.stats, pr.depth, h_bar, h_ref, sigma2_root,
                                      min_cnt, allow_inner_omp);
           if (pr.split.valid) pool.push_back(std::move(pr));
         }
@@ -1817,12 +1967,26 @@ private:
 
     NodeStats root_stats = compute_node_stats(root_local, rdata, allow_inner_omp);
     double h_bar = std::max(1e-4, root_stats.H / std::max(1.0, static_cast<double>(m_rows)));
-    double sigma2_root = std::max(1e-10, root_stats.g2_over_h / std::max(1.0, static_cast<double>(m_rows)));
-    double eff_min_hess = cfg.min_child_hess * h_bar;
+    double h_ref = (task == TaskType::Regression)
+                       ? h_bar
+                       : std::max(h_bar, root_stats.H2 / std::max(1e-12, root_stats.H));
+    double sigma2_root = (task == TaskType::Regression)
+                             ? std::max(1e-10, root_stats.g2_over_h / std::max(1.0, static_cast<double>(m_rows)))
+                             : 1.0;
+    if (task == TaskType::Regression) {
+      const double g2_cap = 25.0 * sigma2_root;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1) if (allow_inner_omp && m_rows >= 8192)
+#endif
+      for (int li = 0; li < m_rows; ++li) {
+        if (rdata[li].g2_over_h > g2_cap) rdata[li].g2_over_h = g2_cap;
+      }
+    }
+    double eff_min_hess = cfg.min_child_hess * std::max(h_bar, 0.25 * h_ref);
     double eff_lam_l = cfg.lambda_level * h_bar;
-    double eff_lam_s = cfg.lambda_slope * h_bar;
+    double eff_lam_s = cfg.lambda_slope * h_ref;
     double tau0 = 2.0 * h_bar;
-    double tau1 = 4.0 * h_bar;
+    double tau1 = 4.0 * h_ref;
 
     ColHistLayout layout;
     layout.build(feature_grid, cols);
@@ -1836,7 +2000,10 @@ private:
 
     int n_c = static_cast<int>(cols.size());
     for (int d = 0; d < eff_d; ++d) {
+      std::vector<int> leaf_cnt(n_leaves, 0);
+      for (int k = 0; k < m_rows; ++k) leaf_cnt[leaf_of[k]]++;
       std::vector<std::vector<int>> leaf_rows(n_leaves);
+      for (int l = 0; l < n_leaves; ++l) leaf_rows[l].reserve(leaf_cnt[l]);
       for (int k = 0; k < m_rows; ++k) leaf_rows[leaf_of[k]].push_back(k);
 
       leaf_hists.resize(n_leaves);
@@ -1844,30 +2011,44 @@ private:
         build_histograms(grid, leaf_rows[0], cols, layout, rdata, leaf_hists[0], part_scratch, allow_inner_omp);
       } else {
         int prev_leaves = n_leaves >> 1;
-        for (int pl = 0; pl < prev_leaves; ++pl) {
-          int l_ch = 2 * pl;
-          int r_ch = 2 * pl + 1;
-          bool left_smaller = (leaf_rows[l_ch].size() <= leaf_rows[r_ch].size());
-          int small_ch = left_smaller ? l_ch : r_ch;
-          int large_ch = left_smaller ? r_ch : l_ch;
-          build_histograms(grid, leaf_rows[small_ch], cols, layout, rdata, leaf_hists[small_ch], part_scratch,
-                           allow_inner_omp);
-          leaf_hists[large_ch].resize(layout.total_slots);
-          const auto& parent_h = prev_leaf_hists[pl];
-          const auto& small_h = leaf_hists[small_ch];
-          auto& large_h = leaf_hists[large_ch];
-          for (size_t s = 0; s < layout.total_slots; ++s) {
-            large_h[s].sub_from(parent_h[s], small_h[s], q_dim);
+        if (!allow_inner_omp || prev_leaves < 2 || m_rows < 8192) {
+          for (int pl = 0; pl < prev_leaves; ++pl) {
+            int l_ch = 2 * pl;
+            int r_ch = 2 * pl + 1;
+            bool left_smaller = (leaf_rows[l_ch].size() <= leaf_rows[r_ch].size());
+            int small_ch = left_smaller ? l_ch : r_ch;
+            int large_ch = left_smaller ? r_ch : l_ch;
+            build_histograms(grid, leaf_rows[small_ch], cols, layout, rdata, leaf_hists[small_ch], part_scratch,
+                             allow_inner_omp);
+            leaf_hists[large_ch].resize(layout.total_slots);
+            const auto& parent_h = prev_leaf_hists[pl];
+            const auto& small_h = leaf_hists[small_ch];
+            auto& large_h = leaf_hists[large_ch];
+            for (size_t s = 0; s < layout.total_slots; ++s) {
+              large_h[s].sub_from(parent_h[s], small_h[s], q_dim);
+            }
           }
-        }
-      }
-
-      std::vector<BinAcc> parents(n_leaves);
-      for (int l = 0; l < n_leaves; ++l) {
-        parents[l].reset(q_dim);
-        if (n_c > 0) {
-          int nb0 = layout.col_nb[0];
-          for (int s = 0; s <= nb0; ++s) parents[l].add_from(leaf_hists[l][s], q_dim);
+        } else {
+          // Parallelize across child leaves at d >= 2
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1)
+#endif
+          for (int pl = 0; pl < prev_leaves; ++pl) {
+            int l_ch = 2 * pl;
+            int r_ch = 2 * pl + 1;
+            bool left_smaller = (leaf_rows[l_ch].size() <= leaf_rows[r_ch].size());
+            int small_ch = left_smaller ? l_ch : r_ch;
+            int large_ch = left_smaller ? r_ch : l_ch;
+            std::vector<BinAcc> local_scratch;
+            build_histograms(grid, leaf_rows[small_ch], cols, layout, rdata, leaf_hists[small_ch], local_scratch, false);
+            leaf_hists[large_ch].resize(layout.total_slots);
+            const auto& parent_h = prev_leaf_hists[pl];
+            const auto& small_h = leaf_hists[small_ch];
+            auto& large_h = leaf_hists[large_ch];
+            for (size_t s = 0; s < layout.total_slots; ++s) {
+              large_h[s].sub_from(parent_h[s], small_h[s], q_dim);
+            }
+          }
         }
       }
 
@@ -1875,11 +2056,32 @@ private:
       double lam_s_d = eff_lam_s * (1.0 + 0.35 * d);
       double gamma_pen = cfg.min_split_t2 * sigma2_root;
 
-      int best_f = -1;
-      uint8_t best_b = 0;
-      bool best_ml = true;
-      double best_gain = 0.0;
+      std::vector<BinAcc> parents(n_leaves);
+      std::vector<double> p_mu(static_cast<size_t>(n_leaves) * kMaxQ, 0.0);
+      std::vector<double> parent_scores(n_leaves, -1e18);
+      for (int l = 0; l < n_leaves; ++l) {
+        parents[l].reset(q_dim);
+        if (n_c > 0) {
+          int nb0 = layout.col_nb[0];
+          for (int s = 0; s <= nb0; ++s) parents[l].add_from(leaf_hists[l][s], q_dim);
+        }
+        double inv_Hp = 1.0 / std::max(1e-12, parents[l].H);
+        double* mu_l = p_mu.data() + static_cast<size_t>(l) * kMaxQ;
+        for (int m = 0; m < q_dim; ++m) mu_l[m] = parents[l].W[m] * inv_Hp;
+        parent_scores[l] = eval_side_score(parents[l], mu_l, lam_l_d, lam_s_d, eff_min_hess, min_cnt);
+      }
 
+      struct ObvSplitCand {
+        bool valid = false;
+        int feature = -1;
+        uint8_t thr = 0;
+        bool miss_left = true;
+        double gain = 0.0;
+      };
+      std::vector<ObvSplitCand> col_best(n_c);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1) if (allow_inner_omp && n_c >= 4 && m_rows >= 1024)
+#endif
       for (int ci = 0; ci < n_c; ++ci) {
         int j = cols[ci];
         if (feature_grid.cols[j].is_constant && !feature_grid.cols[j].has_missing) continue;
@@ -1894,11 +2096,12 @@ private:
         }
         if (nb <= 1 && !has_miss) continue;
 
+        ObvSplitCand& cb = col_best[ci];
         int max_dir = has_miss ? 2 : 1;
         int max_b_split = has_miss ? (nb - 1) : (nb - 2);
+        std::vector<BinAcc> lefts(n_leaves);
         for (int dir = 0; dir < max_dir; ++dir) {
           bool miss_left = (dir == 0);
-          std::vector<BinAcc> lefts(n_leaves);
           for (int l = 0; l < n_leaves; ++l) {
             lefts[l].reset(q_dim);
             if (miss_left) lefts[l].add_from(leaf_hists[l][col_miss_idx], q_dim);
@@ -1909,29 +2112,42 @@ private:
             int n_split = 0;
             for (int l = 0; l < n_leaves; ++l) {
               const BinAcc* col_h = leaf_hists[l].data() + layout.col_off[ci];
-              lefts[l].add_from(col_h[b], q_dim);
+              if (col_h[b].count > 0) lefts[l].add_from(col_h[b], q_dim);
+              int r_cnt = parents[l].count - lefts[l].count;
+              double r_H = parents[l].H - lefts[l].H;
+              if (lefts[l].count < min_cnt || r_cnt < min_cnt ||
+                  lefts[l].H < eff_min_hess || r_H < eff_min_hess) continue;
               BinAcc right;
               right.sub_from(parents[l], lefts[l], q_dim);
-              if (lefts[l].H < eff_min_hess || right.H < eff_min_hess ||
-                  lefts[l].count < min_cnt || right.count < min_cnt) continue;
-              double mu_p[kMaxQ] = {0.0};
-              double inv_Hp = 1.0 / std::max(1e-12, parents[l].H);
-              for (int m = 0; m < q_dim; ++m) mu_p[m] = parents[l].W[m] * inv_Hp;
-              double ps = eval_side_score(parents[l], mu_p, lam_l_d, lam_s_d, eff_min_hess, min_cnt);
-              double sl = eval_side_score(lefts[l], mu_p, lam_l_d, lam_s_d, eff_min_hess, min_cnt);
-              double sr = eval_side_score(right, mu_p, lam_l_d, lam_s_d, eff_min_hess, min_cnt);
-              raw_gain += (sl + sr - ps);
+              const double* mu_l = p_mu.data() + static_cast<size_t>(l) * kMaxQ;
+              double sl = eval_side_score(lefts[l], mu_l, lam_l_d, lam_s_d, eff_min_hess, min_cnt);
+              double sr = eval_side_score(right, mu_l, lam_l_d, lam_s_d, eff_min_hess, min_cnt);
+              raw_gain += (sl + sr - parent_scores[l]);
               n_split++;
             }
             double level_pen = gamma_pen * (0.65 * static_cast<double>(n_split) + 0.35);
             double total_gain = raw_gain - level_pen;
-            if (n_split > 0 && total_gain > best_gain) {
-              best_gain = total_gain;
-              best_f = j;
-              best_b = static_cast<uint8_t>(b);
-              best_ml = miss_left;
+            if (n_split > 0 && total_gain > cb.gain) {
+              cb.valid = true;
+              cb.feature = j;
+              cb.thr = static_cast<uint8_t>(b);
+              cb.miss_left = miss_left;
+              cb.gain = total_gain;
             }
           }
+        }
+      }
+
+      int best_f = -1;
+      uint8_t best_b = 0;
+      bool best_ml = true;
+      double best_gain = 0.0;
+      for (int ci = 0; ci < n_c; ++ci) {
+        if (col_best[ci].valid && col_best[ci].gain > best_gain) {
+          best_gain = col_best[ci].gain;
+          best_f = col_best[ci].feature;
+          best_b = col_best[ci].thr;
+          best_ml = col_best[ci].miss_left;
         }
       }
 
@@ -1942,6 +2158,9 @@ private:
       tree.obv_miss_left.push_back(best_ml);
 
       const uint8_t* bcol = grid.bin_col(best_f);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1) if (allow_inner_omp && m_rows >= 16384)
+#endif
       for (int k = 0; k < m_rows; ++k) {
         uint8_t b = bcol[rdata[k].row_idx];
         bool go_left = (b == kMissingBin) ? best_ml : (b <= best_b);
@@ -1956,7 +2175,10 @@ private:
     tree.obv_leaf_b.assign(final_leaves, 0.0);
     tree.obv_leaf_u.assign(static_cast<size_t>(final_leaves) * std::max(1, q_dim), 0.0);
 
+    std::vector<int> final_cnt(final_leaves, 0);
+    for (int k = 0; k < m_rows; ++k) final_cnt[leaf_of[k]]++;
     std::vector<std::vector<int>> final_rows(final_leaves);
+    for (int l = 0; l < final_leaves; ++l) final_rows[l].reserve(final_cnt[l]);
     for (int k = 0; k < m_rows; ++k) final_rows[leaf_of[k]].push_back(k);
 
     RegimeNode dummy_root;
@@ -1964,10 +2186,13 @@ private:
     NodePrior root_prior = compute_node_prior(root_stats, zero_prior,
                                               eff_lam_l, eff_lam_s, tau0, tau1, sigma2_root, false, dummy_root);
 
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1) if (allow_inner_omp && final_leaves >= 4 && m_rows >= 4096)
+#endif
     for (int l = 0; l < final_leaves; ++l) {
       if (final_rows[l].empty()) continue;
       RegimeNode leaf_nd;
-      NodeStats leaf_st = compute_node_stats(final_rows[l], rdata, allow_inner_omp);
+      NodeStats leaf_st = compute_node_stats(final_rows[l], rdata, false);
       compute_node_prior(leaf_st, root_prior,
                          eff_lam_l * (1.0 + 0.15 * tree.depth),
                          eff_lam_s * (1.0 + 0.35 * tree.depth),

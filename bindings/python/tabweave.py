@@ -77,6 +77,14 @@ class _TabWeaveLib:
         ]
         self.lib.tabweave_set_params.restype = ctypes.c_int
 
+        self.lib.tabweave_set_tree_options.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_double,
+        ]
+        self.lib.tabweave_set_tree_options.restype = ctypes.c_int
+
         self.lib.tabweave_set_metric.argtypes = [ctypes.c_void_p, ctypes.c_int]
         self.lib.tabweave_set_metric.restype = ctypes.c_int
 
@@ -215,6 +223,9 @@ class _BaseTabWeave:
         seed: int = 42,
         use_ts_refinement: bool = True,
         verbose: int = 0,
+        min_child_cnt: int = -1,
+        enable_regime_gain: int = -1,
+        regime_alpha: float = -1.0,
     ) -> None:
         self.task_type = int(task_type)
         self.stage = int(stage)
@@ -222,6 +233,9 @@ class _BaseTabWeave:
         self.seed = int(seed)
         self.use_ts_refinement = bool(use_ts_refinement)
         self.verbose = int(verbose)
+        self.min_child_cnt = int(min_child_cnt)
+        self.enable_regime_gain = int(enable_regime_gain)
+        self.regime_alpha = float(regime_alpha)
         self._lib = _get_lib().lib
         self._handle: Optional[int] = None
         self.n_features_: int = 0
@@ -271,6 +285,9 @@ class _BaseTabWeave:
                 handle, 1 if (self.use_ts_refinement and self.task_type != 0) else 0
             )
             self._lib.tabweave_set_verbose(handle, self.verbose, None)
+            self._lib.tabweave_set_tree_options(
+                handle, self.min_child_cnt, self.enable_regime_gain, self.regime_alpha
+            )
             rc = self._lib.tabweave_fit(handle, x_ptr, y_ptr, n_rows, n_cols)
             if rc != 0:
                 raise RuntimeError(f"tabweave_fit failed with code {rc}")
@@ -324,7 +341,14 @@ class _BaseTabWeave:
 
 class TabWeaveRegressor(_BaseTabWeave):
     def __init__(
-        self, stage: int = 5, n_threads: int = 4, seed: int = 42, verbose: int = 0
+        self,
+        stage: int = 5,
+        n_threads: int = 4,
+        seed: int = 42,
+        verbose: int = 0,
+        min_child_cnt: int = -1,
+        enable_regime_gain: int = -1,
+        regime_alpha: float = -1.0,
     ) -> None:
         super().__init__(
             task_type=0,
@@ -333,6 +357,9 @@ class TabWeaveRegressor(_BaseTabWeave):
             seed=seed,
             use_ts_refinement=False,
             verbose=verbose,
+            min_child_cnt=min_child_cnt,
+            enable_regime_gain=enable_regime_gain,
+            regime_alpha=regime_alpha,
         )
 
     def fit(self, X, y) -> "TabWeaveRegressor":
@@ -351,6 +378,9 @@ class TabWeaveClassifier(_BaseTabWeave):
         seed: int = 42,
         use_ts_refinement: bool = True,
         verbose: int = 0,
+        min_child_cnt: int = -1,
+        enable_regime_gain: int = -1,
+        regime_alpha: float = -1.0,
     ) -> None:
         super().__init__(
             task_type=1,
@@ -359,6 +389,9 @@ class TabWeaveClassifier(_BaseTabWeave):
             seed=seed,
             use_ts_refinement=use_ts_refinement,
             verbose=verbose,
+            min_child_cnt=min_child_cnt,
+            enable_regime_gain=enable_regime_gain,
+            regime_alpha=regime_alpha,
         )
         self.classes_: List[Any] = []
 

@@ -82,6 +82,18 @@ int tabweave_set_params(tabweave_handle handle,
   return 0;
 }
 
+int tabweave_set_tree_options(tabweave_handle handle,
+                              int min_child_cnt,
+                              int enable_regime_gain,
+                              double regime_alpha) {
+  if (!handle || !std::isfinite(regime_alpha)) return -1;
+  auto* w = static_cast<TabWeaveWrapper*>(handle);
+  w->cfg.min_child_cnt = min_child_cnt;
+  w->cfg.enable_regime_gain = enable_regime_gain;
+  w->cfg.regime_alpha = regime_alpha;
+  return 0;
+}
+
 int tabweave_set_metric(tabweave_handle handle, int use_ts_refinement) {
   if (!handle) return -1;
   auto* w = static_cast<TabWeaveWrapper*>(handle);

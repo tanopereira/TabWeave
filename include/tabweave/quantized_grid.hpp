@@ -78,7 +78,7 @@ public:
   std::vector<SplitKnot> discovered_knots;
   std::vector<double> feat_gain_totals;
 
-  void fit(const double* X_col_major, int N, int D, int max_b = 254) {
+  void fit(const double* X_col_major, int N, int D, int max_b = 254, int max_sample = 0) {
     cols.clear();
     missing_cols.clear();
     hi_card_cols.clear();
@@ -92,18 +92,20 @@ public:
     max_bins = std::clamp(std::min(max_b, std::max(32, N / 4)), 4, 254);
     cols.assign(D, ColumnSummary{});
     feat_gain_totals.assign(D, 0.0);
+    const int n_scan = (max_sample > 0 && N > max_sample) ? max_sample : N;
 
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 1) if (D >= 2 && N >= 256)
+#pragma omp parallel for schedule(dynamic, 1) if (D >= 2 && n_scan >= 256)
 #endif
     for (int j = 0; j < D; ++j) {
       std::vector<double> vals;
-      vals.reserve(N);
+      vals.reserve(n_scan);
       const double* col_ptr = X_col_major + static_cast<size_t>(j) * static_cast<size_t>(N);
       int n_miss = 0;
       double sum = 0.0;
       bool all_int = true;
-      for (int i = 0; i < N; ++i) {
+      for (int si = 0; si < n_scan; ++si) {
+        int i = (n_scan == N) ? si : static_cast<int>((static_cast<int64_t>(si) * N) / n_scan);
         double v = col_ptr[i];
         if (std::isfinite(v)) {
           vals.push_back(v);
@@ -117,7 +119,7 @@ public:
       }
 
       ColumnSummary& cs = cols[j];
-      cs.missing_frac = static_cast<double>(n_miss) / static_cast<double>(N);
+      cs.missing_frac = static_cast<double>(n_miss) / static_cast<double>(n_scan);
       cs.has_missing = (n_miss > 0);
 
       int nf = static_cast<int>(vals.size());
@@ -298,47 +300,56 @@ public:
     }
   }
 
-  EncodedGrid encode(const double* X_col_major, int N, int D) const {
+  void fit_subsampled(const double* X_col_major, int N, int D, int max_b = 128, int max_sample = 65536) {
+    fit(X_col_major, N, D, max_b, max_sample);
+  }
+
+  EncodedGrid encode(const double* X_col_major, int N, int D, bool bins_only = false) const {
     EncodedGrid out;
     out.n_rows = N;
     out.n_cols = n_cols;
-    out.n_miss_cols = static_cast<int>(missing_cols.size());
-    out.n_hi_card_cols = static_cast<int>(hi_card_cols.size());
+    out.n_miss_cols = bins_only ? 0 : static_cast<int>(missing_cols.size());
+    out.n_hi_card_cols = bins_only ? 0 : static_cast<int>(hi_card_cols.size());
     if (N <= 0 || n_cols <= 0) return out;
 
     out.bins.assign(static_cast<size_t>(N) * static_cast<size_t>(n_cols), 0);
-    out.fracs.resize(N, n_cols);
-    out.z_soft.resize(N, n_cols);
-    if (out.n_miss_cols > 0) {
-      out.miss_ind.resize(N, out.n_miss_cols);
-    }
-    if (out.n_hi_card_cols > 0) {
-      out.hi_card_slots.assign(static_cast<size_t>(N) * static_cast<size_t>(out.n_hi_card_cols), -1);
+    if (!bins_only) {
+      out.fracs.resize(N, n_cols);
+      out.z_soft.resize(N, n_cols);
+      if (out.n_miss_cols > 0) {
+        out.miss_ind.resize(N, out.n_miss_cols);
+      }
+      if (out.n_hi_card_cols > 0) {
+        out.hi_card_slots.assign(static_cast<size_t>(N) * static_cast<size_t>(out.n_hi_card_cols), -1);
+      }
     }
 
     int d_use = std::min(D, n_cols);
 
-    std::vector<int> col_to_miss_idx(n_cols, -1);
-    for (int m = 0; m < out.n_miss_cols; ++m) {
-      col_to_miss_idx[missing_cols[m]] = m;
+    std::vector<int> col_to_miss_idx;
+    if (!bins_only) {
+      col_to_miss_idx.assign(n_cols, -1);
+      for (int m = 0; m < out.n_miss_cols; ++m) {
+        col_to_miss_idx[missing_cols[m]] = m;
+      }
     }
 
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (n_cols >= 2 && static_cast<size_t>(N) * n_cols >= 4096u)
+#pragma omp parallel for schedule(dynamic, 1) if (n_cols >= 2 && static_cast<size_t>(N) * n_cols >= 4096u)
 #endif
     for (int j = 0; j < n_cols; ++j) {
       const ColumnSummary& cs = cols[j];
       uint8_t* dst_bin = out.bin_col(j);
-      float* dst_frac = out.fracs.col(j).data();
-      float* dst_z = out.z_soft.col(j).data();
-      int miss_idx = col_to_miss_idx[j];
+      float* dst_frac = bins_only ? nullptr : out.fracs.col(j).data();
+      float* dst_z = bins_only ? nullptr : out.z_soft.col(j).data();
+      int miss_idx = bins_only ? -1 : col_to_miss_idx[j];
       float* dst_miss = (miss_idx >= 0) ? out.miss_ind.col(miss_idx).data() : nullptr;
-      int16_t* dst_hi = (cs.is_hi_card_int && cs.hi_card_idx >= 0) ? out.hi_card_col(cs.hi_card_idx) : nullptr;
+      int16_t* dst_hi = (!bins_only && cs.is_hi_card_int && cs.hi_card_idx >= 0) ? out.hi_card_col(cs.hi_card_idx) : nullptr;
 
       if (j >= d_use) {
         std::fill(dst_bin, dst_bin + N, kMissingBin);
-        std::fill(dst_frac, dst_frac + N, 0.0f);
-        std::fill(dst_z, dst_z + N, 0.0f);
+        if (dst_frac) std::fill(dst_frac, dst_frac + N, 0.0f);
+        if (dst_z) std::fill(dst_z, dst_z + N, 0.0f);
         if (dst_miss) std::fill(dst_miss, dst_miss + N, 1.0f);
         if (dst_hi) std::fill(dst_hi, dst_hi + N, static_cast<int16_t>(-1));
         continue;
@@ -352,8 +363,8 @@ public:
         double v = src[i];
         if (!std::isfinite(v)) {
           dst_bin[i] = kMissingBin;
-          dst_frac[i] = 0.0f;
-          dst_z[i] = 0.0f;
+          if (dst_frac) dst_frac[i] = 0.0f;
+          if (dst_z) dst_z[i] = 0.0f;
           if (dst_miss) dst_miss[i] = 1.0f;
           if (dst_hi) dst_hi[i] = -1;
           continue;
@@ -372,26 +383,30 @@ public:
           }
         }
 
-        double z_raw = (v - cs.center) * cs.inv_scale;
-        dst_z[i] = static_cast<float>(math::soft_clip(z_raw, soft_clip_bound));
+        if (dst_z) {
+          double z_raw = (v - cs.center) * cs.inv_scale;
+          dst_z[i] = static_cast<float>(math::soft_clip(z_raw, soft_clip_bound));
+        }
 
         if (nb <= 1) {
           dst_bin[i] = 0;
-          dst_frac[i] = 0.5f;
+          if (dst_frac) dst_frac[i] = 0.5f;
         } else if (v <= ed[0]) {
           dst_bin[i] = 0;
-          dst_frac[i] = 0.0f;
+          if (dst_frac) dst_frac[i] = 0.0f;
         } else if (v >= ed[nb]) {
           dst_bin[i] = static_cast<uint8_t>(nb - 1);
-          dst_frac[i] = 1.0f;
+          if (dst_frac) dst_frac[i] = 1.0f;
         } else {
           const double* it = std::upper_bound(ed + 1, ed + nb, v);
           int b = static_cast<int>(it - ed) - 1;
           b = std::clamp(b, 0, nb - 1);
-          double width = ed[b + 1] - ed[b];
-          double f = (width > 1e-12) ? ((v - ed[b]) / width) : 0.5;
           dst_bin[i] = static_cast<uint8_t>(b);
-          dst_frac[i] = static_cast<float>(std::clamp(f, 0.0, 1.0));
+          if (dst_frac) {
+            double width = ed[b + 1] - ed[b];
+            double f = (width > 1e-12) ? ((v - ed[b]) / width) : 0.5;
+            dst_frac[i] = static_cast<float>(std::clamp(f, 0.0, 1.0));
+          }
         }
       }
     }

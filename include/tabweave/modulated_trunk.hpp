@@ -1116,6 +1116,7 @@ struct SubTrunk {
     epoch_logs.clear();
     Snapshot best_snap, c1_snap;
     best_snap.capture(*this);
+    Eigen::MatrixXd best_va_delta = Eigen::MatrixXd::Zero(n_va, out_dim);
     int c1_best_epoch = 0;
     best_epoch = 0;
 
@@ -1298,6 +1299,7 @@ struct SubTrunk {
         best_raw_val_loss = raw_val_loss;
         best_epoch = ep + 1;
         best_snap.capture(*this);
+        best_va_delta = va_delta;
         improved = true;
       }
 
@@ -1317,6 +1319,10 @@ struct SubTrunk {
         epoch_logs.emplace_back(lbuf);
       }
 
+      if (ep < cycle1_epochs - 1 && ep >= 5 && best_epoch == 0 &&
+          (!std::isfinite(raw_val_loss) || raw_val_loss > raw_base_val_loss * 1.08)) {
+        break;
+      }
       if (ep == cycle1_epochs - 1) {
         if (best_epoch > 0) {
           c1_snap = best_snap;
@@ -1325,7 +1331,7 @@ struct SubTrunk {
           reset_first_moments();
           adam_step = 0;
         } else {
-          if (!std::isfinite(raw_val_loss) || raw_val_loss > raw_base_val_loss * 1.02) break;
+          if (!std::isfinite(raw_val_loss) || raw_val_loss > raw_base_val_loss * 1.015) break;
           reset_first_moments();
           adam_step = 0;
         }
@@ -1352,6 +1358,7 @@ struct SubTrunk {
           best_val_loss = vl;
           best_raw_val_loss = rvl;
           best_snap.capture(*this);
+          best_va_delta = va_delta;
         }
       }
     }
@@ -1361,7 +1368,7 @@ struct SubTrunk {
 
     // Optimal held-out damping alpha_f on non-amplifying grid with selection-DOF-aware gate & two-half raw agreement
     if (best_epoch > 0) {
-      eval_rows(X_st_rm, X_per_rm, C_ctx_rm, va_rows, va_delta, nullptr);
+      va_delta = best_va_delta;
       const bool check_halves = (n_va >= 40);
       int n_A = (n_va + 1) / 2;
       int n_B = n_va / 2;
@@ -1847,13 +1854,27 @@ public:
     }
 
     const bool parallel_within_fold = (N >= 40000);
+    if (parallel_within_fold) {
+      int n_act_so_far = 0;
+      for (int f = 0; f < k_folds; ++f) {
+        fold_trunks[f].train_fold(X_st_rm, X_per_rm, C_ctx_rm, y_work, base_work,
+                                  tr_rows[f], va_rows[f], task, cfg,
+                                  seed + 1777 + f * 313, f, y_std, true);
+        if (fold_trunks[f].active) n_act_so_far++;
+        int max_possible = n_act_so_far + (k_folds - 1 - f);
+        if (max_possible * 2 < k_folds) {
+          break;
+        }
+      }
+    } else {
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 1) if (!parallel_within_fold && k_folds >= 2 && N >= 200)
+#pragma omp parallel for schedule(dynamic, 1) if (k_folds >= 2 && N >= 200)
 #endif
-    for (int f = 0; f < k_folds; ++f) {
-      fold_trunks[f].train_fold(X_st_rm, X_per_rm, C_ctx_rm, y_work, base_work,
-                                tr_rows[f], va_rows[f], task, cfg,
-                                seed + 1777 + f * 313, f, y_std, parallel_within_fold);
+      for (int f = 0; f < k_folds; ++f) {
+        fold_trunks[f].train_fold(X_st_rm, X_per_rm, C_ctx_rm, y_work, base_work,
+                                  tr_rows[f], va_rows[f], task, cfg,
+                                  seed + 1777 + f * 313, f, y_std, false);
+      }
     }
 
     int n_active = 0;

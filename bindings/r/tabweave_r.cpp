@@ -120,6 +120,8 @@ SEXP r_tabweave_train(SEXP s_x_train, SEXP s_y_train, SEXP s_x_val,
   int p_max_depth = -1, p_max_leaves = -1, p_n_rounds = -1, p_hidden_dim = -1;
   double p_tree_lr = -1.0, p_lambda_level = -1.0, p_subsample = -1.0,
          p_colsample = -1.0, p_trunk_lr = -1.0, p_weight_decay = -1.0;
+  int p_min_child_cnt = -1, p_enable_regime_gain = -1;
+  double p_regime_alpha = -1.0;
   if (s_params != R_NilValue) {
     SEXP s_p = PROTECT(coerceVector(s_params, REALSXP));
     if (LENGTH(s_p) >= 10) {
@@ -138,6 +140,11 @@ SEXP r_tabweave_train(SEXP s_x_train, SEXP s_y_train, SEXP s_x_val,
       p_hidden_dim = safe_int_param(pv[7]);
       p_trunk_lr = pv[8];
       p_weight_decay = pv[9];
+      if (LENGTH(s_p) >= 13) {
+        p_min_child_cnt = safe_int_param(pv[10]);
+        p_enable_regime_gain = safe_int_param(pv[11]);
+        p_regime_alpha = std::isfinite(pv[12]) ? pv[12] : -1.0;
+      }
     }
     UNPROTECT(1);
   }
@@ -162,6 +169,7 @@ SEXP r_tabweave_train(SEXP s_x_train, SEXP s_y_train, SEXP s_x_val,
   if (s_params != R_NilValue) {
     tabweave_set_params(h, p_max_depth, p_max_leaves, p_n_rounds, p_tree_lr, p_lambda_level,
                         p_subsample, p_colsample, p_hidden_dim, p_trunk_lr, p_weight_decay);
+    tabweave_set_tree_options(h, p_min_child_cnt, p_enable_regime_gain, p_regime_alpha);
   }
   tabweave_set_metric(h, use_ts);
   tabweave_set_verbose(h, verbose_val, (verbose_val > 0) ? r_tabweave_log_cb : nullptr);
