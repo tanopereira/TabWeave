@@ -453,12 +453,57 @@ public:
     // 3. Construct adaptive basis specs (poly, multi-scale Nystrom, hinges, interactions)
     build_basis_specs(feature_grid, grid, seed);
 
-    // 4. Cache OOF TE once and stream standardization + K-Fold OOF Newton Solver (P10)
+    // 4. Cache OOF TE once and stream standardization + OOF-gated Nystrom vs Lean Newton Solver (P10 + F6)
     Eigen::MatrixXf TE_cached;
     if (disc_te.n_te_cols > 0) {
       TE_cached = disc_te.encode(grid, true);
     }
-    solve_gcv_newton_streaming(grid, TE_cached, y_work, use_ts_refinement, &shared_fold, k_cv_anchor);
+    if (n_kernel_cols > 0 && N < 20000) {
+      auto saved_blocks = std::move(nystrom_blocks);
+      int saved_nk = n_kernel_cols;
+      int saved_pt = p_total;
+      Eigen::VectorXd saved_pen = col_penalty_mult;
+
+      // 4a. Strictly leakage-free lean basis (linear + miss + TE + poly + hinges + pairs)
+      nystrom_blocks.clear();
+      n_kernel_cols = 0;
+      p_total = saved_pt - saved_nk;
+      col_penalty_mult.resize(p_total);
+      int off_k = n_cols + n_miss_cols + disc_te.n_te_cols + 2 * n_poly;
+      for (int c = 0; c < off_k; ++c) col_penalty_mult(c) = saved_pen(c);
+      for (int c = off_k; c < p_total; ++c) col_penalty_mult(c) = saved_pen(c + saved_nk);
+      solve_gcv_newton_streaming(grid, TE_cached, y_work, use_ts_refinement, &shared_fold, k_cv_anchor);
+      double lean_oob = math::compute_eval_metric(task, N, out_dim, train_loo_eta.data(), y_train, use_ts_refinement);
+      auto lean_pen = std::move(col_penalty_mult);
+      auto lean_W = std::move(W_anchor);
+      auto lean_loo = std::move(train_loo_eta);
+      auto lean_mean = std::move(phi_mean);
+      auto lean_inv = std::move(phi_inv_std);
+      double lean_lam = selected_lambda;
+
+      // 4b. Full multi-scale Nystrom basis
+      nystrom_blocks = std::move(saved_blocks);
+      n_kernel_cols = saved_nk;
+      p_total = saved_pt;
+      col_penalty_mult = std::move(saved_pen);
+      solve_gcv_newton_streaming(grid, TE_cached, y_work, use_ts_refinement, &shared_fold, k_cv_anchor);
+      double kern_oob = math::compute_eval_metric(task, N, out_dim, train_loo_eta.data(), y_train, use_ts_refinement);
+
+      double req_rel = (N < 1500) ? 0.04 : 0.025;
+      if (!(std::isfinite(kern_oob) && kern_oob < lean_oob * (1.0 - req_rel))) {
+        nystrom_blocks.clear();
+        n_kernel_cols = 0;
+        p_total = saved_pt - saved_nk;
+        col_penalty_mult = std::move(lean_pen);
+        W_anchor = std::move(lean_W);
+        train_loo_eta = std::move(lean_loo);
+        phi_mean = std::move(lean_mean);
+        phi_inv_std = std::move(lean_inv);
+        selected_lambda = lean_lam;
+      }
+    } else {
+      solve_gcv_newton_streaming(grid, TE_cached, y_work, use_ts_refinement, &shared_fold, k_cv_anchor);
+    }
 
     // 5. Build and calibrate latent space psi(X) from strictly OOF anchor logits
     fit_latent_projection(grid, train_loo_eta, &feature_grid, &y_work, nullptr);
@@ -769,8 +814,8 @@ private:
       if (tot > max_tot) max_tot = tot;
     }
 
-    eb_g_min = std::clamp(0.25 + 0.5 * static_cast<double>(n_cols) / std::max(1.0, static_cast<double>(N)),
-                          0.25, 0.75);
+    const double d_over_n = static_cast<double>(n_cols) / std::max(1.0, static_cast<double>(N));
+    eb_g_min = std::clamp(0.55 + 1.5 * d_over_n, 0.55, 0.95);
     double prior_noise = 2.0 * inv_Ns;
     if (max_tot > 1e-10) {
       double rho_sig = std::min(1.0, max_tot / std::max(1e-12, prior_noise));
@@ -781,9 +826,14 @@ private:
         sum_sq += g * g;
       }
       double inv_rms = std::sqrt(static_cast<double>(n_cols) / std::max(1e-12, sum_sq));
+      double leak_damp = std::clamp(
+          (static_cast<double>(N) - 12.0 * static_cast<double>(n_cols)) /
+              std::max(1.0, static_cast<double>(N) + 12.0 * static_cast<double>(n_cols)),
+          0.0, 1.0);
+      double eff_rho = rho_sig * leak_damp;
       for (int j = 0; j < n_cols; ++j) {
-        double g_norm = std::clamp(eb_gate(j) * inv_rms, eb_g_min, 2.0);
-        eb_gate(j) = (1.0 - rho_sig) * 1.0 + rho_sig * g_norm;
+        double g_norm = std::clamp(eb_gate(j) * inv_rms, eb_g_min, 1.4);
+        eb_gate(j) = (1.0 - eff_rho) * 1.0 + eff_rho * g_norm;
       }
     } else {
       eb_gate.setOnes();
@@ -1017,14 +1067,15 @@ private:
     }
 
     int m_mat = 0, m_rbf = 0, m_sub = 0;
+    const bool allow_sub = (sub_cols.size() >= 2 && n_cols > 6 && N >= 16 * n_cols);
     if (N <= 320) {
-      m_mat = N;
-      m_rbf = std::min(N, 96);
-      m_sub = (sub_cols.size() >= 2 && n_cols > 6) ? std::min(N, 48) : 0;
+      m_mat = std::min(N, 128);
+      m_rbf = std::min(N, 64);
+      m_sub = allow_sub ? std::min(N, 32) : 0;
     } else if (N < 12000) {
-      m_mat = std::min(112, N / 3);
-      m_rbf = std::min(56, N / 4);
-      m_sub = (sub_cols.size() >= 2) ? std::min(48, N / 6) : 0;
+      m_mat = std::min(96, N / 4);
+      m_rbf = std::min(48, N / 5);
+      m_sub = allow_sub ? std::min(48, N / 6) : 0;
     } else if (N < 100000) {
       m_mat = 80;
       m_rbf = 48;
@@ -2018,7 +2069,8 @@ private:
               h_ts += p * (1.0 - p) * d * d;
             }
             double sb = std::clamp(g_ts / h_ts, -0.5, 0.5);
-            beta_opt = std::clamp(beta_opt - sb, 0.1, 4.0);
+            double max_b = (N >= 2000) ? 1.5 : 1.0;
+            beta_opt = std::clamp(beta_opt - sb, 0.1, max_b);
             if (std::abs(sb) < 1e-4) break;
           }
           Eigen::VectorXd cand_ts = eta_prior.col(0) + beta_opt * eta_diff;

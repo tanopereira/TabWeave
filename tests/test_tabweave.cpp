@@ -847,6 +847,167 @@ void run_test9_wave2_chunked_cat_and_mode_grid() {
   }
 }
 
+// Test 10: Wave 4 DirectTabM, Parallel ObliviousTable, Cooldown & All-Class Context Determinism
+void run_test10_wave4_direct_tabm_obv_and_multiclass() {
+  std::printf("\n[Test 10] Wave 4 Dual-TabM, ObliviousTable, Cooldown & Multiclass Context...\n");
+
+  // 10a. Small non-additive 3-way parity N=300, D=5 binary table (OOF-gated Nystrom kernel + exact determinism)
+  {
+    std::mt19937 rng(10001);
+    std::normal_distribution<double> norm(0.0, 1.0);
+    std::uniform_real_distribution<double> uni(0.0, 1.0);
+    const int N_tr = 300, N_te = 200, D = 5;
+    std::vector<double> X_tr(static_cast<size_t>(N_tr) * D), y_tr(N_tr);
+    std::vector<double> X_te(static_cast<size_t>(N_te) * D), y_te(N_te);
+    auto gen = [&](int N, std::vector<double>& X, std::vector<double>& y) {
+      for (int i = 0; i < N; ++i) {
+        int mode = i % 8;
+        double c0 = (mode & 1) ? 1.4 : -1.4;
+        double c1 = (mode & 2) ? 1.4 : -1.4;
+        double c2 = (mode & 4) ? 1.4 : -1.4;
+        X[0 * N + i] = c0 + 0.45 * norm(rng);
+        X[1 * N + i] = c1 + 0.45 * norm(rng);
+        X[2 * N + i] = c2 + 0.45 * norm(rng);
+        for (int j = 3; j < D; ++j) X[static_cast<size_t>(j) * N + i] = norm(rng);
+        double logit = 3.0 * ((c0 * c1 * c2 > 0.0) ? 1.0 : -1.0);
+        double p = 1.0 / (1.0 + std::exp(-logit));
+        y[i] = (uni(rng) < p) ? 1.0 : 0.0;
+      }
+    };
+    gen(N_tr, X_tr, y_tr);
+    gen(N_te, X_te, y_te);
+
+    tabweave::ModelConfig cfg;
+    cfg.task = tabweave::TaskType::Binary;
+    cfg.stage = tabweave::AblationStage::Stage5_FullBlend;
+    cfg.seed = 1011;
+    cfg.n_threads = 1;
+    tabweave::TabWeaveModel m1;
+    m1.fit(X_tr.data(), y_tr.data(), N_tr, D, cfg);
+    Eigen::MatrixXd p1 = m1.predict(X_te.data(), N_te, D);
+
+    cfg.n_threads = 8;
+    tabweave::TabWeaveModel m8;
+    m8.fit(X_tr.data(), y_tr.data(), N_tr, D, cfg);
+    Eigen::MatrixXd p8 = m8.predict(X_te.data(), N_te, D);
+
+    double auc = tabweave::math::compute_roc_auc(N_te, y_te.data(), p8.data());
+    double ll = tabweave::math::compute_logloss(N_te, y_te.data(), p8.data());
+    double max_diff = (p1 - p8).cwiseAbs().maxCoeff();
+    std::printf("  Test10a (N=300 D=5 Parity Kernel Binary) -> kern=%d, obv_rnd=%d, dir_act=%d, AUC=%.4f, LogLoss=%.4f, |t1-t8|=%.3e\n",
+                m8.anchor.n_kernel_cols, m8.wave1_obv_rounds,
+                m8.direct_trunk.active_model ? 1 : 0, auc, ll, max_diff);
+    check_cond(m8.anchor.n_kernel_cols >= 32, "Small-N Nystrom builds multi-scale kernel columns");
+    check_cond(auc > 0.85, "Wave 4 v0.5 achieves AUC > 0.85 on N=300 D=5 Parity Kernel table");
+    check_cond(max_diff == 0.0, "Test10a Wave 4 predictions are bitwise identical across 1 vs 8 threads");
+  }
+
+  // 10b. 4-class Multiclass with nb=12 discrete col exercising ObliviousTable Fisher cat split & all-class context
+  {
+    std::mt19937 rng(10002);
+    std::uniform_int_distribution<int> cat12(0, 11);
+    std::normal_distribution<double> norm(0.0, 1.0);
+    std::uniform_real_distribution<double> uni(0.0, 1.0);
+    const int N_tr = 2400, N_te = 600, D = 8, C = 4;
+    std::vector<double> X_tr(static_cast<size_t>(N_tr) * D), y_tr(N_tr);
+    std::vector<double> X_te(static_cast<size_t>(N_te) * D), y_te(N_te);
+    auto gen = [&](int N, std::vector<double>& X, std::vector<double>& y) {
+      for (int i = 0; i < N; ++i) {
+        int c0 = cat12(rng);
+        X[0 * N + i] = static_cast<double>(c0);
+        for (int j = 1; j < D; ++j) X[static_cast<size_t>(j) * N + i] = norm(rng);
+        double x1 = X[1 * N + i], x2 = X[2 * N + i];
+        int tgt_cat = c0 % C;
+        double logits[4];
+        double mx = -1e9;
+        double sign_cat = (c0 % 2 == 0) ? 1.0 : -1.0;
+        for (int c = 0; c < C; ++c) {
+          logits[c] = (c == tgt_cat ? 2.8 : 0.0) +
+                      ((c % 2 == 0) ? 1.8 : -1.8) * sign_cat * x1 +
+                      ((c < 2) ? 1.2 : -1.2) * x2;
+          if (logits[c] > mx) mx = logits[c];
+        }
+        double se = 0.0, probs[4];
+        for (int c = 0; c < C; ++c) {
+          probs[c] = std::exp(logits[c] - mx);
+          se += probs[c];
+        }
+        double u = uni(rng) * se, acc = 0.0;
+        int cls = C - 1;
+        for (int c = 0; c < C; ++c) {
+          acc += probs[c];
+          if (u <= acc) { cls = c; break; }
+        }
+        y[i] = static_cast<double>(cls);
+      }
+    };
+    gen(N_tr, X_tr, y_tr);
+    gen(N_te, X_te, y_te);
+
+    tabweave::ModelConfig cfg;
+    cfg.task = tabweave::TaskType::Multiclass;
+    cfg.num_classes = C;
+    cfg.stage = tabweave::AblationStage::Stage5_FullBlend;
+    cfg.seed = 1022;
+    cfg.n_threads = 1;
+    tabweave::TabWeaveModel m1;
+    m1.fit(X_tr.data(), y_tr.data(), N_tr, D, cfg);
+    Eigen::MatrixXd p1 = m1.predict(X_te.data(), N_te, D);
+
+    cfg.n_threads = 8;
+    tabweave::TabWeaveModel m8;
+    m8.fit(X_tr.data(), y_tr.data(), N_tr, D, cfg);
+    Eigen::MatrixXd p8 = m8.predict(X_te.data(), N_te, D);
+
+    double ll = tabweave::math::compute_multiclass_logloss(N_te, C, y_te.data(), p8.data());
+    int correct = 0;
+    for (int i = 0; i < N_te; ++i) {
+      int best_c = 0;
+      for (int c = 1; c < C; ++c) {
+        if (p8(i, c) > p8(i, best_c)) best_c = c;
+      }
+      if (best_c == static_cast<int>(y_te[i])) correct++;
+    }
+    double acc = static_cast<double>(correct) / static_cast<double>(N_te);
+    double max_diff = (p1 - p8).cwiseAbs().maxCoeff();
+    bool obv_has_cat = false;
+    for (const auto& tr : m8.wave1_obv.trees_A) {
+      for (uint8_t fl : tr.obv_is_cat) {
+        if (fl != 0u) obv_has_cat = true;
+      }
+    }
+    std::printf("  Test10b (4-class nb=12 ObliviousTable) -> obv_rnd=%d, obv_cat=%d, Acc=%.4f, MultiLogLoss=%.4f, |t1-t8|=%.3e\n",
+                m8.wave1_obv_rounds, obv_has_cat ? 1 : 0, acc, ll, max_diff);
+    check_cond(m8.wave1_obv_rounds > 0, "Parallel ObliviousTable activates on 4-class benchmark");
+    check_cond(acc > 0.72 && ll < 0.70, "Wave 4 v0.5 achieves strong 4-class accuracy and logloss");
+    check_cond(max_diff == 0.0, "Test10b 4-class predictions are bitwise identical across 1 vs 8 threads");
+  }
+
+  // 10c. Regression test: Binary compute_ts_refinement for 4097 <= n <= 8191 (no stack buffer overflow)
+  {
+    std::mt19937 rng(10003);
+    std::normal_distribution<double> norm(0.0, 1.0);
+    std::uniform_real_distribution<double> uni(0.0, 1.0);
+    const int n_mid = 5500;
+    std::vector<double> eta(n_mid), y(n_mid);
+    for (int i = 0; i < n_mid; ++i) {
+      double z = norm(rng);
+      double p = 1.0 / (1.0 + std::exp(-z));
+      y[i] = (uni(rng) < p) ? 1.0 : 0.0;
+      eta[i] = 3.0 * z; // deliberately 3x overconfident logits -> beta* ~ 1/3
+    }
+    tabweave::math::TSRefContext ctx;
+    double beta = 1.0, raw_ll = 0.0;
+    double ts_ll = tabweave::math::compute_ts_refinement(
+        tabweave::TaskType::Binary, n_mid, 1, eta.data(), y.data(), 1.0, &beta, &ctx, nullptr, &raw_ll);
+    std::printf("  Test10c (Binary TS n=5500) -> beta*=%.4f, raw=%.4f, ts=%.4f\n", beta, raw_ll, ts_ll);
+    check_cond(std::isfinite(beta) && beta > 0.20 && beta < 0.50,
+               "Binary compute_ts_refinement (n=5500) recovers finite beta* ~ 1/3");
+    check_cond(std::isfinite(ts_ll) && ts_ll < raw_ll,
+               "Binary compute_ts_refinement (n=5500) strictly improves miscalibrated LogLoss");
+  }
+}
+
 } // namespace
 
 int main() {
@@ -860,6 +1021,7 @@ int main() {
   run_test7_fisher_cat_and_imbalanced_large_det();
   run_test8_capi_safety_and_edge_cases();
   run_test9_wave2_chunked_cat_and_mode_grid();
+  run_test10_wave4_direct_tabm_obv_and_multiclass();
   std::printf("=== ALL TESTS PASSED ===\n");
   return 0;
 }

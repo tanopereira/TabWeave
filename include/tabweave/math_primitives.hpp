@@ -1100,9 +1100,9 @@ struct TSRefContext {
 
     const int C = out_dim;
     kLossBlock = (C > 1 && n < 16384) ? 1024 : 4096;
-    use_blocked = (static_cast<size_t>(n) * static_cast<size_t>(C) >= 8192u);
+    use_blocked = (n > kLossBlock) || (static_cast<size_t>(n) * static_cast<size_t>(C) >= 8192u);
     n_blocks = use_blocked ? ((n + kLossBlock - 1) / kLossBlock) : 1;
-    const bool par = use_blocked && can_parallel_loss_blocks(n_blocks);
+    const bool par = (static_cast<size_t>(n) * static_cast<size_t>(C) >= 8192u) && can_parallel_loss_blocks(n_blocks);
 
     blk_wz.resize(n_blocks);
     blk_raw.resize(n_blocks);
@@ -1236,7 +1236,8 @@ inline double compute_ts_refinement(TaskType task, int n, int out_dim,
   const double inv_n = 1.0 / static_cast<double>(n);
   const int n_blocks = W.n_blocks;
   const int blk_len = W.use_blocked ? W.kLossBlock : n;
-  const bool par = W.use_blocked && can_parallel_loss_blocks(n_blocks);
+  const bool par = (static_cast<size_t>(n) * static_cast<size_t>(W.out_dim) >= 8192u) &&
+                   can_parallel_loss_blocks(n_blocks);
   const double beta_init = (inout_beta && std::isfinite(*inout_beta))
                                ? std::clamp(*inout_beta, 0.1, 100.0)
                                : 1.0;
@@ -1268,30 +1269,31 @@ inline double compute_ts_refinement(TaskType task, int n, int out_dim,
       for (int b = 0; b < n_blocks; ++b) {
         int i0 = b * blk_len;
         int i1 = std::min(n, i0 + blk_len);
-        int cnt = i1 - i0;
         double bwz = 0.0;
         double braw = 0.0;
-        for (int k = 0; k < cnt; ++k) {
-          int i = i0 + k;
+        for (int i = i0; i < i1; ++i) {
           double raw = eta[i];
           double zi = std::isfinite(raw) ? std::clamp(raw, -35.0, 35.0) : 0.0;
           zp[i] = zi;
           bwz += (yb[i] ? w1 : w0) * zi;
         }
         if (need_raw) {
-          for (int k = 0; k < cnt; ++k) eb[k] = -std::abs(zp[i0 + k]);
-          vexp_f64(cnt, eb, eb);
-          vlog1p_f64(cnt, eb, lb);
-          for (int k = 0; k < cnt; ++k) {
-            int i = i0 + k;
-            double zi = zp[i];
-            double z_clip = std::clamp(zi, -34.0, 34.0);
-            double log1p_exp = (z_clip > 0.0) ? (z_clip + lb[k]) : lb[k];
-            if (std::abs(zi) > 34.0) {
-              double az = std::abs(z_clip);
-              log1p_exp = (z_clip > 0.0) ? (z_clip + std::log1p(std::exp(-az))) : std::log1p(std::exp(z_clip));
+          for (int st = i0; st < i1; st += kBufMax) {
+            int cnt = std::min(kBufMax, i1 - st);
+            for (int k = 0; k < cnt; ++k) eb[k] = -std::abs(zp[st + k]);
+            vexp_f64(cnt, eb, eb);
+            vlog1p_f64(cnt, eb, lb);
+            for (int k = 0; k < cnt; ++k) {
+              int i = st + k;
+              double zi = zp[i];
+              double z_clip = std::clamp(zi, -34.0, 34.0);
+              double log1p_exp = (z_clip > 0.0) ? (z_clip + lb[k]) : lb[k];
+              if (std::abs(zi) > 34.0) {
+                double az = std::abs(z_clip);
+                log1p_exp = (z_clip > 0.0) ? (z_clip + std::log1p(std::exp(-az))) : std::log1p(std::exp(z_clip));
+              }
+              braw += log1p_exp - (yb[i] ? z_clip : 0.0);
             }
-            braw += log1p_exp - (yb[i] ? z_clip : 0.0);
           }
           W.blk_raw[b] = braw;
         }
@@ -1318,17 +1320,19 @@ inline double compute_ts_refinement(TaskType task, int n, int out_dim,
         for (int b = 0; b < n_blocks; ++b) {
           int i0 = b * blk_len;
           int i1 = std::min(n, i0 + blk_len);
-          int cnt = i1 - i0;
-          for (int k = 0; k < cnt; ++k) {
-            eb[k] = -std::clamp(beta * zp[i0 + k], -35.0, 35.0);
-          }
-          vexp_f64(cnt, eb, eb);
           double bg = 0.0, bh = 0.0;
-          for (int k = 0; k < cnt; ++k) {
-            double zi = zp[i0 + k];
-            double p = 1.0 / (1.0 + eb[k]);
-            bg += p * zi;
-            bh += p * (1.0 - p) * zi * zi;
+          for (int st = i0; st < i1; st += kBufMax) {
+            int cnt = std::min(kBufMax, i1 - st);
+            for (int k = 0; k < cnt; ++k) {
+              eb[k] = -std::clamp(beta * zp[st + k], -35.0, 35.0);
+            }
+            vexp_f64(cnt, eb, eb);
+            for (int k = 0; k < cnt; ++k) {
+              double zi = zp[st + k];
+              double p = 1.0 / (1.0 + eb[k]);
+              bg += p * zi;
+              bh += p * (1.0 - p) * zi * zi;
+            }
           }
           W.blk_g[b] = bg;
           W.blk_h[b] = bh;
@@ -1354,19 +1358,21 @@ inline double compute_ts_refinement(TaskType task, int n, int out_dim,
       for (int b = 0; b < n_blocks; ++b) {
         int i0 = b * blk_len;
         int i1 = std::min(n, i0 + blk_len);
-        int cnt = i1 - i0;
-        for (int k = 0; k < cnt; ++k) {
-          double bz = std::clamp(beta * zp[i0 + k], -35.0, 35.0);
-          eb[k] = -std::abs(bz);
-        }
-        vexp_f64(cnt, eb, eb);
-        vlog1p_f64(cnt, eb, lb);
         double bll = 0.0;
-        for (int k = 0; k < cnt; ++k) {
-          int i = i0 + k;
-          double bz = std::clamp(beta * zp[i], -35.0, 35.0);
-          double log1p_exp = (bz > 0.0) ? (bz + lb[k]) : lb[k];
-          bll += log1p_exp - (yb[i] ? bz : 0.0);
+        for (int st = i0; st < i1; st += kBufMax) {
+          int cnt = std::min(kBufMax, i1 - st);
+          for (int k = 0; k < cnt; ++k) {
+            double bz = std::clamp(beta * zp[st + k], -35.0, 35.0);
+            eb[k] = -std::abs(bz);
+          }
+          vexp_f64(cnt, eb, eb);
+          vlog1p_f64(cnt, eb, lb);
+          for (int k = 0; k < cnt; ++k) {
+            int i = st + k;
+            double bz = std::clamp(beta * zp[i], -35.0, 35.0);
+            double log1p_exp = (bz > 0.0) ? (bz + lb[k]) : lb[k];
+            bll += log1p_exp - (yb[i] ? bz : 0.0);
+          }
         }
         W.blk_ll[b] = bll;
       }

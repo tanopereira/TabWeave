@@ -114,6 +114,9 @@ struct TrunkConfig {
   int periodic_k_freq = 8;
   int periodic_d_proj = 2;
   bool use_ts_refinement = true;
+  bool use_film = true;
+  bool use_independent_tabm = true;
+  const char* log_label = "ResidualMLP";
   int verbose = 0;
   math::LogFn log_fn = nullptr;
 };
@@ -121,6 +124,7 @@ struct TrunkConfig {
 struct TrunkFitResult {
   Eigen::MatrixXd train_oob_eta;   // N x out_dim (strictly out-of-fold prediction)
   Eigen::MatrixXd train_psi_nn;    // N x q_nn (out-of-fold neural latent coordinates for Step 4)
+  Eigen::VectorXd train_sigma_nn;  // N (OOF pathway epistemic std)
   double best_oob_loss = 0.0;
   int active_folds = 0;
   int avg_best_epoch = 0;
@@ -143,6 +147,8 @@ struct SubTrunk {
   int n_per = 0;
   int k_freq = 8;
   int d_proj = 2;
+  bool use_film = true;
+  bool use_independent_tabm = true;
   bool active = false;
   int best_epoch = 0;
   double best_alpha = 0.0;
@@ -162,6 +168,7 @@ struct SubTrunk {
   math::AdamParam R_in;        // d_in x K
   math::AdamParam W1;          // d_in x H
   math::AdamParam B1;          // H x K
+  math::AdamParam R2;          // H x K (Layer-2 TabM Rademacher adapter)
   math::AdamParam W2;          // H x H
   math::AdamParam B2;          // H x K
   math::AdamParam Gamma_film;  // d_ctx x H
@@ -182,6 +189,7 @@ struct SubTrunk {
     R_in.reset_first_moment();
     W1.reset_first_moment();
     B1.reset_first_moment();
+    R2.reset_first_moment();
     W2.reset_first_moment();
     B2.reset_first_moment();
     Gamma_film.reset_first_moment();
@@ -198,7 +206,7 @@ struct SubTrunk {
     Eigen::MatrixXf ple_bias;
     Eigen::MatrixXf per_omega, per_bias;
     std::vector<Eigen::MatrixXf> per_W;
-    Eigen::MatrixXf R_in, W1, B1, W2, B2, Gamma_film, Beta_film, b_out;
+    Eigen::MatrixXf R_in, W1, B1, R2, W2, B2, Gamma_film, Beta_film, b_out;
     Eigen::MatrixXf W_attn_ctx, W_attn_h, b_attn;
     std::vector<Eigen::MatrixXf> W_out;
 
@@ -213,6 +221,7 @@ struct SubTrunk {
       R_in = m.R_in.val;
       W1 = m.W1.val;
       B1 = m.B1.val;
+      R2 = m.R2.val;
       W2 = m.W2.val;
       B2 = m.B2.val;
       Gamma_film = m.Gamma_film.val;
@@ -234,6 +243,7 @@ struct SubTrunk {
       m.R_in.val = R_in;
       m.W1.val = W1;
       m.B1.val = B1;
+      m.R2.val = R2;
       m.W2.val = W2;
       m.B2.val = B2;
       m.Gamma_film.val = Gamma_film;
@@ -255,6 +265,7 @@ struct SubTrunk {
       m.R_in.val.noalias() = lam_a * a.R_in + lam_b * b.R_in;
       m.W1.val.noalias() = lam_a * a.W1 + lam_b * b.W1;
       m.B1.val.noalias() = lam_a * a.B1 + lam_b * b.B1;
+      m.R2.val.noalias() = lam_a * a.R2 + lam_b * b.R2;
       m.W2.val.noalias() = lam_a * a.W2 + lam_b * b.W2;
       m.B2.val.noalias() = lam_a * a.B2 + lam_b * b.B2;
       m.Gamma_film.val.noalias() = lam_a * a.Gamma_film + lam_b * b.Gamma_film;
@@ -268,7 +279,10 @@ struct SubTrunk {
   };
 
   void init_weights(int k_path, int h_dim, int d_st, int n_ple_arg, int pb_arg,
-                    int n_periodic, int kf, int dp, int d_context, int out_d, std::mt19937& rng) {
+                    int n_periodic, int kf, int dp, int d_context, int out_d,
+                    bool use_film_arg, bool use_tabm_arg, std::mt19937& rng) {
+    use_film = use_film_arg;
+    use_independent_tabm = use_tabm_arg;
     K = std::clamp(k_path, 1, kMaxPathways);
     H = h_dim;
     d_static = std::max(0, d_st);
@@ -318,9 +332,20 @@ struct SubTrunk {
     }
 
     R_in.init(d_in, K, 1.0f);
-    std::normal_distribution<double> norm_r(0.0, 0.12);
-    for (int c = 0; c < d_in; ++c) {
-      for (int k = 0; k < K; ++k) R_in.val(c, k) = static_cast<float>(1.0 + norm_r(rng));
+    R2.init(H, K, 1.0f);
+    if (use_independent_tabm) {
+      std::uniform_int_distribution<int> rad_d(0, 1);
+      for (int c = 0; c < d_in; ++c) {
+        for (int k = 0; k < K; ++k) R_in.val(c, k) = rad_d(rng) ? 1.0f : -1.0f;
+      }
+      for (int c = 0; c < H; ++c) {
+        for (int k = 0; k < K; ++k) R2.val(c, k) = rad_d(rng) ? 1.0f : -1.0f;
+      }
+    } else {
+      std::normal_distribution<double> norm_r(0.0, 0.12);
+      for (int c = 0; c < d_in; ++c) {
+        for (int k = 0; k < K; ++k) R_in.val(c, k) = static_cast<float>(1.0 + norm_r(rng));
+      }
     }
 
     std::normal_distribution<double> norm_w(0.0, 1.0);
@@ -382,16 +407,25 @@ struct SubTrunk {
         }
       }
 
-      W_ctx_pack.resize(m.d_ctx, 2 * m.H + m.K);
-      for (int c = 0; c < m.H; ++c) {
-        std::memcpy(W_ctx_pack.col(c).data(), m.Gamma_film.val.col(c).data(),
-                    static_cast<size_t>(m.d_ctx) * sizeof(float));
-        std::memcpy(W_ctx_pack.col(m.H + c).data(), m.Beta_film.val.col(c).data(),
-                    static_cast<size_t>(m.d_ctx) * sizeof(float));
-      }
-      for (int k = 0; k < m.K; ++k) {
-        std::memcpy(W_ctx_pack.col(2 * m.H + k).data(), m.W_attn_ctx.val.col(k).data(),
-                    static_cast<size_t>(m.d_ctx) * sizeof(float));
+      int ctx_pack_cols = (m.use_film ? 2 * m.H : 0) + (!m.use_independent_tabm ? m.K : 0);
+      if (ctx_pack_cols > 0) {
+        W_ctx_pack.resize(m.d_ctx, ctx_pack_cols);
+        int col_off = 0;
+        if (m.use_film) {
+          for (int c = 0; c < m.H; ++c) {
+            std::memcpy(W_ctx_pack.col(c).data(), m.Gamma_film.val.col(c).data(),
+                        static_cast<size_t>(m.d_ctx) * sizeof(float));
+            std::memcpy(W_ctx_pack.col(m.H + c).data(), m.Beta_film.val.col(c).data(),
+                        static_cast<size_t>(m.d_ctx) * sizeof(float));
+          }
+          col_off = 2 * m.H;
+        }
+        if (!m.use_independent_tabm) {
+          for (int k = 0; k < m.K; ++k) {
+            std::memcpy(W_ctx_pack.col(col_off + k).data(), m.W_attn_ctx.val.col(k).data(),
+                        static_cast<size_t>(m.d_ctx) * sizeof(float));
+          }
+        }
       }
 
       if (m.n_ple > 0) {
@@ -431,7 +465,7 @@ struct SubTrunk {
     Eigen::MatrixXf A1_all, H1_all, H1_norm, H1_drop;
     Eigen::MatrixXf A2_all, S2_all, H2_all, H2_drop;
     Eigen::MatrixXf dH2_all, dA2_all, dH1_norm, dH1_all, dA1_all;
-    std::vector<float> rms_inv1;           // k * max_rows
+    std::vector<float> rms_inv1, ms_buf;   // k * max_rows, max_rows
     std::vector<Eigen::MatrixXf> Eta_k, dEta_k;
     Eigen::MatrixXf Attn_h_b, dA_attn;
     Eigen::MatrixXf grad_W1_eff, grad_ctx_pack;
@@ -468,6 +502,7 @@ struct SubTrunk {
       dH1_all.resize(k_max, h_arg);
       dA1_all.resize(k_max, h_arg);
       rms_inv1.resize(k_max);
+      ms_buf.resize(max_rows);
       Eta_k.assign(k_arg, Eigen::MatrixXf(max_rows, out_dim_arg));
       dEta_k.assign(k_arg, Eigen::MatrixXf(max_rows, out_dim_arg));
       Attn_h_b.resize(max_rows, k_arg);
@@ -491,7 +526,7 @@ struct SubTrunk {
     Eigen::MatrixXf grad_ple_bias;
     Eigen::MatrixXf grad_per_om, grad_per_bias;
     std::vector<Eigen::MatrixXf> grad_per_W;
-    Eigen::MatrixXf grad_R_in, grad_W1, grad_B1, grad_W2, grad_B2, grad_Gamma, grad_Beta;
+    Eigen::MatrixXf grad_R_in, grad_W1, grad_B1, grad_R2, grad_W2, grad_B2, grad_Gamma, grad_Beta;
     Eigen::MatrixXf grad_b_out, grad_W_attn_ctx, grad_W_attn_h, grad_b_attn;
     std::vector<Eigen::MatrixXf> grad_W_out;
 
@@ -505,6 +540,7 @@ struct SubTrunk {
       grad_R_in.resize(d_in_arg, k_arg);
       grad_W1.resize(d_in_arg, h_arg);
       grad_B1.resize(h_arg, k_arg);
+      grad_R2.resize(h_arg, k_arg);
       grad_W2.resize(h_arg, h_arg);
       grad_B2.resize(h_arg, k_arg);
       grad_Gamma.resize(d_ctx_arg, h_arg);
@@ -578,11 +614,17 @@ struct SubTrunk {
       }
     }
 
-    const float* C_rm_ptr = gather_rows_rowmajor_view(C_ctx_rm, row_ids, 0, B, d_ctx, sw.tmp_ctx_rm);
-    math::gemm_f32_raw(true, false, B, 2 * H + K, d_ctx,
-                       C_rm_ptr, d_ctx, bp.W_ctx_pack.data(), d_ctx,
-                       sw.Ctx_out.data(), B, inv_sqrt_dctx, 0.0f);
-    math::vtanh_f32(B * H, sw.Ctx_out.data(), sw.Gamma_b.data());
+    const int ctx_pack_cols = (use_film ? 2 * H : 0) + (!use_independent_tabm ? K : 0);
+    const float* C_rm_ptr = nullptr;
+    if (ctx_pack_cols > 0) {
+      C_rm_ptr = gather_rows_rowmajor_view(C_ctx_rm, row_ids, 0, B, d_ctx, sw.tmp_ctx_rm);
+      math::gemm_f32_raw(true, false, B, ctx_pack_cols, d_ctx,
+                         C_rm_ptr, d_ctx, bp.W_ctx_pack.data(), d_ctx,
+                         sw.Ctx_out.data(), B, inv_sqrt_dctx, 0.0f);
+      if (use_film) {
+        math::vtanh_f32(B * H, sw.Ctx_out.data(), sw.Gamma_b.data());
+      }
+    }
 
     // 0b. Implicit PLE-LR forward (zero thermometer buffer!) + Periodic [cos, sin] -> Linear -> SiLU
     if (n_ple > 0) {
@@ -695,26 +737,37 @@ struct SubTrunk {
       a1_base[i] = sig;
     }
 
-    // Pre-Layer-2 RMSNorm + Deterministic Hidden Dropout across (k, bi) rows before W2 (F4)
+    // Stride-1 Contiguous Pre-Layer-2 RMSNorm + Dropout + R2 adapter (F5 + P8 cache fix)
     const float inv_H_f = 1.0f / static_cast<float>(std::max(1, H));
     for (int k = 0; k < K; ++k) {
-      for (int bi = 0; bi < B; ++bi) {
-        int r_idx = k * B + bi;
-        float ms = 0.0f;
-        for (int c = 0; c < H; ++c) {
-          float hv = h1_base[static_cast<size_t>(k * H + c) * B + bi];
-          ms += hv * hv;
-        }
-        float inv_r = 1.0f / std::sqrt(ms * inv_H_f + 1e-5f);
-        sw.rms_inv1[r_idx] = inv_r;
-        int row_id = row_ids[bi];
-        for (int c = 0; c < H; ++c) {
-          size_t off_in = static_cast<size_t>(k * H + c) * B + bi;
-          size_t off_l2 = static_cast<size_t>(c) * KB + r_idx;
-          float yn = h1_base[off_in] * inv_r;
-          sw.H1_norm.data()[off_l2] = yn;
+      float* ms = sw.ms_buf.data();
+      std::memset(ms, 0, static_cast<size_t>(B) * sizeof(float));
+      for (int c = 0; c < H; ++c) {
+        const float* h1_c = h1_base + static_cast<size_t>(k * H + c) * B;
+        for (int bi = 0; bi < B; ++bi) ms[bi] += h1_c[bi] * h1_c[bi];
+      }
+      float* inv_r_k = sw.rms_inv1.data() + static_cast<size_t>(k) * B;
+      for (int bi = 0; bi < B; ++bi) inv_r_k[bi] = 1.0f / std::sqrt(ms[bi] * inv_H_f + 1e-5f);
+
+      for (int c = 0; c < H; ++c) {
+        const float* h1_c = h1_base + static_cast<size_t>(k * H + c) * B;
+        float* hn_c = sw.H1_norm.data() + static_cast<size_t>(c) * KB + static_cast<size_t>(k) * B;
+        float* hd_c = sw.H1_drop.data() + static_cast<size_t>(c) * KB + static_cast<size_t>(k) * B;
+        float r2v = R2.val(c, k);
+        if (hid_thresh_u24 == 0u) {
+          for (int bi = 0; bi < B; ++bi) {
+            float yn = h1_c[bi] * inv_r_k[bi];
+            hn_c[bi] = yn;
+            hd_c[bi] = yn * r2v;
+          }
+        } else {
           uint64_t cid = static_cast<uint64_t>(k) * 1024ULL + static_cast<uint64_t>(c);
-          sw.H1_drop.data()[off_l2] = yn * det_drop_scale(batch_salt, row_id, 2ULL, cid, hid_thresh_u24, inv_keep_hid);
+          for (int bi = 0; bi < B; ++bi) {
+            float yn = h1_c[bi] * inv_r_k[bi];
+            hn_c[bi] = yn;
+            float ds = det_drop_scale(batch_salt, row_ids[bi], 2ULL, cid, hid_thresh_u24, inv_keep_hid);
+            hd_c[bi] = yn * ds * r2v;
+          }
         }
       }
     }
@@ -743,8 +796,8 @@ struct SubTrunk {
     }
     math::vexp_f32(n_act, neg2_buf, s2_base_all);
     for (int c = 0; c < H; ++c) {
-      const float* g_col = sw.Gamma_b.data() + static_cast<size_t>(c) * B;
-      const float* b_col = sw.Ctx_out.data() + static_cast<size_t>(H + c) * B;
+      const float* g_col = use_film ? (sw.Gamma_b.data() + static_cast<size_t>(c) * B) : nullptr;
+      const float* b_col = use_film ? (sw.Ctx_out.data() + static_cast<size_t>(H + c) * B) : nullptr;
       float* a2_cbase = a2_base_all + static_cast<size_t>(c) * KB;
       float* s2_cbase = s2_base_all + static_cast<size_t>(c) * KB;
       float* h2_cbase = sw.H2_all.data() + static_cast<size_t>(c) * KB;
@@ -757,104 +810,138 @@ struct SubTrunk {
         float* h2_col = h2_cbase + off;
         float* hd_col = hd_cbase + off;
         const float* h1_col = h1_base + off_h1;
-        uint64_t cid = static_cast<uint64_t>(k) * 1024ULL + static_cast<uint64_t>(c);
-        for (int bi = 0; bi < B; ++bi) {
-          float sig = 1.0f / (1.0f + s2_col[bi]);
-          float s2 = a2_col[bi] * sig;
-          a2_col[bi] = sig;
-          s2_col[bi] = s2;
-          float h2v = s2 * (1.0f + g_col[bi]) + b_col[bi] + 0.5f * h1_col[bi];
-          h2_col[bi] = h2v;
-          hd_col[bi] = h2v * det_drop_scale(batch_salt, row_ids[bi], 3ULL, cid, hid_thresh_u24, inv_keep_hid);
+        if (hid_thresh_u24 == 0u) {
+          if (use_film) {
+            for (int bi = 0; bi < B; ++bi) {
+              float sig = 1.0f / (1.0f + s2_col[bi]);
+              float s2 = a2_col[bi] * sig;
+              a2_col[bi] = sig;
+              s2_col[bi] = s2;
+              float h2v = s2 * (1.0f + g_col[bi]) + b_col[bi] + 0.5f * h1_col[bi];
+              h2_col[bi] = h2v;
+              hd_col[bi] = h2v;
+            }
+          } else {
+            for (int bi = 0; bi < B; ++bi) {
+              float sig = 1.0f / (1.0f + s2_col[bi]);
+              float s2 = a2_col[bi] * sig;
+              a2_col[bi] = sig;
+              s2_col[bi] = s2;
+              float h2v = s2 + 0.5f * h1_col[bi];
+              h2_col[bi] = h2v;
+              hd_col[bi] = h2v;
+            }
+          }
+        } else {
+          uint64_t cid = static_cast<uint64_t>(k) * 1024ULL + static_cast<uint64_t>(c);
+          for (int bi = 0; bi < B; ++bi) {
+            float sig = 1.0f / (1.0f + s2_col[bi]);
+            float s2 = a2_col[bi] * sig;
+            a2_col[bi] = sig;
+            s2_col[bi] = s2;
+            float h2v = use_film ? (s2 * (1.0f + g_col[bi]) + b_col[bi] + 0.5f * h1_col[bi])
+                                 : (s2 + 0.5f * h1_col[bi]);
+            h2_col[bi] = h2v;
+            hd_col[bi] = h2v * det_drop_scale(batch_salt, row_ids[bi], 3ULL, cid, hid_thresh_u24, inv_keep_hid);
+          }
         }
       }
     }
     for (int k = 0; k < K; ++k) {
       const float* h2_k = sw.H2_drop.data() + static_cast<size_t>(k) * B;
-      math::gemm_f32_raw(false, false, B, 1, H,
-                         h2_k, KB, W_attn_h.val.col(k).data(), H,
-                         sw.Attn_h_b.data() + static_cast<size_t>(k) * B, B, inv_sqrt_H, 0.0f);
+      if (!use_independent_tabm) {
+        math::gemm_f32_raw(false, false, B, 1, H,
+                           h2_k, KB, W_attn_h.val.col(k).data(), H,
+                           sw.Attn_h_b.data() + static_cast<size_t>(k) * B, B, inv_sqrt_H, 0.0f);
+      }
       math::gemm_f32_raw(false, false, B, out_dim, H,
                          h2_k, KB, W_out[k].val.data(), H,
                          sw.Eta_k[k].data(), B, inv_sqrt_H, 0.0f);
     }
 
-    // 2. Tree-Query Softmax Attention over pathways + Pseudo-Huber / Classification gradients (F4)
+    // 2. Output Loss: Independent TabM per-pathway loss OR Tree-Query Attention (F5)
     double* ens_d = sw.ens_d.data();
     double* g_ens = sw.g_ens.data();
     double* e_tmp = sw.e_tmp.data();
     double* gk = sw.gk.data();
-    const float* attn_ctx_ptr = sw.Ctx_out.data() + static_cast<size_t>(2 * H) * B;
-    for (int bi = 0; bi < B; ++bi) {
-      int r = row_ids[bi];
-      double a_log[kMaxPathways] = {0.0};
-      double max_a = -std::numeric_limits<double>::infinity();
-      for (int k = 0; k < K; ++k) {
-        double ac = static_cast<double>(attn_ctx_ptr[static_cast<size_t>(k) * B + bi]);
-        double ah = static_cast<double>(sw.Attn_h_b.data()[static_cast<size_t>(k) * B + bi]);
-        double av = ac + ah + static_cast<double>(b_attn.val(0, k));
-        a_log[k] = av;
-        if (av > max_a) max_a = av;
-      }
-      double sum_pi = 0.0;
-      double pi_w[kMaxPathways] = {0.0};
-      for (int k = 0; k < K; ++k) {
-        double ev = std::exp(std::max(-30.0, a_log[k] - max_a));
-        pi_w[k] = ev;
-        sum_pi += ev;
-      }
-      double inv_spi = (sum_pi > 0.0) ? (1.0 / sum_pi) : (1.0 / static_cast<double>(K));
-      for (int k = 0; k < K; ++k) pi_w[k] *= inv_spi;
-
-      for (int oc = 0; oc < out_dim; ++oc) {
-        double dv = 0.0;
+    if (use_independent_tabm) {
+      const double inv_K = 1.0 / static_cast<double>(K);
+      for (int bi = 0; bi < B; ++bi) {
+        int r = row_ids[bi];
         for (int k = 0; k < K; ++k) {
-          dv += pi_w[k] * static_cast<double>(sw.Eta_k[k].data()[static_cast<size_t>(oc) * B + bi] + b_out.val(oc, k));
-        }
-        ens_d[oc] = dv;
-      }
-
-      if (task == TaskType::Regression) {
-        double err = base_work(r, 0) + ens_d[0] - y_work[r];
-        double ratio = err / huber_delta;
-        g_ens[0] = (err / std::sqrt(1.0 + ratio * ratio)) * inv_b;
-      } else if (task == TaskType::Binary) {
-        double eta = std::clamp(base_work(r, 0) + ens_d[0], -30.0, 30.0);
-        double p = 1.0 / (1.0 + std::exp(-eta));
-        g_ens[0] = (p - y_work[r]) * inv_b;
-      } else {
-        double max_e = -std::numeric_limits<double>::infinity();
-        int cls = std::clamp(static_cast<int>(std::llround(y_work[r])), 0, out_dim - 1);
-        for (int oc = 0; oc < out_dim; ++oc) {
-          double ev = base_work(r, oc) + ens_d[oc];
-          e_tmp[oc] = ev;
-          if (ev > max_e) max_e = ev;
-        }
-        double se = 0.0;
-        for (int oc = 0; oc < out_dim; ++oc) {
-          e_tmp[oc] = std::exp(std::clamp(e_tmp[oc] - max_e, -60.0, 0.0));
-          se += e_tmp[oc];
-        }
-        double inv_se = (se > 0.0) ? (1.0 / se) : (1.0 / out_dim);
-        for (int oc = 0; oc < out_dim; ++oc) {
-          g_ens[oc] = (e_tmp[oc] * inv_se - ((oc == cls) ? 1.0 : 0.0)) * inv_b;
+          if (task == TaskType::Regression) {
+            double err_k = base_work(r, 0) + static_cast<double>(sw.Eta_k[k].data()[bi] + b_out.val(0, k)) - y_work[r];
+            double ratio_k = err_k / huber_delta;
+            sw.dEta_k[k].data()[bi] = static_cast<float>((err_k / std::sqrt(1.0 + ratio_k * ratio_k)) * inv_b * inv_K);
+          } else if (task == TaskType::Binary) {
+            double eta = std::clamp(base_work(r, 0) + static_cast<double>(sw.Eta_k[k].data()[bi] + b_out.val(0, k)), -30.0, 30.0);
+            double p = 1.0 / (1.0 + std::exp(-eta));
+            sw.dEta_k[k].data()[bi] = static_cast<float>((p - y_work[r]) * inv_b * inv_K);
+          } else {
+            double max_e = -std::numeric_limits<double>::infinity();
+            int cls = std::clamp(static_cast<int>(std::llround(y_work[r])), 0, out_dim - 1);
+            for (int oc = 0; oc < out_dim; ++oc) {
+              double ev = base_work(r, oc) + static_cast<double>(sw.Eta_k[k].data()[static_cast<size_t>(oc) * B + bi] + b_out.val(oc, k));
+              e_tmp[oc] = ev;
+              if (ev > max_e) max_e = ev;
+            }
+            double se = 0.0;
+            for (int oc = 0; oc < out_dim; ++oc) {
+              e_tmp[oc] = std::exp(std::clamp(e_tmp[oc] - max_e, -60.0, 0.0));
+              se += e_tmp[oc];
+            }
+            double inv_se = (se > 0.0) ? (1.0 / se) : (1.0 / out_dim);
+            for (int oc = 0; oc < out_dim; ++oc) {
+              sw.dEta_k[k].data()[static_cast<size_t>(oc) * B + bi] =
+                  static_cast<float>((e_tmp[oc] * inv_se - ((oc == cls) ? 1.0 : 0.0)) * inv_b * inv_K);
+            }
+          }
         }
       }
+    } else {
+      const float* attn_ctx_ptr = sw.Ctx_out.data() + static_cast<size_t>(use_film ? (2 * H) : 0) * B;
+      for (int bi = 0; bi < B; ++bi) {
+        int r = row_ids[bi];
+        double a_log[kMaxPathways] = {0.0};
+        double max_a = -std::numeric_limits<double>::infinity();
+        for (int k = 0; k < K; ++k) {
+          double ac = static_cast<double>(attn_ctx_ptr[static_cast<size_t>(k) * B + bi]);
+          double ah = static_cast<double>(sw.Attn_h_b.data()[static_cast<size_t>(k) * B + bi]);
+          double av = ac + ah + static_cast<double>(b_attn.val(0, k));
+          a_log[k] = av;
+          if (av > max_a) max_a = av;
+        }
+        double sum_pi = 0.0;
+        double pi_w[kMaxPathways] = {0.0};
+        for (int k = 0; k < K; ++k) {
+          double ev = std::exp(std::max(-30.0, a_log[k] - max_a));
+          pi_w[k] = ev;
+          sum_pi += ev;
+        }
+        double inv_spi = (sum_pi > 0.0) ? (1.0 / sum_pi) : (1.0 / static_cast<double>(K));
+        for (int k = 0; k < K; ++k) pi_w[k] *= inv_spi;
 
-      for (int k = 0; k < K; ++k) {
+        for (int oc = 0; oc < out_dim; ++oc) {
+          double dv = 0.0;
+          for (int k = 0; k < K; ++k) {
+            dv += pi_w[k] * static_cast<double>(sw.Eta_k[k].data()[static_cast<size_t>(oc) * B + bi] + b_out.val(oc, k));
+          }
+          ens_d[oc] = dv;
+        }
+
         if (task == TaskType::Regression) {
-          double err_k = base_work(r, 0) + static_cast<double>(sw.Eta_k[k].data()[bi] + b_out.val(0, k)) - y_work[r];
-          double ratio_k = err_k / huber_delta;
-          gk[0] = (err_k / std::sqrt(1.0 + ratio_k * ratio_k)) * inv_b;
+          double err = base_work(r, 0) + ens_d[0] - y_work[r];
+          double ratio = err / huber_delta;
+          g_ens[0] = (err / std::sqrt(1.0 + ratio * ratio)) * inv_b;
         } else if (task == TaskType::Binary) {
-          double eta = std::clamp(base_work(r, 0) + static_cast<double>(sw.Eta_k[k].data()[bi] + b_out.val(0, k)), -30.0, 30.0);
+          double eta = std::clamp(base_work(r, 0) + ens_d[0], -30.0, 30.0);
           double p = 1.0 / (1.0 + std::exp(-eta));
-          gk[0] = (p - y_work[r]) * inv_b;
+          g_ens[0] = (p - y_work[r]) * inv_b;
         } else {
           double max_e = -std::numeric_limits<double>::infinity();
           int cls = std::clamp(static_cast<int>(std::llround(y_work[r])), 0, out_dim - 1);
           for (int oc = 0; oc < out_dim; ++oc) {
-            double ev = base_work(r, oc) + static_cast<double>(sw.Eta_k[k].data()[static_cast<size_t>(oc) * B + bi] + b_out.val(oc, k));
+            double ev = base_work(r, oc) + ens_d[oc];
             e_tmp[oc] = ev;
             if (ev > max_e) max_e = ev;
           }
@@ -865,32 +952,64 @@ struct SubTrunk {
           }
           double inv_se = (se > 0.0) ? (1.0 / se) : (1.0 / out_dim);
           for (int oc = 0; oc < out_dim; ++oc) {
-            gk[oc] = (e_tmp[oc] * inv_se - ((oc == cls) ? 1.0 : 0.0)) * inv_b;
+            g_ens[oc] = (e_tmp[oc] * inv_se - ((oc == cls) ? 1.0 : 0.0)) * inv_b;
           }
         }
 
-        double d_score = 0.0;
-        for (int oc = 0; oc < out_dim; ++oc) {
-          double ek = static_cast<double>(sw.Eta_k[k].data()[static_cast<size_t>(oc) * B + bi] + b_out.val(oc, k));
-          d_score += g_ens[oc] * (ek - ens_d[oc]);
-          sw.dEta_k[k].data()[static_cast<size_t>(oc) * B + bi] =
-              static_cast<float>(w_attn_loss * pi_w[k] * g_ens[oc] + w_aux_loss * gk[oc]);
+        for (int k = 0; k < K; ++k) {
+          if (task == TaskType::Regression) {
+            double err_k = base_work(r, 0) + static_cast<double>(sw.Eta_k[k].data()[bi] + b_out.val(0, k)) - y_work[r];
+            double ratio_k = err_k / huber_delta;
+            gk[0] = (err_k / std::sqrt(1.0 + ratio_k * ratio_k)) * inv_b;
+          } else if (task == TaskType::Binary) {
+            double eta = std::clamp(base_work(r, 0) + static_cast<double>(sw.Eta_k[k].data()[bi] + b_out.val(0, k)), -30.0, 30.0);
+            double p = 1.0 / (1.0 + std::exp(-eta));
+            gk[0] = (p - y_work[r]) * inv_b;
+          } else {
+            double max_e = -std::numeric_limits<double>::infinity();
+            int cls = std::clamp(static_cast<int>(std::llround(y_work[r])), 0, out_dim - 1);
+            for (int oc = 0; oc < out_dim; ++oc) {
+              double ev = base_work(r, oc) + static_cast<double>(sw.Eta_k[k].data()[static_cast<size_t>(oc) * B + bi] + b_out.val(oc, k));
+              e_tmp[oc] = ev;
+              if (ev > max_e) max_e = ev;
+            }
+            double se = 0.0;
+            for (int oc = 0; oc < out_dim; ++oc) {
+              e_tmp[oc] = std::exp(std::clamp(e_tmp[oc] - max_e, -60.0, 0.0));
+              se += e_tmp[oc];
+            }
+            double inv_se = (se > 0.0) ? (1.0 / se) : (1.0 / out_dim);
+            for (int oc = 0; oc < out_dim; ++oc) {
+              gk[oc] = (e_tmp[oc] * inv_se - ((oc == cls) ? 1.0 : 0.0)) * inv_b;
+            }
+          }
+
+          double d_score = 0.0;
+          for (int oc = 0; oc < out_dim; ++oc) {
+            double ek = static_cast<double>(sw.Eta_k[k].data()[static_cast<size_t>(oc) * B + bi] + b_out.val(oc, k));
+            d_score += g_ens[oc] * (ek - ens_d[oc]);
+            sw.dEta_k[k].data()[static_cast<size_t>(oc) * B + bi] =
+                static_cast<float>(w_attn_loss * pi_w[k] * g_ens[oc] + w_aux_loss * gk[oc]);
+          }
+          sw.dA_attn.data()[static_cast<size_t>(k) * B + bi] = static_cast<float>(w_attn_loss * pi_w[k] * d_score);
         }
-        sw.dA_attn.data()[static_cast<size_t>(k) * B + bi] = static_cast<float>(w_attn_loss * pi_w[k] * d_score);
+      }
+
+      const int ctx_attn_off = use_film ? (2 * H) : 0;
+      for (int k = 0; k < K; ++k) {
+        float sb = 0.0f;
+        const float* da_col = sw.dA_attn.data() + static_cast<size_t>(k) * B;
+        for (int bi = 0; bi < B; ++bi) sb += da_col[bi];
+        sg.grad_b_attn(0, k) = sb;
+        std::memcpy(sw.dCtx_out.data() + static_cast<size_t>(ctx_attn_off + k) * B, da_col,
+                    static_cast<size_t>(B) * sizeof(float));
       }
     }
 
-    for (int k = 0; k < K; ++k) {
-      float sb = 0.0f;
-      const float* da_col = sw.dA_attn.data() + static_cast<size_t>(k) * B;
-      for (int bi = 0; bi < B; ++bi) sb += da_col[bi];
-      sg.grad_b_attn(0, k) = sb;
-      std::memcpy(sw.dCtx_out.data() + static_cast<size_t>(2 * H + k) * B, da_col,
-                  static_cast<size_t>(B) * sizeof(float));
+    // 3. Backward through heads, FiLM, R2 adapter, Stride-1 RMSNorm & Dropout
+    if (use_film) {
+      std::memset(sw.dCtx_out.data(), 0, static_cast<size_t>(2 * H) * B * sizeof(float));
     }
-
-    // 3. Backward through heads, FiLM, Layer-2 RMSNorm & Dropout
-    std::memset(sw.dCtx_out.data(), 0, static_cast<size_t>(2 * H) * B * sizeof(float));
 
     for (int k = 0; k < K; ++k) {
       const float* h2_k = sw.H2_drop.data() + static_cast<size_t>(k) * B;
@@ -908,18 +1027,23 @@ struct SubTrunk {
       math::gemm_f32_raw(false, true, B, H, out_dim,
                          sw.dEta_k[k].data(), B, W_out[k].val.data(), H,
                          dh2_k, KB, inv_sqrt_H, 0.0f);
-      math::gemm_f32_raw(true, false, H, 1, B,
-                         h2_k, KB, sw.dA_attn.data() + static_cast<size_t>(k) * B, B,
-                         sg.grad_W_attn_h.col(k).data(), H, inv_sqrt_H, 0.0f);
-      {
+      if (!use_independent_tabm) {
+        math::gemm_f32_raw(true, false, H, 1, B,
+                           h2_k, KB, sw.dA_attn.data() + static_cast<size_t>(k) * B, B,
+                           sg.grad_W_attn_h.col(k).data(), H, inv_sqrt_H, 0.0f);
         const float* da_col = sw.dA_attn.data() + static_cast<size_t>(k) * B;
         for (int c = 0; c < H; ++c) {
           float wh_inv = W_attn_h.val(c, k) * inv_sqrt_H;
           float* dh2_c = dh2_k + static_cast<size_t>(c) * KB;
+          for (int bi = 0; bi < B; ++bi) dh2_c[bi] += da_col[bi] * wh_inv;
+        }
+      }
+      if (hid_thresh_u24 > 0u) {
+        for (int c = 0; c < H; ++c) {
+          float* dh2_c = dh2_k + static_cast<size_t>(c) * KB;
           uint64_t cid = static_cast<uint64_t>(k) * 1024ULL + static_cast<uint64_t>(c);
           for (int bi = 0; bi < B; ++bi) {
-            float grad_hd = dh2_c[bi] + da_col[bi] * wh_inv;
-            dh2_c[bi] = grad_hd * det_drop_scale(batch_salt, row_ids[bi], 3ULL, cid, hid_thresh_u24, inv_keep_hid);
+            dh2_c[bi] *= det_drop_scale(batch_salt, row_ids[bi], 3ULL, cid, hid_thresh_u24, inv_keep_hid);
           }
         }
       }
@@ -931,21 +1055,32 @@ struct SubTrunk {
         const float* s2_c = sw.S2_all.data() + col_off;
         const float* a2_c = sw.A2_all.data() + col_off;
         float* da2_c = sw.dA2_all.data() + col_off;
-        const float* g_c = sw.Gamma_b.data() + static_cast<size_t>(c) * B;
-        float* dg_c = sw.dCtx_out.data() + static_cast<size_t>(c) * B;
-        float* db_c = sw.dCtx_out.data() + static_cast<size_t>(H + c) * B;
-        for (int bi = 0; bi < B; ++bi) {
-          float dh2v = dh2_c[bi];
-          float gv = g_c[bi];
-          float s2v = s2_c[bi];
-          float sig = a2_c[bi];
-          dg_c[bi] += dh2v * s2v * (1.0f - gv * gv);
-          db_c[bi] += dh2v;
-          float ds2 = dh2v * (1.0f + gv);
-          float dsilu = sig + s2v * (1.0f - sig);
-          float da2 = ds2 * dsilu;
-          da2_c[bi] = da2;
-          gb2 += da2;
+        if (use_film) {
+          const float* g_c = sw.Gamma_b.data() + static_cast<size_t>(c) * B;
+          float* dg_c = sw.dCtx_out.data() + static_cast<size_t>(c) * B;
+          float* db_c = sw.dCtx_out.data() + static_cast<size_t>(H + c) * B;
+          for (int bi = 0; bi < B; ++bi) {
+            float dh2v = dh2_c[bi];
+            float gv = g_c[bi];
+            float s2v = s2_c[bi];
+            float sig = a2_c[bi];
+            dg_c[bi] += dh2v * s2v * (1.0f - gv * gv);
+            db_c[bi] += dh2v;
+            float ds2 = dh2v * (1.0f + gv);
+            float dsilu = sig + s2v * (1.0f - sig);
+            float da2 = ds2 * dsilu;
+            da2_c[bi] = da2;
+            gb2 += da2;
+          }
+        } else {
+          for (int bi = 0; bi < B; ++bi) {
+            float dh2v = dh2_c[bi];
+            float s2v = s2_c[bi];
+            float sig = a2_c[bi];
+            float da2 = dh2v * (sig + s2v * (1.0f - sig));
+            da2_c[bi] = da2;
+            gb2 += da2;
+          }
         }
         sg.grad_B2(c, k) = gb2;
       }
@@ -958,55 +1093,85 @@ struct SubTrunk {
                        sw.dA2_all.data(), KB, W2.val.data(), H,
                        sw.dH1_norm.data(), KB, w2_scale, 0.0f);
 
-    // Backprop through H1 dropout -> Pre-Layer-2 RMSNorm -> + 0.5 * dH2_all -> SiLU(A1 + B1)
+    // Stride-1 contiguous backprop through R2 -> H1 dropout -> Pre-Layer-2 RMSNorm -> + 0.5*dH2 -> SiLU(A1+B1)
+    sg.grad_R2.setZero();
     for (int k = 0; k < K; ++k) {
-      for (int bi = 0; bi < B; ++bi) {
-        int r_idx = k * B + bi;
-        int row_id = row_ids[bi];
-        float inv_r = sw.rms_inv1[r_idx];
-        float dot_dy = 0.0f;
-        for (int c = 0; c < H; ++c) {
-          size_t off_l2 = static_cast<size_t>(c) * KB + r_idx;
-          uint64_t cid = static_cast<uint64_t>(k) * 1024ULL + static_cast<uint64_t>(c);
-          float ds = det_drop_scale(batch_salt, row_id, 2ULL, cid, hid_thresh_u24, inv_keep_hid);
-          float g_yn = sw.dH1_norm.data()[off_l2] * ds;
-          sw.dH1_norm.data()[off_l2] = g_yn;
-          dot_dy += g_yn * sw.H1_norm.data()[off_l2];
-        }
-        float mean_dy = dot_dy * inv_H_f;
-        for (int c = 0; c < H; ++c) {
-          size_t off_l2 = static_cast<size_t>(c) * KB + r_idx;
-          size_t off_in = static_cast<size_t>(k * H + c) * B + bi;
-          float dnorm = inv_r * (sw.dH1_norm.data()[off_l2] - sw.H1_norm.data()[off_l2] * mean_dy);
-          float dh1 = dnorm + 0.5f * sw.dH2_all.data()[off_l2];
-          float sig = sw.A1_all.data()[off_in];
-          float h1v = sw.H1_all.data()[off_in];
-          sw.dA1_all.data()[off_in] = dh1 * (sig + h1v * (1.0f - sig));
-        }
-      }
-    }
-    for (int k = 0; k < K; ++k) {
+      float* ms = sw.ms_buf.data();
+      std::memset(ms, 0, static_cast<size_t>(B) * sizeof(float));
       for (int c = 0; c < H; ++c) {
-        const float* da1 = sw.dA1_all.data() + static_cast<size_t>(k * H + c) * B;
+        size_t col_l2 = static_cast<size_t>(c) * KB + static_cast<size_t>(k) * B;
+        float* dhn_c = sw.dH1_norm.data() + col_l2;
+        const float* hn_c = sw.H1_norm.data() + col_l2;
+        float r2v = R2.val(c, k);
+        float gr2 = 0.0f;
+        if (hid_thresh_u24 == 0u) {
+          for (int bi = 0; bi < B; ++bi) {
+            float d_v = dhn_c[bi];
+            float yn = hn_c[bi];
+            gr2 += d_v * yn;
+            float g_yn = d_v * r2v;
+            dhn_c[bi] = g_yn;
+            ms[bi] += g_yn * yn;
+          }
+        } else {
+          uint64_t cid = static_cast<uint64_t>(k) * 1024ULL + static_cast<uint64_t>(c);
+          for (int bi = 0; bi < B; ++bi) {
+            float ds = det_drop_scale(batch_salt, row_ids[bi], 2ULL, cid, hid_thresh_u24, inv_keep_hid);
+            float d_v = dhn_c[bi];
+            float yn = hn_c[bi];
+            gr2 += d_v * (yn * ds);
+            float g_yn = d_v * r2v * ds;
+            dhn_c[bi] = g_yn;
+            ms[bi] += g_yn * yn;
+          }
+        }
+        sg.grad_R2(c, k) = gr2;
+      }
+      for (int bi = 0; bi < B; ++bi) ms[bi] *= inv_H_f;
+      const float* inv_r_k = sw.rms_inv1.data() + static_cast<size_t>(k) * B;
+      for (int c = 0; c < H; ++c) {
+        size_t col_l2 = static_cast<size_t>(c) * KB + static_cast<size_t>(k) * B;
+        size_t col_in = static_cast<size_t>(k * H + c) * B;
+        const float* dhn_c = sw.dH1_norm.data() + col_l2;
+        const float* hn_c = sw.H1_norm.data() + col_l2;
+        const float* dh2_c = sw.dH2_all.data() + col_l2;
+        const float* sig_c = sw.A1_all.data() + col_in;
+        const float* h1_c = sw.H1_all.data() + col_in;
+        float* da1_c = sw.dA1_all.data() + col_in;
         float gb1 = 0.0f;
-        for (int bi = 0; bi < B; ++bi) gb1 += da1[bi];
+        for (int bi = 0; bi < B; ++bi) {
+          float dnorm = inv_r_k[bi] * (dhn_c[bi] - hn_c[bi] * ms[bi]);
+          float dh1 = dnorm + 0.5f * dh2_c[bi];
+          float sig = sig_c[bi];
+          float da1 = dh1 * (sig + h1_c[bi] * (1.0f - sig));
+          da1_c[bi] = da1;
+          gb1 += da1;
+        }
         sg.grad_B1(c, k) = gb1;
       }
     }
 
     // 4. Packed context backward GEMM + Fused Layer-1 backward GEMM (P6)
-    math::gemm_f32_raw(false, false, d_ctx, 2 * H + K, B,
-                       C_rm_ptr, d_ctx, sw.dCtx_out.data(), B,
-                       sw.grad_ctx_pack.data(), d_ctx, inv_sqrt_dctx, 0.0f);
-    for (int c = 0; c < H; ++c) {
-      std::memcpy(sg.grad_Gamma.col(c).data(), sw.grad_ctx_pack.col(c).data(),
-                  static_cast<size_t>(d_ctx) * sizeof(float));
-      std::memcpy(sg.grad_Beta.col(c).data(), sw.grad_ctx_pack.col(H + c).data(),
-                  static_cast<size_t>(d_ctx) * sizeof(float));
-    }
-    for (int k = 0; k < K; ++k) {
-      std::memcpy(sg.grad_W_attn_ctx.col(k).data(), sw.grad_ctx_pack.col(2 * H + k).data(),
-                  static_cast<size_t>(d_ctx) * sizeof(float));
+    if (ctx_pack_cols > 0) {
+      math::gemm_f32_raw(false, false, d_ctx, ctx_pack_cols, B,
+                         C_rm_ptr, d_ctx, sw.dCtx_out.data(), B,
+                         sw.grad_ctx_pack.data(), d_ctx, inv_sqrt_dctx, 0.0f);
+      int col_off = 0;
+      if (use_film) {
+        for (int c = 0; c < H; ++c) {
+          std::memcpy(sg.grad_Gamma.col(c).data(), sw.grad_ctx_pack.col(c).data(),
+                      static_cast<size_t>(d_ctx) * sizeof(float));
+          std::memcpy(sg.grad_Beta.col(c).data(), sw.grad_ctx_pack.col(H + c).data(),
+                      static_cast<size_t>(d_ctx) * sizeof(float));
+        }
+        col_off = 2 * H;
+      }
+      if (!use_independent_tabm) {
+        for (int k = 0; k < K; ++k) {
+          std::memcpy(sg.grad_W_attn_ctx.col(k).data(), sw.grad_ctx_pack.col(col_off + k).data(),
+                      static_cast<size_t>(d_ctx) * sizeof(float));
+        }
+      }
     }
 
     if (d_static > 0) {
@@ -1148,7 +1313,8 @@ struct SubTrunk {
                  const std::vector<int>& rows,
                  Eigen::MatrixXd& out_delta,
                  const Eigen::MatrixXd* P_nn_f, const Eigen::VectorXd* h_mean_f,
-                 Eigen::MatrixXd* out_z_nn, Eigen::MatrixXd* out_h_raw = nullptr) const {
+                 Eigen::MatrixXd* out_z_nn, Eigen::MatrixXd* out_h_raw = nullptr,
+                 Eigen::VectorXd* out_sigma_nn = nullptr) const {
     int n_eval = rows.empty() ? static_cast<int>(X_st_rm.rows()) : static_cast<int>(rows.size());
     if (n_eval <= 0) return;
 
@@ -1160,6 +1326,7 @@ struct SubTrunk {
     const int n_chunks = (n_eval + chunk - 1) / chunk;
     const int* row_ids = rows.empty() ? nullptr : rows.data();
     const int KH = K * H;
+    const int ctx_pack_cols = (use_film ? 2 * H : 0) + (!use_independent_tabm ? K : 0);
     const float inv_sqrt_din = 1.0f / std::sqrt(static_cast<float>(std::max(1, d_in)));
     const float inv_sqrt_dctx = 1.0f / std::sqrt(static_cast<float>(std::max(1, d_ctx)));
     const float inv_sqrt_H = 1.0f / std::sqrt(static_cast<float>(std::max(1, H)));
@@ -1186,7 +1353,7 @@ struct SubTrunk {
       }
 #endif
       std::vector<float> tmp_xst_rm, tmp_ctx_rm, tmp_per_rm;
-      std::vector<float> ple_sig_buf(chunk);
+      std::vector<float> ple_sig_buf(chunk), ms_buf(chunk), inv_r_buf(chunk);
       Eigen::MatrixXf X_tr_c(chunk, std::max(1, d_train));
       Eigen::MatrixXf X_per_c(chunk, std::max(1, n_per));
       Eigen::MatrixXf th_buf(chunk, 1);
@@ -1216,11 +1383,15 @@ struct SubTrunk {
         if (d_static > 0) {
           X_st_ptr = gather_rows_rowmajor_view(X_st_rm, row_ids, st, B, d_static, tmp_xst_rm);
         }
-        const float* C_rm_ptr = gather_rows_rowmajor_view(C_ctx_rm, row_ids, st, B, d_ctx, tmp_ctx_rm);
-        math::gemm_f32_raw(true, false, B, 2 * H + K, d_ctx,
-                           C_rm_ptr, d_ctx, bp.W_ctx_pack.data(), d_ctx,
-                           Ctx_out.data(), B, inv_sqrt_dctx, 0.0f);
-        math::vtanh_f32(B * H, Ctx_out.data(), Gamma_c.data());
+        if (ctx_pack_cols > 0) {
+          const float* C_rm_ptr = gather_rows_rowmajor_view(C_ctx_rm, row_ids, st, B, d_ctx, tmp_ctx_rm);
+          math::gemm_f32_raw(true, false, B, ctx_pack_cols, d_ctx,
+                             C_rm_ptr, d_ctx, bp.W_ctx_pack.data(), d_ctx,
+                             Ctx_out.data(), B, inv_sqrt_dctx, 0.0f);
+          if (use_film) {
+            math::vtanh_f32(B * H, Ctx_out.data(), Gamma_c.data());
+          }
+        }
 
         if (n_ple > 0) {
           const int stride_p = (ple_bins + 1) * kPleEmb;
@@ -1309,20 +1480,19 @@ struct SubTrunk {
           neg1_buf[i] = a1_base[i] / (1.0f + exp1_buf[i]);
         }
 
-        // Pre-Layer-2 RMSNorm
+        // Stride-1 Contiguous Pre-Layer-2 RMSNorm + R2 adapter
         for (int k = 0; k < K; ++k) {
-          for (int bi = 0; bi < B; ++bi) {
-            int r_idx = k * B + bi;
-            float ms = 0.0f;
-            for (int c = 0; c < H; ++c) {
-              float hv = neg1_buf[static_cast<size_t>(k * H + c) * B + bi];
-              ms += hv * hv;
-            }
-            float inv_r = 1.0f / std::sqrt(ms * inv_H_f + 1e-5f);
-            for (int c = 0; c < H; ++c) {
-              H1_norm.data()[static_cast<size_t>(c) * KB + r_idx] =
-                  neg1_buf[static_cast<size_t>(k * H + c) * B + bi] * inv_r;
-            }
+          std::memset(ms_buf.data(), 0, static_cast<size_t>(B) * sizeof(float));
+          for (int c = 0; c < H; ++c) {
+            const float* h1_c = neg1_buf + static_cast<size_t>(k * H + c) * B;
+            for (int bi = 0; bi < B; ++bi) ms_buf[bi] += h1_c[bi] * h1_c[bi];
+          }
+          for (int bi = 0; bi < B; ++bi) inv_r_buf[bi] = 1.0f / std::sqrt(ms_buf[bi] * inv_H_f + 1e-5f);
+          for (int c = 0; c < H; ++c) {
+            const float* h1_c = neg1_buf + static_cast<size_t>(k * H + c) * B;
+            float* hn_c = H1_norm.data() + static_cast<size_t>(c) * KB + static_cast<size_t>(k) * B;
+            float r2v = R2.val(c, k);
+            for (int bi = 0; bi < B; ++bi) hn_c[bi] = h1_c[bi] * inv_r_buf[bi] * r2v;
           }
         }
 
@@ -1349,8 +1519,8 @@ struct SubTrunk {
         }
         math::vexp_f32(n_act, neg2_buf, exp2_buf);
         for (int c = 0; c < H; ++c) {
-          const float* g_col = Gamma_c.data() + static_cast<size_t>(c) * B;
-          const float* b_col = Ctx_out.data() + static_cast<size_t>(H + c) * B;
+          const float* g_col = use_film ? (Gamma_c.data() + static_cast<size_t>(c) * B) : nullptr;
+          const float* b_col = use_film ? (Ctx_out.data() + static_cast<size_t>(H + c) * B) : nullptr;
           const float* a2_cbase = a2_base + static_cast<size_t>(c) * KB;
           float* h2_cbase = exp2_buf + static_cast<size_t>(c) * KB;
           for (int k = 0; k < K; ++k) {
@@ -1358,49 +1528,77 @@ struct SubTrunk {
             const float* a2_col = a2_cbase + off;
             const float* h1_col = neg1_buf + static_cast<size_t>(k * H + c) * B;
             float* h2_col = h2_cbase + off;
-            for (int bi = 0; bi < B; ++bi) {
-              float s2 = a2_col[bi] / (1.0f + h2_col[bi]);
-              h2_col[bi] = s2 * (1.0f + g_col[bi]) + b_col[bi] + 0.5f * h1_col[bi];
+            if (use_film) {
+              for (int bi = 0; bi < B; ++bi) {
+                float s2 = a2_col[bi] / (1.0f + h2_col[bi]);
+                h2_col[bi] = s2 * (1.0f + g_col[bi]) + b_col[bi] + 0.5f * h1_col[bi];
+              }
+            } else {
+              for (int bi = 0; bi < B; ++bi) {
+                float s2 = a2_col[bi] / (1.0f + h2_col[bi]);
+                h2_col[bi] = s2 + 0.5f * h1_col[bi];
+              }
             }
           }
         }
         for (int k = 0; k < K; ++k) {
           const float* h2_k = H2_all.data() + static_cast<size_t>(k) * B;
-          math::gemm_f32_raw(false, false, B, 1, H,
-                             h2_k, KB, W_attn_h.val.col(k).data(), H,
-                             Attn_h.data() + static_cast<size_t>(k) * B, B, inv_sqrt_H, 0.0f);
+          if (!use_independent_tabm) {
+            math::gemm_f32_raw(false, false, B, 1, H,
+                               h2_k, KB, W_attn_h.val.col(k).data(), H,
+                               Attn_h.data() + static_cast<size_t>(k) * B, B, inv_sqrt_H, 0.0f);
+          }
           math::gemm_f32_raw(false, false, B, out_dim, H,
                              h2_k, KB, W_out[k].val.data(), H,
                              Eta_all[k].data(), B, inv_sqrt_H, 0.0f);
         }
 
-        const float* attn_ctx_ptr = Ctx_out.data() + static_cast<size_t>(2 * H) * B;
+        const float* attn_ctx_ptr = (!use_independent_tabm)
+                                        ? (Ctx_out.data() + static_cast<size_t>(use_film ? (2 * H) : 0) * B)
+                                        : nullptr;
+        const double inv_K = 1.0 / static_cast<double>(K);
+        const double inv_out_d = 1.0 / static_cast<double>(out_dim);
         for (int bi = 0; bi < B; ++bi) {
-          double logits_a[kMaxPathways] = {0.0};
-          double max_a = -std::numeric_limits<double>::infinity();
-          for (int k = 0; k < K; ++k) {
-            double ah = static_cast<double>(Attn_h.data()[static_cast<size_t>(k) * B + bi]);
-            double av = static_cast<double>(attn_ctx_ptr[static_cast<size_t>(k) * B + bi]) +
-                        ah + static_cast<double>(b_attn.val(0, k));
-            logits_a[k] = av;
-            if (av > max_a) max_a = av;
-          }
-          double sum_pi = 0.0;
           double pi_w[kMaxPathways] = {0.0};
-          for (int k = 0; k < K; ++k) {
-            double ev = std::exp(std::max(-30.0, logits_a[k] - max_a));
-            pi_w[k] = ev;
-            sum_pi += ev;
+          if (use_independent_tabm) {
+            for (int k = 0; k < K; ++k) pi_w[k] = inv_K;
+          } else {
+            double logits_a[kMaxPathways] = {0.0};
+            double max_a = -std::numeric_limits<double>::infinity();
+            for (int k = 0; k < K; ++k) {
+              double ah = static_cast<double>(Attn_h.data()[static_cast<size_t>(k) * B + bi]);
+              double av = static_cast<double>(attn_ctx_ptr[static_cast<size_t>(k) * B + bi]) +
+                          ah + static_cast<double>(b_attn.val(0, k));
+              logits_a[k] = av;
+              if (av > max_a) max_a = av;
+            }
+            double sum_pi = 0.0;
+            for (int k = 0; k < K; ++k) {
+              double ev = std::exp(std::max(-30.0, logits_a[k] - max_a));
+              pi_w[k] = ev;
+              sum_pi += ev;
+            }
+            double inv_spi = (sum_pi > 0.0) ? (1.0 / sum_pi) : inv_K;
+            for (int k = 0; k < K; ++k) pi_w[k] *= inv_spi;
           }
-          double inv_spi = (sum_pi > 0.0) ? (1.0 / sum_pi) : (1.0 / static_cast<double>(K));
-          for (int k = 0; k < K; ++k) pi_w[k] *= inv_spi;
 
+          double var_acc = 0.0;
           for (int oc = 0; oc < out_dim; ++oc) {
             double dv = 0.0;
             for (int k = 0; k < K; ++k) {
               dv += pi_w[k] * static_cast<double>(Eta_all[k].data()[static_cast<size_t>(oc) * B + bi] + b_out.val(oc, k));
             }
             out_delta(st + bi, oc) = dv;
+            if (out_sigma_nn) {
+              for (int k = 0; k < K; ++k) {
+                double ek = static_cast<double>(Eta_all[k].data()[static_cast<size_t>(oc) * B + bi] + b_out.val(oc, k));
+                double diff = ek - dv;
+                var_acc += pi_w[k] * diff * diff;
+              }
+            }
+          }
+          if (out_sigma_nn) {
+            (*out_sigma_nn)(st + bi) = std::sqrt(std::max(0.0, var_acc * inv_out_d));
           }
           if (out_h_raw || q_nn_use > 0) {
             for (int c = 0; c < H; ++c) {
@@ -1514,15 +1712,20 @@ struct SubTrunk {
     };
     push_slot(&W1, [](SliceGrad& sg) { return &sg.grad_W1; }, 1.0f, 1.0f);
     push_slot(&B1, [](SliceGrad& sg) { return &sg.grad_B1; }, 1.0f, 0.0f);
+    push_slot(&R2, [](SliceGrad& sg) { return &sg.grad_R2; }, 1.0f, 0.15f);
     push_slot(&W2, [](SliceGrad& sg) { return &sg.grad_W2; }, 1.0f, 1.0f);
     push_slot(&B2, [](SliceGrad& sg) { return &sg.grad_B2; }, 1.0f, 0.0f);
     push_slot(&R_in, [](SliceGrad& sg) { return &sg.grad_R_in; }, 0.5f, 0.5f);
-    push_slot(&Gamma_film, [](SliceGrad& sg) { return &sg.grad_Gamma; }, 0.5f, 1.0f);
-    push_slot(&Beta_film, [](SliceGrad& sg) { return &sg.grad_Beta; }, 0.5f, 1.0f);
+    if (use_film) {
+      push_slot(&Gamma_film, [](SliceGrad& sg) { return &sg.grad_Gamma; }, 0.5f, 1.0f);
+      push_slot(&Beta_film, [](SliceGrad& sg) { return &sg.grad_Beta; }, 0.5f, 1.0f);
+    }
     push_slot(&b_out, [](SliceGrad& sg) { return &sg.grad_b_out; }, static_cast<float>(0.40 * out_lr_scale), 0.0f);
-    push_slot(&W_attn_ctx, [](SliceGrad& sg) { return &sg.grad_W_attn_ctx; }, 0.5f, 1.0f);
-    push_slot(&W_attn_h, [](SliceGrad& sg) { return &sg.grad_W_attn_h; }, 0.5f, 1.0f);
-    push_slot(&b_attn, [](SliceGrad& sg) { return &sg.grad_b_attn; }, 0.5f, 0.0f);
+    if (!use_independent_tabm) {
+      push_slot(&W_attn_ctx, [](SliceGrad& sg) { return &sg.grad_W_attn_ctx; }, 0.5f, 1.0f);
+      push_slot(&W_attn_h, [](SliceGrad& sg) { return &sg.grad_W_attn_h; }, 0.5f, 1.0f);
+      push_slot(&b_attn, [](SliceGrad& sg) { return &sg.grad_b_attn; }, 0.5f, 0.0f);
+    }
     for (int k = 0; k < K; ++k) {
       push_slot(&W_out[k], [k](SliceGrad& sg) { return &sg.grad_W_out[k]; },
                 static_cast<float>(0.65 * out_lr_scale), 1.5f);
@@ -1784,7 +1987,8 @@ struct SubTrunk {
         double b_disp = (task == TaskType::Regression) ? (std::sqrt(std::max(0.0, 2.0 * best_val_loss)) * y_scale) : best_val_loss;
         char lbuf[256];
         std::snprintf(lbuf, sizeof(lbuf),
-                      "      [ResidualMLP Fold %d] Epoch %2d/%d (a=%.2f) | Val %s: %.4f (best: %.4f%s)\n",
+                      "      [%s Fold %d] Epoch %2d/%d (a=%.2f) | Val %s: %.4f (best: %.4f%s)\n",
+                      cfg.log_label ? cfg.log_label : "ResidualMLP",
                       fold_idx + 1, ep + 1, cfg.max_epochs, ep_alpha, metric_lbl,
                       v_disp, b_disp, improved ? "*" : "");
         epoch_logs.emplace_back(lbuf);
@@ -1995,6 +2199,8 @@ public:
   Eigen::VectorXd psi_nn_inv_std;
 
   bool active_model = false;
+  bool use_film_cfg = true;
+  bool use_tabm_cfg = true;
 
   Eigen::MatrixXf build_static_inputs(const EncodedGrid& grid,
                                       bool apply_std = true, bool use_train_oof = false) const {
@@ -2135,11 +2341,14 @@ public:
                      const Eigen::MatrixXd& tree_delta_oob,
                      const Eigen::VectorXd& tree_std,
                      TaskType task_type, int num_classes,
-                     const TrunkConfig& cfg, int seed = 42) {
+                     const TrunkConfig& cfg, int seed = 42,
+                     const Eigen::MatrixXd* psi0_anchor = nullptr) {
     task = task_type;
     n_cols = grid.n_cols;
     n_miss_cols = grid.n_miss_cols;
     out_dim = (task == TaskType::Multiclass) ? std::max(2, num_classes) : 1;
+    use_film_cfg = cfg.use_film;
+    use_tabm_cfg = cfg.use_independent_tabm;
     int N = grid.n_rows;
     active_model = false;
     fold_trunks.clear();
@@ -2152,6 +2361,7 @@ public:
       TrunkFitResult res;
       res.train_oob_eta = base_oob_eta;
       res.train_psi_nn = Eigen::MatrixXd(std::max(0, N), 0);
+      res.train_sigma_nn = Eigen::VectorXd::Zero(std::max(0, N));
       res.active_folds = 0;
       res.avg_best_epoch = 0;
       res.best_oob_loss = 0.0;
@@ -2295,19 +2505,27 @@ public:
       out_lr_scale = std::clamp(std::sqrt(r_rms / 0.85), 0.40, 1.0);
     }
 
-    d_ctx = static_cast<int>(u_oob.cols()) + out_dim + 1;
-    Eigen::MatrixXf C_ctx = build_context(u_oob, tree_delta_oob, tree_std, false);
-    ctx_mean = Eigen::VectorXd::Zero(d_ctx);
-    ctx_inv_std = Eigen::VectorXd::Ones(d_ctx);
-    for (int j = 0; j < d_ctx; ++j) {
-      double m = C_ctx.col(j).cast<double>().mean();
-      double ss = (C_ctx.col(j).cast<double>().array() - m).square().sum();
-      double sd = (N > 1) ? std::sqrt(ss / static_cast<double>(N - 1)) : 1.0;
-      ctx_mean(j) = m;
-      ctx_inv_std(j) = (sd > 1e-6 && std::isfinite(sd)) ? (1.0 / sd) : 1.0;
-      for (int i = 0; i < N; ++i) {
-        C_ctx(i, j) = math::soft_clip_f(static_cast<float>((C_ctx(i, j) - m) * ctx_inv_std(j)), 6.0f);
+    RowMatXf C_ctx_rm;
+    if (use_film_cfg) {
+      d_ctx = static_cast<int>(u_oob.cols()) + out_dim + 1;
+      Eigen::MatrixXf C_ctx = build_context(u_oob, tree_delta_oob, tree_std, false);
+      ctx_mean = Eigen::VectorXd::Zero(d_ctx);
+      ctx_inv_std = Eigen::VectorXd::Ones(d_ctx);
+      for (int j = 0; j < d_ctx; ++j) {
+        double m = C_ctx.col(j).cast<double>().mean();
+        double ss = (C_ctx.col(j).cast<double>().array() - m).square().sum();
+        double sd = (N > 1) ? std::sqrt(ss / static_cast<double>(N - 1)) : 1.0;
+        ctx_mean(j) = m;
+        ctx_inv_std(j) = (sd > 1e-6 && std::isfinite(sd)) ? (1.0 / sd) : 1.0;
+        for (int i = 0; i < N; ++i) {
+          C_ctx(i, j) = math::soft_clip_f(static_cast<float>((C_ctx(i, j) - m) * ctx_inv_std(j)), 6.0f);
+        }
       }
+      C_ctx_rm = transpose_to_rowmajor(C_ctx);
+    } else {
+      d_ctx = 1;
+      ctx_mean = Eigen::VectorXd::Zero(1);
+      ctx_inv_std = Eigen::VectorXd::Ones(1);
     }
 
     int n_knot_cols = 2 * static_cast<int>(knots.size());
@@ -2394,8 +2612,6 @@ public:
 
     RowMatXf X_st_rm = transpose_to_rowmajor(X_st_raw);
     X_st_raw.resize(0, 0);
-    RowMatXf C_ctx_rm = transpose_to_rowmajor(C_ctx);
-    C_ctx.resize(0, 0);
     RowMatXf X_per_rm = (n_per > 0) ? transpose_to_rowmajor(X_per) : RowMatXf(N, 0);
     X_per.resize(0, 0);
 
@@ -2418,7 +2634,8 @@ public:
     fold_trunks.resize(k_folds);
     for (int f = 0; f < k_folds; ++f) {
       std::mt19937 rng_f(static_cast<uint32_t>(seed + 907 + f * 131));
-      fold_trunks[f].init_weights(K, H, d_static, n_ple, ple_bins, n_per, k_freq, d_proj, d_ctx, out_dim, rng_f);
+      fold_trunks[f].init_weights(K, H, d_static, n_ple, ple_bins, n_per, k_freq, d_proj,
+                                  d_ctx, out_dim, use_film_cfg, use_tabm_cfg, rng_f);
     }
 
     const bool parallel_within_fold = (N >= 12000);
@@ -2459,6 +2676,7 @@ public:
     }
 
     Eigen::MatrixXd final_delta_oob = Eigen::MatrixXd::Zero(N, out_dim);
+    Eigen::VectorXd final_sigma_nn = Eigen::VectorXd::Zero(N);
     std::vector<Eigen::MatrixXd> fh_va(k_folds);
     if (n_active * 2 >= k_folds) {
 #ifdef _OPENMP
@@ -2469,12 +2687,14 @@ public:
         int nv = static_cast<int>(va_rows[f].size());
         if (nv > 0) {
           Eigen::MatrixXd fd(nv, out_dim);
+          Eigen::VectorXd fs(nv);
           fh_va[f].resize(nv, H);
           fold_trunks[f].eval_rows(X_st_rm, ple_m_rm, ple_f_rm, X_per_rm, C_ctx_rm,
                                    ple_mean, ple_mult, va_rows[f], fd,
-                                   nullptr, nullptr, nullptr, &fh_va[f]);
+                                   nullptr, nullptr, nullptr, &fh_va[f], &fs);
           for (int vi = 0; vi < nv; ++vi) {
             int r = va_rows[f][vi];
+            final_sigma_nn(r) = fs(vi) * ((task == TaskType::Regression) ? y_std : 1.0);
             for (int oc = 0; oc < out_dim; ++oc) final_delta_oob(r, oc) = fd(vi, oc);
           }
         }
@@ -2500,6 +2720,7 @@ public:
     if (!global_ok) {
       n_active = 0;
       final_delta_oob.setZero();
+      final_sigma_nn.setZero();
       oob_eta_work = base_work;
       final_oob_loss = base_eval_oob;
       for (int f = 0; f < k_folds; ++f) {
@@ -2525,7 +2746,8 @@ public:
         const char* status_str = fold_trunks[f].active ? "active"
                                                        : (orig_active[f] ? "rejected-global" : "damped=0");
         math::log_line(cfg.log_fn,
-                       "      [ResidualMLP Fold %d/%d] best_ep=%2d | alpha=%.2f | Val %s=%.4f -> %.4f (%s)\n",
+                       "      [%s Fold %d/%d] best_ep=%2d | alpha=%.2f | Val %s=%.4f -> %.4f (%s)\n",
+                       cfg.log_label ? cfg.log_label : "ResidualMLP",
                        f + 1, k_folds, orig_ep[f], orig_alpha[f],
                        metric_lbl,
                        to_raw_metric(fold_trunks[f].fold_base_val_loss),
@@ -2541,6 +2763,7 @@ public:
     res.avg_best_epoch = (n_active > 0) ? (sum_ep / n_active) : 0;
     res.best_oob_loss = final_oob_loss;
     res.improved = active_model;
+    res.train_sigma_nn = std::move(final_sigma_nn);
 
     if (task == TaskType::Regression) {
       res.train_oob_eta.resize(N, 1);
@@ -2551,7 +2774,7 @@ public:
 
     if (active_model) {
       res.train_psi_nn = fit_and_project_neural_latent(
-          X_st_rm, ple_m_rm, ple_f_rm, X_per_rm, C_ctx_rm, va_rows, fh_va, parallel_within_fold);
+          X_st_rm, ple_m_rm, ple_f_rm, X_per_rm, C_ctx_rm, va_rows, fh_va, parallel_within_fold, psi0_anchor);
     } else {
       q_nn = 4;
       fold_P_nn.assign(k_folds, Eigen::MatrixXd::Zero(H, q_nn));
@@ -2568,10 +2791,12 @@ public:
                      const Eigen::MatrixXd& tree_delta_eta,
                      const Eigen::VectorXd& tree_std,
                      Eigen::MatrixXd& delta_eta_out,
-                     Eigen::MatrixXd* psi_nn_out = nullptr) const {
+                     Eigen::MatrixXd* psi_nn_out = nullptr,
+                     Eigen::VectorXd* sigma_nn_out = nullptr) const {
     int N = grid.n_rows;
     delta_eta_out = Eigen::MatrixXd::Zero(N, out_dim);
     if (psi_nn_out) *psi_nn_out = Eigen::MatrixXd::Zero(N, q_nn);
+    if (sigma_nn_out) *sigma_nn_out = Eigen::VectorXd::Zero(N);
     if (N <= 0 || !active_model || fold_trunks.empty()) return;
 
     int n_act = 0;
@@ -2580,9 +2805,11 @@ public:
     }
     if (n_act <= 0) return;
 
-    Eigen::MatrixXf C_ctx = build_context(u_pool, tree_delta_eta, tree_std, true);
-    RowMatXf C_ctx_rm = transpose_to_rowmajor(C_ctx);
-    C_ctx.resize(0, 0);
+    RowMatXf C_ctx_rm;
+    if (use_film_cfg) {
+      Eigen::MatrixXf C_ctx = build_context(u_pool, tree_delta_eta, tree_std, true);
+      C_ctx_rm = transpose_to_rowmajor(C_ctx);
+    }
     Eigen::MatrixXf X_st = build_static_inputs(grid, true, false);
     RowMatXf X_st_rm = transpose_to_rowmajor(X_st);
     X_st.resize(0, 0);
@@ -2603,13 +2830,16 @@ public:
     std::vector<int> empty_rows;
     std::vector<Eigen::MatrixXd> fd_folds(k_folds);
     std::vector<Eigen::MatrixXd> z_folds(k_folds);
+    std::vector<Eigen::VectorXd> s_folds(k_folds);
     bool need_z = (psi_nn_out != nullptr) &&
                   (static_cast<int>(fold_P_nn.size()) == k_folds) &&
                   (static_cast<int>(fold_h_mean.size()) == k_folds);
+    bool need_s = (sigma_nn_out != nullptr);
     for (int f = 0; f < k_folds; ++f) {
       if (fold_trunks[f].active) {
         fd_folds[f] = Eigen::MatrixXd::Zero(N, out_dim);
         if (need_z) z_folds[f] = Eigen::MatrixXd::Zero(N, q_nn);
+        if (need_s) s_folds[f] = Eigen::VectorXd::Zero(N);
       }
     }
 
@@ -2624,7 +2854,8 @@ public:
                                  need_z ? &fold_P_nn[f] : nullptr,
                                  need_z ? &fold_h_mean[f] : nullptr,
                                  need_z ? &z_folds[f] : nullptr,
-                                 nullptr);
+                                 nullptr,
+                                 need_s ? &s_folds[f] : nullptr);
       }
     }
 
@@ -2635,9 +2866,13 @@ public:
       if (!fold_trunks[f].active) continue;
       delta_eta_out.noalias() += inv_act * fd_folds[f];
       if (need_z) Z_sum.noalias() += inv_act * z_folds[f];
+      if (need_s) sigma_nn_out->noalias() += inv_act * s_folds[f];
     }
 
-    if (task == TaskType::Regression) delta_eta_out *= y_std;
+    if (task == TaskType::Regression) {
+      delta_eta_out *= y_std;
+      if (need_s) *sigma_nn_out *= y_std;
+    }
     if (need_z) {
       for (int m = 0; m < q_nn; ++m) {
         double mu = psi_nn_mean(m);
@@ -2657,7 +2892,8 @@ private:
                                                 const RowMatXf& C_ctx_rm,
                                                 const std::vector<std::vector<int>>& va_rows,
                                                 const std::vector<Eigen::MatrixXd>& fh_va,
-                                                bool parallel_within_fold) {
+                                                bool parallel_within_fold,
+                                                const Eigen::MatrixXd* psi0_anchor = nullptr) {
     int N = static_cast<int>(X_st_rm.rows());
     q_nn = 4;
     fold_P_nn.assign(k_folds, Eigen::MatrixXd::Zero(H, q_nn));
@@ -2706,40 +2942,82 @@ private:
     }
 
     const double inv_ns1 = 1.0 / static_cast<double>(std::max(1, N_s - 1));
-    Eigen::MatrixXd Cov = Eigen::MatrixXd::Zero(H, H);
-    math::gemm_f64_raw(true, false, H, H, N_s, Hc_align[f0].data(), N_s, Hc_align[f0].data(), N_s, Cov.data(), H, inv_ns1, 0.0);
-
-    Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> es(Cov);
-    int n_eig = std::min(3, H);
-    if (es.info() == Eigen::Success) {
-      for (int k = 0; k < n_eig; ++k) {
-        Eigen::VectorXd vec = es.eigenvectors().col(H - 1 - k);
-        int r_max = 0;
-        double ma = -1.0;
-        for (int r = 0; r < H; ++r) {
-          if (std::abs(vec(r)) > ma + 1e-15) { ma = std::abs(vec(r)); r_max = r; }
-        }
-        if (vec(r_max) < 0.0) vec = -vec;
-        fold_P_nn[f0].col(k) = vec;
+    Eigen::MatrixXd Hc0_orth = Hc_align[f0];
+    if (psi0_anchor != nullptr && psi0_anchor->cols() > 0 && psi0_anchor->rows() == N) {
+      int q0 = static_cast<int>(psi0_anchor->cols());
+      Eigen::MatrixXd P0(N_s, q0);
+      for (int c = 0; c < q0; ++c) {
+        for (int k = 0; k < N_s; ++k) P0(k, c) = (*psi0_anchor)(align_rows[k], c);
       }
-    } else {
-      for (int k = 0; k < n_eig; ++k) fold_P_nn[f0](k % H, k) = 1.0;
+      P0.rowwise() -= P0.colwise().mean();
+      Eigen::MatrixXd G0 = P0.transpose() * P0;
+      G0 += 1e-4 * Eigen::MatrixXd::Identity(q0, q0);
+      Eigen::LDLT<Eigen::MatrixXd> ldlt0(G0);
+      if (ldlt0.info() == Eigen::Success) {
+        Eigen::MatrixXd proj = ldlt0.solve(P0.transpose() * Hc0_orth);
+        Hc0_orth.noalias() -= P0 * proj;
+      }
     }
 
-    Eigen::MatrixXd A_r = Cov + 0.1 * Eigen::MatrixXd::Identity(H, H);
-    Eigen::VectorXd d0 = fd_align[f0].col(0);
-    d0.array() -= d0.mean();
-    Eigen::VectorXd rhs(H);
-    math::gemv_f64_raw(true, N_s, H, Hc_align[f0].data(), N_s, d0.data(), rhs.data(), inv_ns1, 0.0);
-    Eigen::LDLT<Eigen::MatrixXd> ldlt(A_r);
-    if (ldlt.info() == Eigen::Success) {
-      Eigen::VectorXd w_dir = ldlt.solve(rhs);
-      for (int prev = 0; prev < n_eig; ++prev) {
-        w_dir -= w_dir.dot(fold_P_nn[f0].col(prev)) * fold_P_nn[f0].col(prev);
+    Eigen::MatrixXd Cov = Eigen::MatrixXd::Zero(H, H);
+    math::gemm_f64_raw(true, false, H, H, N_s, Hc0_orth.data(), N_s, Hc0_orth.data(), N_s, Cov.data(), H, inv_ns1, 0.0);
+
+    auto canonicalize_dir = [&](Eigen::VectorXd& vec, int filled_cols) {
+      for (int prev = 0; prev < filled_cols; ++prev) {
+        vec -= vec.dot(fold_P_nn[f0].col(prev)) * fold_P_nn[f0].col(prev);
       }
-      double nrm = w_dir.norm();
-      if (nrm > 1e-8) fold_P_nn[f0].col(3) = w_dir / nrm;
-      else if (H > 3 && es.info() == Eigen::Success) fold_P_nn[f0].col(3) = es.eigenvectors().col(std::max(0, H - 4));
+      double nrm = vec.norm();
+      if (nrm <= 1e-10 || !std::isfinite(nrm)) return false;
+      vec /= nrm;
+      int r_max = 0;
+      double ma = -1.0;
+      for (int r = 0; r < H; ++r) {
+        if (std::abs(vec(r)) > ma + 1e-15) { ma = std::abs(vec(r)); r_max = r; }
+      }
+      if (vec(r_max) < 0.0) vec = -vec;
+      return true;
+    };
+
+    int filled = 0;
+    // All-class regularized PLS/CCA across all out_dim outputs (F9)
+    Eigen::MatrixXd Y_d = fd_align[f0].rowwise() - fd_align[f0].colwise().mean();
+    Eigen::MatrixXd C_hy = Eigen::MatrixXd::Zero(H, out_dim);
+    math::gemm_f64_raw(true, false, H, out_dim, N_s, Hc0_orth.data(), N_s, Y_d.data(), N_s, C_hy.data(), H, inv_ns1, 0.0);
+    Eigen::MatrixXd A_r = Cov + 0.1 * Eigen::MatrixXd::Identity(H, H);
+    Eigen::LDLT<Eigen::MatrixXd> ldlt_pls(A_r);
+    if (ldlt_pls.info() == Eigen::Success) {
+      Eigen::MatrixXd W_pls = ldlt_pls.solve(C_hy);
+      Eigen::MatrixXd G_y = C_hy.transpose() * W_pls;
+      G_y = 0.5 * (G_y + G_y.transpose());
+      Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> es_y(G_y);
+      int max_sup = std::min({out_dim, 3, H});
+      if (es_y.info() == Eigen::Success) {
+        double max_ev = std::max(0.0, es_y.eigenvalues()(out_dim - 1));
+        for (int k = 0; k < max_sup && max_ev > 1e-12; ++k) {
+          double ev = es_y.eigenvalues()(out_dim - 1 - k);
+          if (ev <= 1e-10 * max_ev) break;
+          Eigen::VectorXd u = W_pls * es_y.eigenvectors().col(out_dim - 1 - k);
+          if (canonicalize_dir(u, filled)) {
+            fold_P_nn[f0].col(filled++) = u;
+          }
+        }
+      }
+    }
+
+    Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> es(Cov);
+    if (es.info() == Eigen::Success) {
+      for (int k = 0; k < H && filled < q_nn; ++k) {
+        Eigen::VectorXd vec = es.eigenvectors().col(H - 1 - k);
+        if (canonicalize_dir(vec, filled)) {
+          fold_P_nn[f0].col(filled++) = vec;
+        }
+      }
+    }
+    while (filled < q_nn) {
+      Eigen::VectorXd ek = Eigen::VectorXd::Zero(H);
+      ek(filled % H) = 1.0;
+      if (!canonicalize_dir(ek, filled)) ek(filled % H) = 1.0;
+      fold_P_nn[f0].col(filled++) = ek;
     }
 
     Eigen::MatrixXd Z_ref(N_s, q_nn);

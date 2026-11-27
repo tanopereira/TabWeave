@@ -42,6 +42,7 @@ struct RegimeTreeConfig {
   bool allow_dual_stream = false;  // true in Step 2: combine residual & direct trees via OOB Newton
   bool use_ts_refinement = true;   // true: use TS-Refinement for classification OOB early stopping & blend selection
   double lr_decay_floor = 1.0;     // 1.0 = constant lr (Step 2); < 1.0 = cosine decay to floor * lr (Step 4)
+  bool enable_cooldown = false;    // true: two-stage plateau LR cooldown (0.35x LR refinement)
   int fold_perm_seed = 0;          // 0 = sequential i % k_folds; nonzero = deterministic permuted folds
   int min_child_cnt = -1;          // <= 0 = scale-adaptive default
   bool compute_u_oob = true;       // false skips unused train_u_oob work
@@ -87,6 +88,8 @@ struct RegimeTree {
   std::vector<int> obv_feature;
   std::vector<uint8_t> obv_bin_thr;
   std::vector<bool> obv_miss_left;
+  std::vector<uint64_t> obv_cat_mask;
+  std::vector<uint8_t> obv_is_cat;
   std::vector<double> obv_leaf_b;
   std::vector<double> obv_leaf_u; // flattened (n_leaves * q_dim)
   std::vector<float> obv_leaf_mu;
@@ -100,7 +103,10 @@ struct RegimeTree {
       int leaf = 0;
       for (int d = 0; d < depth; ++d) {
         uint8_t b = grid.bins[static_cast<size_t>(obv_feature[d]) * static_cast<size_t>(N) + row];
-        bool go_left = (b == kMissingBin) ? obv_miss_left[d] : (b <= obv_bin_thr[d]);
+        bool is_c = (d < static_cast<int>(obv_is_cat.size())) && (obv_is_cat[d] != 0u);
+        bool go_left = (b == kMissingBin) ? obv_miss_left[d]
+                                          : (is_c ? (b < 64 && (((obv_cat_mask[d] >> b) & 1ULL) != 0ULL))
+                                                  : (b <= obv_bin_thr[d]));
         leaf = (leaf << 1) | (go_left ? 0 : 1);
       }
       double val = obv_leaf_b[leaf];
@@ -569,27 +575,27 @@ private:
     double val_scale = (task == TaskType::Regression) ? (y_std * fold_scale) : fold_scale;
     constexpr int kMaxStdFolds = 8;
     std::vector<int> tree_bucket;
-    std::vector<int> fold_cnt;
-    std::vector<std::array<int, 4>> fold_b_cnt;
+    std::vector<std::vector<int>> fold_cls_cnt;
+    std::vector<std::vector<std::array<int, 4>>> fold_cls_b_cnt;
     if (tree_std_out) {
       tree_bucket.assign(trees.size(), 0);
-      fold_cnt.assign(k_folds, 0);
-      fold_b_cnt.assign(k_folds, std::array<int, 4>{0, 0, 0, 0});
+      fold_cls_cnt.assign(k_folds, std::vector<int>(out_dim, 0));
+      fold_cls_b_cnt.assign(k_folds, std::vector<std::array<int, 4>>(out_dim, std::array<int, 4>{0, 0, 0, 0}));
       for (size_t ti = 0; ti < trees.size(); ++ti) {
-        if (trees[ti].target_col == 0) {
-          int fd = std::clamp(trees[ti].fold_id, 0, k_folds - 1);
-          int b = fold_cnt[fd] % 4;
-          tree_bucket[ti] = b;
-          fold_cnt[fd]++;
-          fold_b_cnt[fd][b]++;
-        }
+        int fd = std::clamp(trees[ti].fold_id, 0, k_folds - 1);
+        int col = std::clamp(trees[ti].target_col, 0, out_dim - 1);
+        int b = fold_cls_cnt[fd][col] % 4;
+        tree_bucket[ti] = b;
+        fold_cls_cnt[fd][col]++;
+        fold_cls_b_cnt[fd][col][b]++;
       }
     }
 
-    constexpr int kEvalTile = 256;
+    const int kEvalTile = (out_dim > 8) ? 64 : 256;
     const int n_tiles = (N + kEvalTile - 1) / kEvalTile;
     const bool use_psi = (q_dim > 0 && psi_mat != nullptr);
     const size_t n_trees = trees.size();
+    const double inv_out_d = 1.0 / static_cast<double>(std::max(1, out_dim));
 
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 1) if (n_tiles >= 2 && N >= 256)
@@ -599,8 +605,8 @@ private:
       int i1 = std::min(N, i0 + kEvalTile);
       int t_len = i1 - i0;
 
-      double psi_tile[kEvalTile][kMaxQ];
-      double u_tile[kEvalTile][kMaxQ];
+      double psi_tile[256][kMaxQ];
+      double u_tile[256][kMaxQ];
       if (use_psi) {
         for (int m = 0; m < q_dim; ++m) {
           const double* pm = psi_mat->col(m).data() + i0;
@@ -613,16 +619,18 @@ private:
         }
       }
       std::vector<double> b_preds;
+      const size_t std_stride_row = static_cast<size_t>(kMaxStdFolds) * static_cast<size_t>(out_dim) * 4ULL;
       if (tree_std_out) {
-        b_preds.assign(static_cast<size_t>(t_len) * kMaxStdFolds * 4, 0.0);
+        b_preds.assign(static_cast<size_t>(t_len) * std_stride_row, 0.0);
       }
 
       for (size_t ti = 0; ti < n_trees; ++ti) {
         const auto& tr = trees[ti];
         double* dst_col = delta_eta_out.col(tr.target_col).data() + i0;
-        const bool want_u = (u_pool_out && q_dim > 0 && tr.target_col == 0);
-        const bool want_std = (tree_std_out && tr.target_col == 0);
+        const bool want_u = (u_pool_out && q_dim > 0);
+        const bool want_std = (tree_std_out != nullptr);
         int fd = want_std ? std::clamp(tr.fold_id, 0, k_folds - 1) : 0;
+        int col = want_std ? std::clamp(tr.target_col, 0, out_dim - 1) : 0;
         int tb = want_std ? tree_bucket[ti] : 0;
 
         for (int ii = 0; ii < t_len; ++ii) {
@@ -631,46 +639,60 @@ private:
           double dval = tr.predict_row(grid, i0 + ii, psi_r, u_r, q_dim);
           dst_col[ii] += dval * val_scale;
           if (want_std && fd < kMaxStdFolds) {
-            b_preds[(static_cast<size_t>(ii) * kMaxStdFolds + fd) * 4 + tb] += dval;
+            b_preds[static_cast<size_t>(ii) * std_stride_row +
+                    (static_cast<size_t>(fd) * static_cast<size_t>(out_dim) + static_cast<size_t>(col)) * 4ULL +
+                    static_cast<size_t>(tb)] += dval;
           }
         }
       }
 
       if (u_pool_out && q_dim > 0) {
+        double u_sc = fold_scale * inv_out_d;
         for (int m = 0; m < q_dim; ++m) {
           double* um = u_pool_out->col(m).data() + i0;
-          for (int ii = 0; ii < t_len; ++ii) um[ii] = u_tile[ii][m] * fold_scale;
+          for (int ii = 0; ii < t_len; ++ii) um[ii] = u_tile[ii][m] * u_sc;
         }
       }
       if (tree_std_out) {
         for (int ii = 0; ii < t_len; ++ii) {
-          double sd_sum = 0.0;
-          int n_sd_folds = 0;
-          const size_t base_bp = static_cast<size_t>(ii) * kMaxStdFolds * 4;
-          for (int fd = 0; fd < k_folds && fd < kMaxStdFolds; ++fd) {
-            if (fold_cnt[fd] < 2) continue;
-            double est[4];
-            int nb = 0;
-            for (int b = 0; b < 4; ++b) {
-              if (fold_b_cnt[fd][b] > 0) {
-                est[nb++] = b_preds[base_bp + static_cast<size_t>(fd) * 4 + b] *
-                            (static_cast<double>(fold_cnt[fd]) / static_cast<double>(fold_b_cnt[fd][b]));
+          double cls_var_sum = 0.0;
+          int n_act_cls = 0;
+          const size_t base_bp = static_cast<size_t>(ii) * std_stride_row;
+          for (int c = 0; c < out_dim; ++c) {
+            double sd_sum = 0.0;
+            int n_sd_folds = 0;
+            for (int fd = 0; fd < k_folds && fd < kMaxStdFolds; ++fd) {
+              if (fold_cls_cnt[fd][c] < 2) continue;
+              double est[4];
+              int nb = 0;
+              const size_t base_fc = base_bp +
+                  (static_cast<size_t>(fd) * static_cast<size_t>(out_dim) + static_cast<size_t>(c)) * 4ULL;
+              for (int b = 0; b < 4; ++b) {
+                if (fold_cls_b_cnt[fd][c][b] > 0) {
+                  est[nb++] = b_preds[base_fc + b] *
+                              (static_cast<double>(fold_cls_cnt[fd][c]) / static_cast<double>(fold_cls_b_cnt[fd][c][b]));
+                }
+              }
+              if (nb >= 2) {
+                double mean_b = 0.0;
+                for (int b = 0; b < nb; ++b) mean_b += est[b];
+                mean_b /= static_cast<double>(nb);
+                double ss = 0.0;
+                for (int b = 0; b < nb; ++b) {
+                  double d = est[b] - mean_b;
+                  ss += d * d;
+                }
+                sd_sum += std::sqrt(ss / static_cast<double>(nb));
+                n_sd_folds++;
               }
             }
-            if (nb >= 2) {
-              double mean_b = 0.0;
-              for (int b = 0; b < nb; ++b) mean_b += est[b];
-              mean_b /= static_cast<double>(nb);
-              double ss = 0.0;
-              for (int b = 0; b < nb; ++b) {
-                double d = est[b] - mean_b;
-                ss += d * d;
-              }
-              sd_sum += std::sqrt(ss / static_cast<double>(nb));
-              n_sd_folds++;
+            if (n_sd_folds > 0) {
+              double sd_c = sd_sum / static_cast<double>(n_sd_folds);
+              cls_var_sum += sd_c * sd_c;
+              n_act_cls++;
             }
           }
-          (*tree_std_out)(i0 + ii) = (n_sd_folds > 0) ? (sd_sum / static_cast<double>(n_sd_folds)) : 0.0;
+          (*tree_std_out)(i0 + ii) = (n_act_cls > 0) ? std::sqrt(cls_var_sum / static_cast<double>(n_act_cls)) : 0.0;
         }
       }
     }
@@ -737,6 +759,9 @@ private:
 
     struct StreamState {
       bool active = true;
+      bool in_cooldown = false;
+      int cooldown_left = 0;
+      double lr_scale = 1.0;
       std::vector<Eigen::MatrixXd> eta_fold;
       Eigen::MatrixXd oob_eta_work;
       double best_loss = 0.0;
@@ -783,11 +808,19 @@ private:
     const int cap_sub = has_row_cap ? std::max(16, cfg.max_subsample_rows) : std::numeric_limits<int>::max();
     std::vector<TreeFitScratch> tree_scratches(static_cast<size_t>(n_streams) * k_folds * out_dim);
 
-    for (int rnd = 0; rnd < cfg.n_rounds; ++rnd) {
+    const int cooldown_cap = cfg.enable_cooldown
+                                 ? ((N >= 250000) ? 20 : std::min(60, std::max(20, cfg.n_rounds / 4)))
+                                 : 0;
+    const int total_max_rnd = cfg.n_rounds + cooldown_cap;
+    for (int rnd = 0; rnd < total_max_rnd; ++rnd) {
       double round_lr_scale = 1.0;
       if (cfg.lr_decay_floor < 0.999 && cfg.n_rounds > 1) {
-        double prog = static_cast<double>(rnd) / static_cast<double>(cfg.n_rounds - 1);
-        round_lr_scale = cfg.lr_decay_floor + (1.0 - cfg.lr_decay_floor) * 0.5 * (1.0 + std::cos(math::kPi * prog));
+        if (rnd >= cfg.n_rounds) {
+          round_lr_scale = cfg.lr_decay_floor;
+        } else {
+          double prog = static_cast<double>(rnd) / static_cast<double>(cfg.n_rounds - 1);
+          round_lr_scale = cfg.lr_decay_floor + (1.0 - cfg.lr_decay_floor) * 0.5 * (1.0 + std::cos(math::kPi * prog));
+        }
       }
       bool any_active = false;
       std::vector<TreeWork> gh_jobs;
@@ -951,13 +984,14 @@ private:
         tree.target_col = c;
 
         std::vector<SplitKnot> raw_knots;
+        double eff_lr_scale = round_lr_scale * S[s].lr_scale;
         if (cfg.oblivious) {
           fit_oblivious_tree(feature_grid, grid, sub_idx, col_cand, gc, hc, psi_s,
-                             eff_max_depth, min_child_cnt, tree, raw_knots, round_lr_scale,
+                             eff_max_depth, min_child_cnt, tree, raw_knots, eff_lr_scale,
                              parallel_within_tree);
         } else {
           fit_adaptive_tree(feature_grid, grid, sub_idx, col_cand, gc, hc, psi_s,
-                            eff_max_depth, eff_max_leaves, min_child_cnt, tree, raw_knots, round_lr_scale,
+                            eff_max_depth, eff_max_leaves, min_child_cnt, tree, raw_knots, eff_lr_scale,
                             parallel_within_tree, &tree_scratches[parallel_within_tree ? 0 : ji]);
         }
         job_knots[ji].reserve(raw_knots.size());
@@ -966,41 +1000,68 @@ private:
         }
       }
 
-      // Phase 2: Score all fitted trees across row chunks (eta + oob_eta only; u_oob deferred)
+      // Phase 2: Score all fitted trees grouped by (s, c) across row chunks (zero false sharing on oob_eta_work)
+      struct SCGroup {
+        int s = 0;
+        int c = 0;
+        std::vector<int> jis;
+      };
+      std::vector<SCGroup> sc_groups;
+      sc_groups.reserve(static_cast<size_t>(n_streams * out_dim));
+      for (int ji = 0; ji < n_jobs; ++ji) {
+        int s = tree_jobs[ji].s;
+        int c = tree_jobs[ji].c;
+        int g_idx = -1;
+        for (int g = 0; g < static_cast<int>(sc_groups.size()); ++g) {
+          if (sc_groups[g].s == s && sc_groups[g].c == c) {
+            g_idx = g;
+            break;
+          }
+        }
+        if (g_idx < 0) {
+          g_idx = static_cast<int>(sc_groups.size());
+          sc_groups.push_back(SCGroup{s, c, {}});
+        }
+        sc_groups[g_idx].jis.push_back(ji);
+      }
       constexpr int kPredChunk = 4096;
       const int n_chunks = std::max(1, (N + kPredChunk - 1) / kPredChunk);
-      const int n_pred_tasks = n_jobs * n_chunks;
+      const int n_groups = static_cast<int>(sc_groups.size());
+      const int n_pred_tasks = n_groups * n_chunks;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 2) if (n_pred_tasks >= 2 && N >= 200)
 #endif
       for (int pt = 0; pt < n_pred_tasks; ++pt) {
-        int ji = pt / n_chunks;
+        int gi = pt / n_chunks;
         int ch = pt % n_chunks;
         int i0 = ch * kPredChunk;
         int i1 = std::min(N, i0 + kPredChunk);
-        int s = tree_jobs[ji].s;
-        int fd = tree_jobs[ji].f;
-        int c = tree_jobs[ji].c;
-        const RegimeTree& tree = job_trees[ji];
-        double* eta_c = S[s].eta_fold[fd].col(c).data();
+        const SCGroup& grp = sc_groups[gi];
+        int s = grp.s;
+        int c = grp.c;
         double* oob_c = S[s].oob_eta_work.col(c).data();
         const double* psi_s = use_psi ? ((s == 1 && !psi_rm_B.empty()) ? psi_rm_B.data() : psi_rm.data()) : nullptr;
 
-        if (psi_s) {
-          for (int i = i0; i < i1; ++i) {
-            const double* psi_r = psi_s + static_cast<size_t>(i) * q_dim;
-            double dval = tree.predict_row(grid, i, psi_r, nullptr, q_dim);
-            eta_c[i] += dval;
-            if (row_fold[i] == fd) {
-              oob_c[i] += dval;
+        for (int ji : grp.jis) {
+          int fd = tree_jobs[ji].f;
+          const RegimeTree& tree = job_trees[ji];
+          double* eta_c = S[s].eta_fold[fd].col(c).data();
+          if (psi_s) {
+            for (int i = i0; i < i1; ++i) {
+              const double* psi_r = psi_s + static_cast<size_t>(i) * q_dim;
+              double dval = tree.predict_row(grid, i, psi_r, nullptr, q_dim);
+              eta_c[i] += dval;
+              if (row_fold[i] == fd) {
+                oob_c[i] += dval;
+              }
             }
-          }
-        } else {
-          for (int i = i0; i < i1; ++i) {
-            double dval = tree.predict_row(grid, i, nullptr, nullptr, 0);
-            eta_c[i] += dval;
-            if (row_fold[i] == fd) {
-              oob_c[i] += dval;
+          } else {
+            for (int i = i0; i < i1; ++i) {
+              double dval = tree.predict_row(grid, i, nullptr, nullptr, 0);
+              eta_c[i] += dval;
+              if (row_fold[i] == fd) {
+                oob_c[i] += dval;
+              }
             }
           }
         }
@@ -1024,7 +1085,7 @@ private:
         if (improved) {
           S[s].best_loss = oob_loss;
           S[s].best_raw_loss = raw_loss;
-          S[s].best_round = rnd + 1;
+          S[s].best_round = static_cast<int>(out_trees_ptrs[s]->size()) / std::max(1, k_folds * out_dim);
           S[s].best_tree_count = out_trees_ptrs[s]->size();
           S[s].best_knot_count = S[s].all_knots.size();
           S[s].best_oob_work = S[s].oob_eta_work;
@@ -1035,7 +1096,7 @@ private:
 
         const char* s_lbl = (s < static_cast<int>(stream_names.size())) ? stream_names[s] : "Residual";
         int cur_rnd = rnd + 1;
-        bool log_now = (cfg.verbose >= 3 && (cur_rnd == 1 || cur_rnd % 10 == 0 || cur_rnd == cfg.n_rounds)) ||
+        bool log_now = (cfg.verbose >= 3 && (cur_rnd == 1 || cur_rnd % 10 == 0 || cur_rnd == total_max_rnd)) ||
                        (cfg.verbose == 2 && (cur_rnd % 25 == 0 || cur_rnd == cfg.n_rounds));
         if (log_now) {
           math::log_line(cfg.log_fn, "      [%s | %s] Round %3d/%d | OOB %s: %.4f (best: %.4f%s)\n",
@@ -1046,12 +1107,73 @@ private:
         int eff_patience = (is_single_refine && S[s].best_round == 0)
                                ? std::min(cfg.patience, 6)
                                : cfg.patience;
-        if (S[s].stale_rounds >= eff_patience) {
-          S[s].active = false;
-          if (cfg.verbose >= 2) {
-            math::log_line(cfg.log_fn, "      [%s | %s] Early stop at round %d (best round=%d, OOB %s=%.4f)\n",
-                           cfg.log_label, s_lbl, cur_rnd, S[s].best_round, metric_lbl,
-                           to_raw_metric(S[s].best_loss));
+        if (!S[s].in_cooldown) {
+          if (S[s].stale_rounds >= eff_patience || (rnd + 1 >= cfg.n_rounds)) {
+            if (cfg.enable_cooldown && S[s].best_round > 0 && cooldown_cap > 0) {
+              const size_t cur_tc = out_trees_ptrs[s]->size();
+              if (S[s].best_tree_count < cur_tc) {
+                constexpr int kRollbackChunk = 4096;
+                const double* psi_rb = use_psi ? ((s == 1 && !psi_rm_B.empty()) ? psi_rm_B.data() : psi_rm.data()) : nullptr;
+                const int n_fc = k_folds * out_dim;
+                const int n_rc = std::max(1, (N + kRollbackChunk - 1) / kRollbackChunk);
+                const int n_sub_tasks = n_fc * n_rc;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 2) if (n_sub_tasks >= 2 && N >= 200)
+#endif
+                for (int st = 0; st < n_sub_tasks; ++st) {
+                  int fc = st / n_rc;
+                  int ch = st % n_rc;
+                  int fd = fc / out_dim;
+                  int c = fc % out_dim;
+                  int i0 = ch * kRollbackChunk;
+                  int i1 = std::min(N, i0 + kRollbackChunk);
+                  double* eta_c = S[s].eta_fold[fd].col(c).data();
+                  for (size_t ti = S[s].best_tree_count; ti < cur_tc; ++ti) {
+                    const RegimeTree& tr = (*out_trees_ptrs[s])[ti];
+                    if (tr.fold_id != fd || tr.target_col != c) continue;
+                    if (psi_rb) {
+                      for (int i = i0; i < i1; ++i) {
+                        eta_c[i] -= tr.predict_row(grid, i, psi_rb + static_cast<size_t>(i) * q_dim, nullptr, q_dim);
+                      }
+                    } else {
+                      for (int i = i0; i < i1; ++i) {
+                        eta_c[i] -= tr.predict_row(grid, i, nullptr, nullptr, 0);
+                      }
+                    }
+                  }
+                }
+              }
+              S[s].oob_eta_work = S[s].best_oob_work;
+              out_trees_ptrs[s]->resize(S[s].best_tree_count);
+              S[s].all_knots.resize(S[s].best_knot_count);
+              S[s].in_cooldown = true;
+              S[s].cooldown_left = cooldown_cap;
+              S[s].lr_scale = 0.35;
+              S[s].stale_rounds = 0;
+              if (cfg.verbose >= 2) {
+                math::log_line(cfg.log_fn,
+                               "      [%s | %s] Plateau at rnd %d -> 0.35x LR cooldown from best_rnd=%d (OOB %s=%.4f)\n",
+                               cfg.log_label, s_lbl, cur_rnd, S[s].best_round, metric_lbl,
+                               to_raw_metric(S[s].best_loss));
+              }
+            } else {
+              S[s].active = false;
+              if (cfg.verbose >= 2) {
+                math::log_line(cfg.log_fn, "      [%s | %s] Early stop at round %d (best round=%d, OOB %s=%.4f)\n",
+                               cfg.log_label, s_lbl, cur_rnd, S[s].best_round, metric_lbl,
+                               to_raw_metric(S[s].best_loss));
+              }
+            }
+          }
+        } else {
+          S[s].cooldown_left--;
+          if (S[s].stale_rounds >= 10 || S[s].cooldown_left <= 0) {
+            S[s].active = false;
+            if (cfg.verbose >= 2) {
+              math::log_line(cfg.log_fn, "      [%s | %s] Cooldown stop at round %d (best round=%d, OOB %s=%.4f)\n",
+                             cfg.log_label, s_lbl, cur_rnd, S[s].best_round, metric_lbl,
+                             to_raw_metric(S[s].best_loss));
+            }
           }
         }
       }
@@ -1103,54 +1225,73 @@ private:
       if (need_u || need_std) {
         std::vector<std::vector<size_t>> fold_trees(k_folds);
         std::vector<int> tree_bucket(tr_vec.size(), 0);
-        std::vector<int> fold_cnt(k_folds, 0);
-        std::vector<std::array<int, 4>> fold_b_cnt(k_folds, std::array<int, 4>{0, 0, 0, 0});
+        std::vector<std::vector<int>> fold_cls_cnt(k_folds, std::vector<int>(out_dim, 0));
+        std::vector<std::vector<std::array<int, 4>>> fold_cls_b_cnt(
+            k_folds, std::vector<std::array<int, 4>>(out_dim, std::array<int, 4>{0, 0, 0, 0}));
         for (size_t ti = 0; ti < tr_vec.size(); ++ti) {
-          if (tr_vec[ti].target_col == 0) {
-            int fd = std::clamp(tr_vec[ti].fold_id, 0, k_folds - 1);
-            int b = fold_cnt[fd] % 4;
-            tree_bucket[ti] = b;
-            fold_cnt[fd]++;
-            fold_b_cnt[fd][b]++;
-            fold_trees[fd].push_back(ti);
-          }
+          int fd = std::clamp(tr_vec[ti].fold_id, 0, k_folds - 1);
+          int col = std::clamp(tr_vec[ti].target_col, 0, out_dim - 1);
+          int b = fold_cls_cnt[fd][col] % 4;
+          tree_bucket[ti] = b;
+          fold_cls_cnt[fd][col]++;
+          fold_cls_b_cnt[fd][col][b]++;
+          fold_trees[fd].push_back(ti);
         }
         const double* psi_s = use_psi ? ((s == 1 && !psi_rm_B.empty()) ? psi_rm_B.data() : psi_rm.data()) : nullptr;
+        const double inv_out_d = 1.0 / static_cast<double>(std::max(1, out_dim));
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 1) if (N >= 256)
+#pragma omp parallel if (N >= 256)
 #endif
-        for (int i = 0; i < N; ++i) {
-          int rf = row_fold[i];
-          const auto& ft = fold_trees[rf];
-          if (ft.empty()) continue;
-          const double* psi_r = psi_s ? (psi_s + static_cast<size_t>(i) * q_dim) : nullptr;
-          double u_acc[kMaxQ] = {0.0};
-          double b_preds[4] = {0.0, 0.0, 0.0, 0.0};
-          for (size_t ti : ft) {
-            double dval = tr_vec[ti].predict_row(grid, i, psi_r, need_u ? u_acc : nullptr, q_dim);
-            if (need_std) b_preds[tree_bucket[ti]] += dval;
-          }
-          if (need_u) {
-            for (int m = 0; m < q_dim; ++m) outs[s].u_oob(i, m) = u_acc[m];
-          }
-          if (need_std && fold_cnt[rf] >= 2) {
-            double est[4];
-            int nb = 0;
-            for (int b = 0; b < 4; ++b) {
-              if (fold_b_cnt[rf][b] > 0) {
-                est[nb++] = b_preds[b] * (static_cast<double>(fold_cnt[rf]) / static_cast<double>(fold_b_cnt[rf][b]));
+        {
+          std::vector<double> b_preds(need_std ? (static_cast<size_t>(out_dim) * 4ULL) : 0ULL, 0.0);
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 1)
+#endif
+          for (int i = 0; i < N; ++i) {
+            int rf = row_fold[i];
+            const auto& ft = fold_trees[rf];
+            if (ft.empty()) continue;
+            const double* psi_r = psi_s ? (psi_s + static_cast<size_t>(i) * q_dim) : nullptr;
+            double u_acc[kMaxQ] = {0.0};
+            if (need_std) std::fill(b_preds.begin(), b_preds.end(), 0.0);
+            for (size_t ti : ft) {
+              double dval = tr_vec[ti].predict_row(grid, i, psi_r, need_u ? u_acc : nullptr, q_dim);
+              if (need_std) {
+                int col = std::clamp(tr_vec[ti].target_col, 0, out_dim - 1);
+                b_preds[static_cast<size_t>(col) * 4ULL + static_cast<size_t>(tree_bucket[ti])] += dval;
               }
             }
-            if (nb >= 2) {
-              double mean_b = 0.0;
-              for (int b = 0; b < nb; ++b) mean_b += est[b];
-              mean_b /= static_cast<double>(nb);
-              double ss = 0.0;
-              for (int b = 0; b < nb; ++b) {
-                double d = est[b] - mean_b;
-                ss += d * d;
+            if (need_u) {
+              for (int m = 0; m < q_dim; ++m) outs[s].u_oob(i, m) = u_acc[m] * inv_out_d;
+            }
+            if (need_std) {
+              double cls_var_sum = 0.0;
+              int n_act_cls = 0;
+              for (int c = 0; c < out_dim; ++c) {
+                if (fold_cls_cnt[rf][c] < 2) continue;
+                double est[4];
+                int nb = 0;
+                const size_t base_c = static_cast<size_t>(c) * 4ULL;
+                for (int b = 0; b < 4; ++b) {
+                  if (fold_cls_b_cnt[rf][c][b] > 0) {
+                    est[nb++] = b_preds[base_c + b] *
+                                (static_cast<double>(fold_cls_cnt[rf][c]) / static_cast<double>(fold_cls_b_cnt[rf][c][b]));
+                  }
+                }
+                if (nb >= 2) {
+                  double mean_b = 0.0;
+                  for (int b = 0; b < nb; ++b) mean_b += est[b];
+                  mean_b /= static_cast<double>(nb);
+                  double ss = 0.0;
+                  for (int b = 0; b < nb; ++b) {
+                    double d = est[b] - mean_b;
+                    ss += d * d;
+                  }
+                  cls_var_sum += ss / static_cast<double>(nb);
+                  n_act_cls++;
+                }
               }
-              outs[s].tree_std(i) = std::sqrt(ss / static_cast<double>(nb));
+              outs[s].tree_std(i) = (n_act_cls > 0) ? std::sqrt(cls_var_sum / static_cast<double>(n_act_cls)) : 0.0;
             }
           }
         }
@@ -1801,9 +1942,9 @@ private:
     }
 
     const double sl_P = parent.G * (parent.G / (parent.H + eff_lam_l));
-    const double gamma_pen = cfg.min_split_t2 * sigma2;
+    const double gamma_pen = ((task == TaskType::Regression) ? cfg.min_split_t2 : (0.55 * cfg.min_split_t2)) * sigma2;
     const double reg_alpha = cfg.regime_alpha;
-    const double dof_floor = 2.0 * sigma2;
+    const double dof_floor = ((task == TaskType::Regression) ? 2.0 : 1.0) * sigma2;
     const int p_count = static_cast<int>(parent.count);
     const double p_G = parent.G;
     const double p_H = parent.H;
@@ -2058,7 +2199,7 @@ private:
     const double h_bar = std::max(1e-4, root_stats.H / std::max(1.0, static_cast<double>(m_rows)));
     const double h_ref = (task == TaskType::Regression)
                              ? h_bar
-                             : std::max(h_bar, root_stats.H2 / std::max(1e-12, root_stats.H));
+                             : std::sqrt(h_bar * std::max(h_bar, root_stats.H2 / std::max(1e-12, root_stats.H)));
     const double sigma2_root = (task == TaskType::Regression)
                                    ? std::max(1e-10, root_stats.g2_over_h / std::max(1.0, static_cast<double>(m_rows)))
                                    : 1.0;
@@ -2420,7 +2561,7 @@ private:
     const double h_bar = std::max(1e-4, root_stats.H / std::max(1.0, static_cast<double>(m_rows)));
     const double h_ref = (task == TaskType::Regression)
                              ? h_bar
-                             : std::max(h_bar, root_stats.H2 / std::max(1e-12, root_stats.H));
+                             : std::sqrt(h_bar * std::max(h_bar, root_stats.H2 / std::max(1e-12, root_stats.H)));
     const double sigma2_root = (task == TaskType::Regression)
                                    ? std::max(1e-10, root_stats.g2_over_h / std::max(1.0, static_cast<double>(m_rows)))
                                    : 1.0;
@@ -2433,7 +2574,7 @@ private:
     layout.build(feature_grid, cols);
     std::vector<AccT> part_scratch;
 
-    int eff_d = std::clamp(max_depth, 1, 5);
+    int eff_d = std::clamp(max_depth, 1, 6);
     std::vector<int> leaf_of(m_rows, 0);
     int n_leaves = 1;
     std::vector<std::vector<AccT>> prev_leaf_hists;
@@ -2453,7 +2594,7 @@ private:
                            cols, layout, rdata, leaf_hists[0], part_scratch, allow_inner_omp);
       } else {
         int prev_leaves = n_leaves >> 1;
-        if (!allow_inner_omp || prev_leaves < 2 || m_rows < 8192) {
+        if (!allow_inner_omp || prev_leaves < 4 || m_rows < 8192) {
           for (int pl = 0; pl < prev_leaves; ++pl) {
             int l_ch = 2 * pl;
             int r_ch = 2 * pl + 1;
@@ -2515,8 +2656,10 @@ private:
 
       struct ObvSplitCand {
         bool valid = false;
+        bool is_cat = false;
         int feature = -1;
         uint8_t thr = 0;
+        uint64_t cat_mask = 0ULL;
         bool miss_left = true;
         double gain = 0.0;
       };
@@ -2571,10 +2714,83 @@ private:
             double total_gain = raw_gain - level_pen;
             if (n_split > 0 && total_gain > cb.gain) {
               cb.valid = true;
+              cb.is_cat = false;
               cb.feature = j;
               cb.thr = static_cast<uint8_t>(b);
+              cb.cat_mask = 0ULL;
               cb.miss_left = miss_left;
               cb.gain = total_gain;
+            }
+          }
+        }
+
+        if (cfg.enable_cat_splits && feature_grid.cols[j].is_discrete && nb >= 3 && nb <= 64) {
+          uint8_t ord[64];
+          int k_act = 0;
+          uint64_t empty_mask = 0ULL;
+          double sum_G_b[64] = {};
+          double sum_H_b[64] = {};
+          int sum_c_b[64] = {};
+          for (int b = 0; b < nb; ++b) {
+            for (int l = 0; l < n_leaves; ++l) {
+              const AccT& acc_lb = leaf_hists[l][layout.col_off[ci] + static_cast<size_t>(b)];
+              sum_G_b[b] += acc_lb.G;
+              sum_H_b[b] += acc_lb.H;
+              sum_c_b[b] += static_cast<int>(acc_lb.count);
+            }
+            if (sum_c_b[b] > 0) ord[k_act++] = static_cast<uint8_t>(b);
+            else empty_mask |= (1ULL << b);
+          }
+          if (k_act >= 3 && m_rows >= std::max(8 * min_cnt, 16 * k_act)) {
+            double key_b[64] = {};
+            for (int p = 0; p < k_act; ++p) {
+              uint8_t bv = ord[p];
+              key_b[bv] = sum_G_b[bv] / (sum_H_b[bv] + lam_l_d + 15.0 * h_bar);
+            }
+            std::sort(ord, ord + k_act, [&](uint8_t a, uint8_t b) {
+              return (key_b[a] != key_b[b]) ? (key_b[a] < key_b[b]) : (a < b);
+            });
+            double cat_pen = (0.8 * static_cast<double>(k_act - 2) +
+                              0.5 * std::log2(static_cast<double>(k_act))) * sigma2_root;
+            for (int dir = 0; dir < max_dir; ++dir) {
+              bool miss_left = (dir == 0);
+              for (int l = 0; l < n_leaves; ++l) {
+                reset_acc(lefts[l], q_dim);
+                if (miss_left) add_acc(lefts[l], leaf_hists[l][col_miss_idx], q_dim);
+              }
+              uint64_t mask = 0ULL;
+              for (int p = 0; p < k_act - 1; ++p) {
+                uint8_t bv = ord[p];
+                mask |= (1ULL << bv);
+                double raw_gain = 0.0;
+                int n_split = 0;
+                for (int l = 0; l < n_leaves; ++l) {
+                  const AccT* col_h = leaf_hists[l].data() + layout.col_off[ci];
+                  if (col_h[bv].count > 0) add_acc(lefts[l], col_h[bv], q_dim);
+                  int r_cnt = static_cast<int>(parents[l].count - lefts[l].count);
+                  double r_H = parents[l].H - lefts[l].H;
+                  if (lefts[l].count < min_cnt || r_cnt < min_cnt ||
+                      lefts[l].H < eff_min_hess || r_H < eff_min_hess) continue;
+                  AccT right;
+                  sub_acc_from(right, parents[l], lefts[l], q_dim);
+                  const double* mu_l = p_mu.data() + static_cast<size_t>(l) * kMaxQ;
+                  double sl = eval_side_score_t(lefts[l], mu_l, lam_l_d, lam_s_d, eff_min_hess, min_cnt);
+                  double sr = eval_side_score_t(right, mu_l, lam_l_d, lam_s_d, eff_min_hess, min_cnt);
+                  raw_gain += (sl + sr - parent_scores[l]);
+                  n_split++;
+                }
+                double level_pen = gamma_pen * (0.65 * static_cast<double>(n_split) + 0.35) + cat_pen;
+                double total_gain = raw_gain - level_pen;
+                if (n_split > 0 && total_gain > cb.gain) {
+                  cb.valid = true;
+                  cb.is_cat = true;
+                  cb.feature = j;
+                  cb.thr = 0;
+                  cb.cat_mask = mask | (miss_left ? empty_mask : 0ULL);
+                  cb.miss_left = miss_left;
+                  cb.gain = total_gain;
+                }
+              }
             }
           }
         }
@@ -2582,6 +2798,8 @@ private:
 
       int best_f = -1;
       uint8_t best_b = 0;
+      uint64_t best_mask = 0ULL;
+      bool best_is_cat = false;
       bool best_ml = true;
       double best_gain = 0.0;
       for (int ci = 0; ci < n_c; ++ci) {
@@ -2589,15 +2807,19 @@ private:
           best_gain = col_best[ci].gain;
           best_f = col_best[ci].feature;
           best_b = col_best[ci].thr;
+          best_mask = col_best[ci].cat_mask;
+          best_is_cat = col_best[ci].is_cat;
           best_ml = col_best[ci].miss_left;
         }
       }
 
       if (best_f < 0) break;
-      out_knots.push_back(SplitKnot{best_f, best_b, 0.0f, best_gain, false});
+      out_knots.push_back(SplitKnot{best_f, best_b, 0.0f, best_gain, best_is_cat});
       tree.obv_feature.push_back(best_f);
       tree.obv_bin_thr.push_back(best_b);
       tree.obv_miss_left.push_back(best_ml);
+      tree.obv_cat_mask.push_back(best_mask);
+      tree.obv_is_cat.push_back(best_is_cat ? 1u : 0u);
 
       const uint8_t* bcol = grid.bin_col(best_f);
 #ifdef _OPENMP
@@ -2605,7 +2827,9 @@ private:
 #endif
       for (int k = 0; k < m_rows; ++k) {
         uint8_t b = bcol[rdata[k].row_idx];
-        bool go_left = (b == kMissingBin) ? best_ml : (b <= best_b);
+        bool go_left = (b == kMissingBin) ? best_ml
+                                          : (best_is_cat ? (b < 64 && (((best_mask >> b) & 1ULL) != 0ULL))
+                                                         : (b <= best_b));
         leaf_of[k] = (leaf_of[k] << 1) | (go_left ? 0 : 1);
       }
       prev_leaf_hists.swap(leaf_hists);
@@ -2647,9 +2871,12 @@ private:
       double du[kMaxQ] = {0.0};
       float mu[kMaxQ] = {0.0f};
       float rad[kMaxQ] = {0.0f};
+      double tiny_pen = (leaf_st.count < min_cnt)
+                            ? (eff_lam_l * static_cast<double>(min_cnt) / static_cast<double>(std::max(1, leaf_st.count)))
+                            : 0.0;
       finalize_leaf_params(final_rows[l].data(), static_cast<int>(final_rows[l].size()), rdata,
-                           leaf_st, root_b_hat, lam_l_leaf, lam_s_leaf, tau0, sigma2_leaf,
-                           round_lr_scale, db, du, mu, rad);
+                           leaf_st, root_b_hat, lam_l_leaf + tiny_pen, lam_s_leaf + 3.0 * tiny_pen,
+                           tau0, sigma2_leaf, round_lr_scale, db, du, mu, rad);
       tree.obv_leaf_b[l] = db;
       for (int m = 0; m < q_dim; ++m) {
         size_t off = static_cast<size_t>(l) * q_dim + m;
@@ -2670,6 +2897,8 @@ private:
     tree.obv_feature.clear();
     tree.obv_bin_thr.clear();
     tree.obv_miss_left.clear();
+    tree.obv_cat_mask.clear();
+    tree.obv_is_cat.clear();
     tree.obv_leaf_mu.clear();
     tree.obv_leaf_rad.clear();
     if (m_rows <= 0) {

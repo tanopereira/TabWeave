@@ -4,12 +4,12 @@
 
 ## How It Works
 
-Each stage trains strictly on out-of-fold predictions from earlier steps so later components fix genuine generalization errors instead of overfitting:
+Each stage trains strictly on out-of-fold predictions from earlier steps over a shared **RLE mode-isolating quantized grid** (`<= 254` bins + missingness bucket, skew-aware `z_soft`, log-odds target encoding, and `nb <= 64` discrete support) so later components fix genuine generalization errors instead of overfitting:
 
-1. **Smooth Baseline (`SmoothBase`)**: Screens linear terms, 1D curves, discrete bins, and 2D feature pairs, then fits a cross-validated Ridge or logistic model.
-2. **Slope-Aware Decision Trees (`SlopeTrees`)**: Grows histogram-boosted trees whose leaves can tilt linearly along key directions, and automatically blends "residual" trees with "direct" trees so noisy baselines are safely down-weighted.
-3. **Residual Neural Network (`ResidualMLP`)**: Trains cross-fitted 2-layer `SiLU` neural ensembles using quantile piecewise-linear bin encodings (`Q-PLE`), periodic embeddings, tree split cut points, and tree context modulation—automatically damping to `0` if trees already captured the signal.
-4. **Final Refinement & Calibration (`FinalBlend` + `TempScale`)**: Finishes with shallow cleanup trees, blends all five components via 5-fold cross-validation, and applies **TS-Refinement** temperature calibration for sharp classification probabilities.
+1. **Smooth Baseline (`SmoothBase`)**: Leakage-safe ARD relevance screening (`eb_gate` damped toward `1.0` when $N / D$ is small), Hermite polynomials, hinges, 2D feature pairs, and an OOF-gated **Multi-Scale Nyström Kernel** (`Matérn-3/2`, coarse `RBF`, top-6 continuous subspace), solved with cross-validated Ridge, converged Binary IRLS, or safeguarded Nesterov Böhning MM.
+2. **Slope-Aware Decision Trees (`SlopeTrees`)**: Grows histogram-boosted trees with **DOF-gated joint 4×4 tilted leaves** ($\Delta b, \Delta u \in \mathbb{R}^4$), Fisher `nb <= 64` categorical subset splits, classification geometric curvature `h_ref`, plateau-triggered **0.35× LR cooldown**, parallel minority-drop bitset subsampling, row-tiled SIMD histograms, and residual vs. direct tree blending.
+3. **Dual-Stream True TabM-mini Neural Trunks (`ResidualMLP` + `DirectTabM`)**: Trains cross-fitted per-fold `SiLU` residual MLPs using Rademacher `R_in` / `R2` pathway adapters (`K = 8` for $N \le 30\text{k}$, `K = 4` above), per-feature `PLE-LR` linear bottlenecks, multi-scale `[sin, cos]` periodic embeddings, retained tree knots, FiLM tree context (`ResidualMLP`), and a FiLM-free `DirectTabM` stream—CV-blended with unified paired-$t$ OOF gating and producing all-class regularized PLS latent coordinates ($\psi_{\text{nn}}$) plus pathway epistemic disagreement ($\sigma_{\text{nn}}$).
+4. **Final Refinement & Calibration (`FinalBlend` + `TempScale`)**: Runs a parallel **CatBoost-style `ObliviousTable`** stream on `SmoothBase` OOB logits alongside latent **`RefineTrees`**, combines all pillars (`Base`, `SlopeTrees`, `ResidualMLP`, `DirectTabM`, `ObliviousTable`, `RefineTrees`, uncertainty gate, bias) via an 8-parameter 5-fold **Box-QP** solver, and applies **TS-Refinement** temperature calibration with chunked (`< 80 MB`) inference.
 
 See [ARCHITECTURE.md](file:///Users/tano/git/XGMLP/ARCHITECTURE.md) for a plain-English walkthrough of the full pipeline.
 
@@ -93,11 +93,11 @@ Evaluated against `XGBoost`, `LightGBM`, `Ranger`, `RealMLP`, and `TabM` across 
 
 | Model | Avg Rank (All 16, Lower = Better) | Secondary Rank (R² / AUC / Acc) | First-Place Wins | Large-Tier Rank (`N >= 4,500`) |
 |---|---:|---:|---:|---:|
-| **TabWeave (`v0.5`)** | **1.44** | **1.62** | **11** | **1.62** |
-| LightGBM | 3.19 | 3.19 | 2 | 2.38 |
-| XGBoost | 3.31 | 3.81 | 1 | 2.88 |
-| TabM | 3.50 | 3.69 | 2 | 3.75 |
-| RealMLP | 4.69 | 4.50 | 0 | 5.00 |
-| Ranger | 4.88 | 4.19 | 0 | 5.38 |
+| **TabWeave (`v0.5`)** | **1.38** | **1.44** | **12** | **1.62** |
+| XGBoost | 3.25 | 3.81 | 1 | 2.75 |
+| LightGBM | 3.31 | 3.19 | 1 | 2.62 |
+| TabM | 3.50 | 3.81 | 2 | 3.62 |
+| RealMLP | 4.62 | 4.50 | 0 | 4.88 |
+| Ranger | 4.94 | 4.25 | 0 | 5.50 |
 
 Full per-dataset scores, ablation progression (`v0.1`–`v0.5`), and wall-clock timings are in [BENCHMARKS.md](file:///Users/tano/git/XGMLP/BENCHMARKS.md).
