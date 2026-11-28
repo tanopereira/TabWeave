@@ -195,11 +195,20 @@ public:
                      tname, total_steps, anchor.p_total, anchor.n_kernel_cols,
                      static_cast<int>(anchor.pairs.size()), mname, s1_m, t_anchor);
     }
+    if (cfg.verbose >= 2) {
+      math::log_line(cfg.log_fn,
+                     "      [SmoothBase] lambda=%.3g | nystrom=%s (blocks=%d, cols=%d) | te=%d, poly=%d, hinges=%d, pairs=%d\n",
+                     anchor.selected_lambda,
+                     (anchor.n_kernel_cols > 0) ? "on" : "off",
+                     static_cast<int>(anchor.nystrom_blocks.size()), anchor.n_kernel_cols,
+                     anchor.disc_te.n_te_cols, anchor.n_poly,
+                     static_cast<int>(anchor.hinges.size()), static_cast<int>(anchor.pairs.size()));
+    }
     if (cfg.stage == AblationStage::Stage1_SmoothBase) {
       calibrate_temperature(n_train, y_train, anchor.train_loo_eta, tname);
       anchor.clear_train_cache();
       is_fitted = true;
-      if (cfg.verbose >= 2) {
+      if (cfg.verbose >= 1) {
         math::log_line(cfg.log_fn,
                        "    [TabWeave Profile (threads=%d)] Total: %.3fs | Grid: %.3fs | SmoothBase: %.3fs\n",
                        active_threads, elapsed_s(t_start, Clock::now()), t_grid, t_anchor);
@@ -330,7 +339,7 @@ public:
       calibrate_temperature(n_train, y_train, w1.train_oob_eta, tname);
       anchor.clear_train_cache();
       is_fitted = true;
-      if (cfg.verbose >= 2) {
+      if (cfg.verbose >= 1) {
         math::log_line(cfg.log_fn,
                        "    [TabWeave Profile (threads=%d)] Total: %.3fs | Grid: %.3fs | SmoothBase: %.3fs | Trees: %.3fs\n",
                        active_threads, elapsed_s(t_start, Clock::now()), t_grid, t_anchor, t_for);
@@ -360,7 +369,7 @@ public:
       calibrate_temperature(n_train, y_train, w1.train_oob_eta, tname);
       anchor.clear_train_cache();
       is_fitted = true;
-      if (cfg.verbose >= 2) {
+      if (cfg.verbose >= 1) {
         math::log_line(cfg.log_fn,
                        "    [TabWeave Profile (threads=%d)] Total: %.3fs | Grid: %.3fs | SmoothBase: %.3fs | Trees: %.3fs\n",
                        active_threads, elapsed_s(t_start, Clock::now()), t_grid, t_anchor, t_for);
@@ -500,11 +509,16 @@ public:
                      dir_res.active_folds, direct_trunk.k_folds, dir_res.avg_best_epoch,
                      s3_dir_blend, trunk.d_in, trunk.H, mname, s4_m, t_trunk);
     }
+    if (cfg.verbose >= 2 && dir_res.active_folds > 0) {
+      math::log_line(cfg.log_fn,
+                     "      [TabM-Dual] DirectTabM paired-t OOF blend gate: w_dir=%.2f (%s)\n",
+                     s3_dir_blend, (s3_dir_blend > 1e-9) ? "accepted" : "rejected");
+    }
     if (cfg.stage == AblationStage::Stage4_ResidualMLP) {
       calibrate_temperature(n_train, y_train, eta_s3_combined, tname);
       anchor.clear_train_cache();
       is_fitted = true;
-      if (cfg.verbose >= 2) {
+      if (cfg.verbose >= 1) {
         math::log_line(cfg.log_fn,
                        "    [TabWeave Profile (threads=%d)] Total: %.3fs | Grid: %.3fs | SmoothBase: %.3fs | Trees: %.3fs | MLP: %.3fs\n",
                        active_threads, elapsed_s(t_start, Clock::now()), t_grid, t_anchor, t_for, t_trunk);
@@ -642,7 +656,7 @@ public:
     is_fitted = true;
 
     double t_total = elapsed_s(t_start, Clock::now());
-    if (cfg.verbose >= 2) {
+    if (cfg.verbose >= 1) {
       math::log_line(cfg.log_fn,
                      "    [TabWeave Profile (threads=%d)] Total: %.3fs | Grid: %.3fs | SmoothBase: %.3fs | Trees: %.3fs | MLP: %.3fs | FinalBlend: %.3fs\n",
                      active_threads, t_total, t_grid, t_anchor, t_for, t_trunk, t_coevo);

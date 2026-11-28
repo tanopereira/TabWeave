@@ -39,7 +39,8 @@ extern "C" {
 
 SEXP r_tabweave_fit_predict(SEXP s_x_train, SEXP s_y_train, SEXP s_x_test,
                             SEXP s_task, SEXP s_stage, SEXP s_num_classes,
-                            SEXP s_n_threads, SEXP s_seed, SEXP s_use_ts) {
+                            SEXP s_n_threads, SEXP s_seed, SEXP s_use_ts,
+                            SEXP s_verbose) {
   if (!isMatrix(s_x_train) || TYPEOF(s_x_train) != REALSXP) {
     error("X_train must be a numeric double matrix.");
   }
@@ -67,6 +68,7 @@ SEXP r_tabweave_fit_predict(SEXP s_x_train, SEXP s_y_train, SEXP s_x_test,
   int n_threads = asInteger(s_n_threads);
   int seed = asInteger(s_seed);
   int use_ts = (s_use_ts != R_NilValue) ? asInteger(s_use_ts) : 1;
+  int verbose_val = (s_verbose != R_NilValue) ? asInteger(s_verbose) : 0;
 
   int out_dim = (task_type == 2) ? (num_classes > 1 ? num_classes : 2) : 1;
 
@@ -78,6 +80,7 @@ SEXP r_tabweave_fit_predict(SEXP s_x_train, SEXP s_y_train, SEXP s_x_test,
     error("tabweave_create failed.");
   }
   tabweave_set_metric(h, use_ts);
+  tabweave_set_verbose(h, verbose_val, (verbose_val > 0) ? r_tabweave_log_cb : nullptr);
   int rc = tabweave_fit(h, REAL(s_x_train), REAL(s_y), n_train, d_cols);
   if (rc == 0) {
     rc = tabweave_predict(h, REAL(s_x_test), n_test, d_cols, REAL(s_out));

@@ -102,15 +102,15 @@ load_tabweave <- function(force_rebuild = FALSE) {
   )
 }
 
-.tabweave_resolve_use_ts <- function(metric = "auto", task_id = 0L) {
+.tabweave_resolve_use_ts <- function(metric = "auto", task_id = 0L, use_ts_refinement = NULL) {
   if (task_id == 0L) return(0L)
+  if (!is.null(use_ts_refinement) && length(use_ts_refinement) >= 1L && !is.na(use_ts_refinement[1L])) {
+    return(if (isTRUE(as.logical(use_ts_refinement[1L]))) 1L else 0L)
+  }
   if (is.function(metric)) return(1L)
   if (is.null(metric) || length(metric) == 0L || is.na(metric[1L])) return(1L)
   m <- tolower(trimws(as.character(metric)[1L]))
-  if (!nzchar(m) || m %in% c("auto", "ts_refinement", "ts-refinement", "eval-ts-refinement", "eval_ts_refinement")) {
-    return(1L)
-  }
-  if (m %in% c("logloss", "mlogloss", "multi_logloss", "binary_logloss", "raw_logloss")) {
+  if (m %in% c("raw_logloss", "raw_mlogloss", "no_ts", "none", "off")) {
     return(0L)
   }
   1L
@@ -287,44 +287,56 @@ tabweave_default_threads <- function() {
   if (!is.finite(v)) as.double(default) else as.double(v)
 }
 
+.tabweave_parse_verbose <- function(val, default = 0L) {
+  if (is.null(val) || length(val) == 0L) return(as.integer(default))
+  v <- val[1L]
+  if (is.na(v)) return(as.integer(default))
+  if (is.logical(v)) return(if (isTRUE(v)) 1L else 0L)
+  if (is.numeric(v) && is.finite(v)) {
+    return(max(0L, min(3L, as.integer(floor(v)))))
+  }
+  as.integer(default)
+}
+
 .tabweave_resolve_verbose <- function(extra = list()) {
-  explicit <- NULL
-  for (pk in c("tabweave_verbose", "nn_verbose")) {
-    if (!is.null(extra[[pk]])) {
-      explicit <- extra[[pk]]
-      break
-    }
+  # 1. Explicit call-level tabweave_verbose always takes top precedence
+  if (!is.null(extra$tabweave_verbose)) {
+    return(.tabweave_parse_verbose(extra$tabweave_verbose, 0L))
   }
-  if (is.null(explicit)) explicit <- getOption("evoFE.tabweave_verbose", NULL)
-  if (is.null(explicit)) explicit <- getOption("evoFE.nn_verbose", NULL)
-  if (!is.null(explicit)) {
-    if (is.logical(explicit)) return(if (isTRUE(explicit)) 1L else 0L)
-    if (is.numeric(explicit) && length(explicit) == 1L && is.finite(explicit)) {
-      return(max(0L, min(3L, as.integer(floor(explicit)))))
-    }
-    return(0L)
-  }
+
+  # 2. Explicit caller silence (e.g. evoFE inner GA/CV/MBO candidate evaluations
+  #    passing verbose = FALSE or 0) must not be overridden by global options
   if (!is.null(extra$verbose)) {
-    v_arg <- extra$verbose
-    if (is.logical(v_arg)) return(if (isTRUE(v_arg)) 1L else 0L)
-    if (is.numeric(v_arg) && length(v_arg) == 1L && is.finite(v_arg)) {
-      return(if (v_arg < 1) 0L else max(1L, min(3L, as.integer(floor(v_arg)))))
+    v_check <- .tabweave_parse_verbose(extra$verbose, 0L)
+    if (v_check == 0L) return(0L)
+  }
+
+  # 3. Learner-specific override options / nn_verbose
+  for (cand in list(
+    getOption("evoFE.tabweave_verbose", NULL),
+    extra$nn_verbose,
+    getOption("evoFE.nn_verbose", NULL)
+  )) {
+    if (!is.null(cand)) {
+      return(.tabweave_parse_verbose(cand, 0L))
     }
-    return(0L)
   }
-  opt_v <- getOption("evoFE.verbose", 0)
-  if (is.logical(opt_v)) return(if (isTRUE(opt_v)) 1L else 0L)
-  if (is.numeric(opt_v) && length(opt_v) == 1L && is.finite(opt_v)) {
-    return(if (opt_v < 1) 0L else max(1L, min(3L, as.integer(floor(opt_v)))))
+
+  # 4. Combine caller verbose with global evoFE.verbose consistently so
+  #    boolean TRUE (e.g. Stage 5 show_msg) preserves numeric evoFE.verbose >= 2
+  opt_level <- .tabweave_parse_verbose(getOption("evoFE.verbose", 0L), 0L)
+  if (!is.null(extra$verbose)) {
+    arg_level <- .tabweave_parse_verbose(extra$verbose, 0L)
+    return(max(arg_level, opt_level))
   }
-  0L
+  opt_level
 }
 
 tabweave_train <- function(X_train, y_train, X_val = NULL,
                            task = c("regression", "binary", "classification", "multiclass"),
                            stage = 5L, num_classes = 1L,
                            n_threads = tabweave_default_threads(), seed = 42L,
-                           verbose = 0L, metric = "auto",
+                           verbose = 0L, metric = "auto", use_ts_refinement = NULL,
                            max_depth = -1L, max_leaves = -1L, n_rounds = -1L,
                            tree_lr = -1.0, lambda_level = -1.0,
                            subsample = -1.0, colsample = -1.0,
@@ -332,7 +344,7 @@ tabweave_train <- function(X_train, y_train, X_val = NULL,
                            min_child_cnt = -1L, enable_regime_gain = -1L, regime_alpha = -1.0) {
   load_tabweave()
   task_id <- .tabweave_task_id(task)
-  use_ts <- .tabweave_resolve_use_ts(metric, task_id)
+  use_ts <- .tabweave_resolve_use_ts(metric, task_id, use_ts_refinement = use_ts_refinement)
   tr_prep <- .tabweave_prepare_x_matrix(X_train)
   X_tr <- tr_prep$mat
   fnames <- colnames(X_tr)
@@ -343,11 +355,7 @@ tabweave_train <- function(X_train, y_train, X_val = NULL,
   nc_use <- if (task_id == 2L) tgt$num_classes else 1L
   n_threads <- suppressWarnings(as.integer(n_threads[1L]))
   if (is.na(n_threads) || n_threads < 1L) n_threads <- 1L
-  verbose_int <- if (is.logical(verbose)) {
-    if (isTRUE(verbose)) 1L else 0L
-  } else {
-    max(0L, min(3L, as.integer(floor(verbose[1L]))))
-  }
+  verbose_int <- .tabweave_parse_verbose(verbose, 0L)
 
   params_vec <- as.double(c(
     .tabweave_opt_num(max_depth, -1.0),
@@ -444,10 +452,11 @@ tabweave_fit_predict <- function(X_train, y_train, X_test,
                                  task = c("regression", "binary", "classification", "multiclass"),
                                  stage = 5L, num_classes = 1L,
                                  n_threads = tabweave_default_threads(), seed = 42L,
-                                 metric = "auto") {
+                                 verbose = 0L, metric = "auto", use_ts_refinement = NULL) {
   load_tabweave()
   task_id <- .tabweave_task_id(task)
-  use_ts <- .tabweave_resolve_use_ts(metric, task_id)
+  use_ts <- .tabweave_resolve_use_ts(metric, task_id, use_ts_refinement = use_ts_refinement)
+  verbose_int <- .tabweave_parse_verbose(verbose, 0L)
 
   tr_prep <- .tabweave_prepare_x_matrix(X_train)
   X_tr <- tr_prep$mat
@@ -461,7 +470,7 @@ tabweave_fit_predict <- function(X_train, y_train, X_test,
   out <- .Call("r_tabweave_fit_predict",
                X_tr, tgt$y_num, X_te,
                as.integer(task_id), as.integer(stage), as.integer(nc_use),
-               th_int, as.integer(seed), as.integer(use_ts))
+               th_int, as.integer(seed), as.integer(use_ts), as.integer(verbose_int))
   if (task_id == 2L) {
     out <- as.matrix(out)
     if (!is.null(tgt$levels_target) && ncol(out) == length(tgt$levels_target)) {
@@ -499,6 +508,7 @@ register_tabweave_evaluator <- function(name = "tabweave", stage = 5L,
         42L
       }
       metric_val <- if (!is.null(extra$metric)) extra$metric else "auto"
+      use_ts_opt <- extra$use_ts_refinement
       verbose_int <- .tabweave_resolve_verbose(extra)
       fit <- tabweave_train(
         X_train = x_train,
@@ -511,6 +521,7 @@ register_tabweave_evaluator <- function(name = "tabweave", stage = 5L,
         seed = seed_val,
         verbose = verbose_int,
         metric = metric_val,
+        use_ts_refinement = use_ts_opt,
         max_depth = .tabweave_opt_num(extra$max_depth, -1.0),
         max_leaves = .tabweave_opt_num(extra$max_leaves, -1.0),
         n_rounds = .tabweave_opt_num(extra$n_rounds, -1.0),
@@ -577,12 +588,12 @@ register_tabweave_evaluator <- function(name = "tabweave", stage = 5L,
     evoFE::make_tunable(
       base_model_name = name,
       param_ranges = list(
-        tree_lr      = list(type = "numeric", lower = 0.02, upper = 0.14, log = TRUE),
-        max_depth    = list(type = "integer", lower = 4L, upper = 10L),
-        max_leaves   = list(type = "integer", lower = 16L, upper = 128L),
-        n_rounds     = list(type = "integer", lower = 150L, upper = 800L),
-        lambda_level = list(type = "numeric", lower = 0.5, upper = 12.0, log = TRUE),
-        subsample    = list(type = "numeric", lower = 0.60, upper = 1.0),
+        tree_lr       = list(type = "numeric", lower = 0.02, upper = 0.14, log = TRUE),
+        max_depth     = list(type = "integer", lower = 4L, upper = 10L),
+        max_leaves    = list(type = "integer", lower = 16L, upper = 128L),
+        n_rounds      = list(type = "integer", lower = 120L, upper = 500L),
+        lambda_level  = list(type = "numeric", lower = 0.5, upper = 12.0, log = TRUE),
+        subsample     = list(type = "numeric", lower = 0.60, upper = 1.0),
         min_child_cnt = list(type = "integer", lower = 2L, upper = 40L),
         regime_alpha  = list(type = "numeric", lower = 0.0, upper = 1.0)
       ),
@@ -591,15 +602,15 @@ register_tabweave_evaluator <- function(name = "tabweave", stage = 5L,
     evoFE::make_tunable(
       base_model_name = name,
       param_ranges = list(
-        tree_lr      = list(type = "numeric", lower = 0.015, upper = 0.15, log = TRUE),
-        max_depth    = list(type = "integer", lower = 3L, upper = 10L),
-        max_leaves   = list(type = "integer", lower = 12L, upper = 128L),
-        n_rounds     = list(type = "integer", lower = 150L, upper = 1000L),
-        lambda_level = list(type = "numeric", lower = 0.5, upper = 12.0, log = TRUE),
-        subsample    = list(type = "numeric", lower = 0.55, upper = 1.0),
-        colsample    = list(type = "numeric", lower = 0.50, upper = 1.0),
-        hidden_dim   = list(type = "discrete", values = c(48L, 64L, 96L, 128L)),
-        trunk_lr     = list(type = "numeric", lower = 1e-3, upper = 1e-2, log = TRUE),
+        tree_lr       = list(type = "numeric", lower = 0.015, upper = 0.15, log = TRUE),
+        max_depth     = list(type = "integer", lower = 3L, upper = 10L),
+        max_leaves    = list(type = "integer", lower = 12L, upper = 128L),
+        n_rounds      = list(type = "integer", lower = 120L, upper = 600L),
+        lambda_level  = list(type = "numeric", lower = 0.5, upper = 12.0, log = TRUE),
+        subsample     = list(type = "numeric", lower = 0.55, upper = 1.0),
+        colsample     = list(type = "numeric", lower = 0.50, upper = 1.0),
+        hidden_dim    = list(type = "discrete", values = c(40L, 64L, 88L, 128L)),
+        trunk_lr      = list(type = "numeric", lower = 2e-3, upper = 2.5e-2, log = TRUE),
         min_child_cnt = list(type = "integer", lower = 2L, upper = 40L),
         regime_alpha  = list(type = "numeric", lower = 0.0, upper = 1.0)
       ),

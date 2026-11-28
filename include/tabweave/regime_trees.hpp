@@ -1096,11 +1096,11 @@ private:
 
         const char* s_lbl = (s < static_cast<int>(stream_names.size())) ? stream_names[s] : "Residual";
         int cur_rnd = rnd + 1;
-        bool log_now = (cfg.verbose >= 3 && (cur_rnd == 1 || cur_rnd % 10 == 0 || cur_rnd == total_max_rnd)) ||
-                       (cfg.verbose == 2 && (cur_rnd % 25 == 0 || cur_rnd == cfg.n_rounds));
+        int disp_max_rnd = S[s].in_cooldown ? total_max_rnd : cfg.n_rounds;
+        bool log_now = (cfg.verbose >= 3 && (cur_rnd == 1 || cur_rnd % 10 == 0 || cur_rnd == disp_max_rnd));
         if (log_now) {
           math::log_line(cfg.log_fn, "      [%s | %s] Round %3d/%d | OOB %s: %.4f (best: %.4f%s)\n",
-                         cfg.log_label, s_lbl, cur_rnd, cfg.n_rounds, metric_lbl,
+                         cfg.log_label, s_lbl, cur_rnd, disp_max_rnd, metric_lbl,
                          to_raw_metric(oob_loss), to_raw_metric(S[s].best_loss), improved ? "*" : "");
         }
         bool is_single_refine = (n_streams == 1 && !dual_stream_active);
