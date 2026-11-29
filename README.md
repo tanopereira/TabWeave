@@ -11,30 +11,56 @@ Each stage trains strictly on out-of-fold predictions from earlier steps over a 
 3. **Dual-Stream True TabM-mini Neural Trunks (`ResidualMLP` + `DirectTabM`)**: Trains cross-fitted per-fold `SiLU` residual MLPs using Rademacher `R_in` / `R2` pathway adapters (`K = 8` for $N \le 30\text{k}$, `K = 4` above), per-feature `PLE-LR` linear bottlenecks, multi-scale `[sin, cos]` periodic embeddings, retained tree knots, FiLM tree context (`ResidualMLP`), and a FiLM-free `DirectTabM` stream—CV-blended with unified paired-$t$ OOF gating and producing all-class regularized PLS latent coordinates ($\psi_{\text{nn}}$) plus pathway epistemic disagreement ($\sigma_{\text{nn}}$).
 4. **Final Refinement & Calibration (`FinalBlend` + `TempScale`)**: Runs a parallel **CatBoost-style `ObliviousTable`** stream on `SmoothBase` OOB logits alongside latent **`RefineTrees`**, combines all pillars (`Base`, `SlopeTrees`, `ResidualMLP`, `DirectTabM`, `ObliviousTable`, `RefineTrees`, uncertainty gate, bias) via an 8-parameter 5-fold **Box-QP** solver, and applies **TS-Refinement** temperature calibration with chunked (`< 80 MB`) inference.
 
-See [ARCHITECTURE.md](file:///Users/tano/git/XGMLP/ARCHITECTURE.md) for a plain-English walkthrough of the full pipeline.
+See [ARCHITECTURE.md](ARCHITECTURE.md) and [HOW_IT_WORKS.md](HOW_IT_WORKS.md) for a walkthrough of the full pipeline.
 
 ---
 
-## Building the C++ Core
+## Installation & Building the C++ Core
 
-Requirements: a C++20 compiler, CMake (`>= 3.16`), Eigen3, and OpenMP (`libomp` on macOS).
+### Prerequisites
+
+- **C++20 compiler** (`clang++`, `g++`, or MSVC)
+- **CMake** (`>= 3.16`)
+- **Eigen3** (`>= 3.3`, **required** — header-only linear algebra library)
+- **OpenMP** (`libomp` on macOS; built into GCC on Linux)
+
+Install prerequisites:
 
 ```bash
-cmake -S /Users/tano/git/XGMLP -B /Users/tano/git/XGMLP/build -DCMAKE_BUILD_TYPE=Release
-cmake --build /Users/tano/git/XGMLP/build -j
+# macOS (Homebrew)
+brew install cmake eigen libomp
+
+# Ubuntu / Debian
+sudo apt-get update && sudo apt-get install -y build-essential cmake libeigen3-dev
+
+# Fedora / RHEL
+sudo dnf install -y gcc-c++ cmake eigen3-devel
+
+# Conda (any platform)
+conda install -c conda-forge cmake eigen compilers
 ```
 
-Pass `-DTABWEAVE_NATIVE_ARCH=OFF` when building portable binaries across different CPUs.
+### Build
+
+```bash
+git clone https://github.com/tanopereira/TabWeave.git
+cd TabWeave
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+```
+
+- If Eigen3 is installed in a custom location, pass `-DEIGEN3_INCLUDE_DIR=/path/to/eigen3` (or set `EIGEN3_INCLUDE_DIR` in your environment).
+- Pass `-DTABWEAVE_NATIVE_ARCH=OFF` when building portable binaries across different CPUs.
 
 This produces:
-- Shared C ABI library: `build/libtabweave.dylib` (or `.so` on Linux)
+- Shared C ABI library: `build/libtabweave.dylib` (macOS), `build/libtabweave.so` (Linux), or `build/tabweave.dll` (Windows)
 - Unit, TS-Refinement, and thread-determinism tests: `build/test_tabweave`
 - CSV benchmark runner: `build/bench_runner`
 
-Run the C++ diagnostic suite via CTest or directly:
+Run the C++ diagnostic suite via CTest:
 
 ```bash
-ctest --test-dir /Users/tano/git/XGMLP/build --output-on-failure
+ctest --test-dir build --output-on-failure
 ```
 
 ---
@@ -43,8 +69,16 @@ ctest --test-dir /Users/tano/git/XGMLP/build --output-on-failure
 
 ### R (Standalone & `evoFE`)
 
+Source `bindings/r/tabweave.R` from your clone of TabWeave. `tabweave.R` automatically detects the TabWeave repository root from the path of the sourced file (regardless of your current working directory) and compiles `bindings/r/tabweave_r.so` on first load.
+
 ```r
-source("/Users/tano/git/XGMLP/bindings/r/tabweave.R")
+source("path/to/TabWeave/bindings/r/tabweave.R")
+
+# Optional: if your workflow loads functions via sys.source()/custom wrappers from another directory,
+# set the repository path explicitly via any of:
+#   tabweave_set_root("path/to/TabWeave")
+#   options(tabweave.root = "path/to/TabWeave")
+#   Sys.setenv(TABWEAVE_ROOT = "path/to/TabWeave")
 
 # Standalone training & prediction (with optional sample weights)
 fit <- tabweave_train(X_train, y_train, X_val = X_test, weights = w_train,
@@ -98,7 +132,7 @@ clf_restored = pickle.loads(pickle.dumps(clf))
 
 ### C / C++
 
-Include [c_api.h](file:///Users/tano/git/XGMLP/include/tabweave/c_api.h) and link against `libtabweave` (`tabweave_create`, `tabweave_fit`, `tabweave_fit_weighted`, `tabweave_predict`, `tabweave_predict_uncertainty`, `tabweave_get_oof`, `tabweave_blend_weights`, `tabweave_serialize`, `tabweave_deserialize`, `tabweave_destroy`), or include [tabweave_model.hpp](file:///Users/tano/git/XGMLP/include/tabweave/tabweave_model.hpp) directly for header-only C++20 usage.
+Include [include/tabweave/c_api.h](include/tabweave/c_api.h) and link against `libtabweave` (`tabweave_create`, `tabweave_fit`, `tabweave_fit_weighted`, `tabweave_predict`, `tabweave_predict_uncertainty`, `tabweave_get_oof`, `tabweave_blend_weights`, `tabweave_serialize`, `tabweave_deserialize`, `tabweave_destroy`), or include [include/tabweave/tabweave_model.hpp](include/tabweave/tabweave_model.hpp) (Eigen3 header paths required) directly for header-only C++20 usage.
 
 ## Production Capabilities
 
@@ -121,4 +155,4 @@ Evaluated against `XGBoost`, `LightGBM`, `Ranger`, `RealMLP`, and `TabM` across 
 | RealMLP | 4.69 | 4.50 | 0 | 5.00 |
 | Ranger | 4.94 | 4.19 | 0 | 5.50 |
 
-Full per-dataset scores, ablation progression (`v0.1`–`v0.5`), and wall-clock timings are in [BENCHMARKS.md](file:///Users/tano/git/XGMLP/BENCHMARKS.md).
+Full per-dataset scores, ablation progression (`v0.1`–`v0.5`), and wall-clock timings are in [BENCHMARKS.md](BENCHMARKS.md).

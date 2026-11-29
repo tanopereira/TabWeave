@@ -5,7 +5,18 @@ suppressPackageStartupMessages({
   library(survival)
 })
 
-prepare_all_datasets <- function(out_dir = "/Users/tano/git/XGMLP/benchmarks/data", seed = 42L) {
+.find_bench_repo_root <- function() {
+  args <- commandArgs(trailingOnly = FALSE)
+  file_arg <- grep("^--file=", args, value = TRUE)
+  if (length(file_arg) >= 1L) {
+    return(normalizePath(file.path(dirname(sub("^--file=", "", file_arg[1L])), ".."), mustWork = FALSE))
+  }
+  if (file.exists("include/tabweave/c_api.h")) return(normalizePath(".", mustWork = FALSE))
+  if (file.exists("../include/tabweave/c_api.h")) return(normalizePath("..", mustWork = FALSE))
+  normalizePath(".", mustWork = FALSE)
+}
+
+prepare_all_datasets <- function(out_dir = file.path(.find_bench_repo_root(), "benchmarks", "data"), seed = 42L) {
   dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
   set.seed(seed)
 
@@ -60,7 +71,8 @@ prepare_all_datasets <- function(out_dir = "/Users/tano/git/XGMLP/benchmarks/dat
     colnames(df) <- paste0("f", seq_len(ncol(X)) - 1L)
     df$target <- as.numeric(y)
     df$fold <- as.integer(folds)
-    csv_path <- file.path(out_dir, paste0(name, ".csv"))
+    csv_file <- paste0(name, ".csv")
+    csv_path <- file.path(out_dir, csv_file)
     write.csv(df, csv_path, row.names = FALSE, na = "NA")
     list(
       name = name,
@@ -70,7 +82,7 @@ prepare_all_datasets <- function(out_dir = "/Users/tano/git/XGMLP/benchmarks/dat
       task = task_type,
       num_classes = num_classes,
       na_rate = mean(is.na(X)),
-      csv_path = csv_path
+      csv_path = file.path("benchmarks", "data", csv_file)
     )
   }
 

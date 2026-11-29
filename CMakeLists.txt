@@ -11,23 +11,40 @@ endif()
 
 option(TABWEAVE_NATIVE_ARCH "Enable native CPU architecture tuning" ON)
 
-# Include Eigen3
-find_package(Eigen3 3.3 QUIET NO_MODULE)
-if(TARGET Eigen3::Eigen)
-  get_target_property(EIGEN3_INCLUDE_DIR Eigen3::Eigen INTERFACE_INCLUDE_DIRECTORIES)
+# Include Eigen3 (required)
+if(NOT EIGEN3_INCLUDE_DIR)
+  find_package(Eigen3 3.3 QUIET NO_MODULE)
+  if(NOT Eigen3_FOUND)
+    find_package(Eigen3 QUIET NO_MODULE)
+  endif()
+  if(TARGET Eigen3::Eigen)
+    get_target_property(EIGEN3_INCLUDE_DIR Eigen3::Eigen INTERFACE_INCLUDE_DIRECTORIES)
+  endif()
 endif()
 if(NOT EIGEN3_INCLUDE_DIR)
   find_path(EIGEN3_INCLUDE_DIR Eigen/Core
     HINTS
+      $ENV{EIGEN3_INCLUDE_DIR}
+      $ENV{CONDA_PREFIX}/include/eigen3
+      $ENV{CONDA_PREFIX}/Library/include/eigen3
       /opt/homebrew/opt/eigen/include/eigen3
       /usr/local/opt/eigen/include/eigen3
       /opt/homebrew/include/eigen3
       /usr/local/include/eigen3
+      /opt/local/include/eigen3
       /usr/include/eigen3
   )
 endif()
 if(NOT EIGEN3_INCLUDE_DIR)
-  message(FATAL_ERROR "Eigen3 headers not found")
+  message(FATAL_ERROR
+    "Eigen3 headers (Eigen/Core) not found.\n"
+    "Install Eigen3 before building TabWeave:\n"
+    "  macOS (Homebrew): brew install eigen\n"
+    "  Ubuntu / Debian:  sudo apt-get install libeigen3-dev\n"
+    "  Fedora / RHEL:    sudo dnf install eigen3-devel\n"
+    "  Conda:            conda install -c conda-forge eigen\n"
+    "Or pass -DEIGEN3_INCLUDE_DIR=/path/to/eigen3 to cmake."
+  )
 endif()
 
 # Optimization & safety flags (preserve assertions/debug symbols in Debug builds)

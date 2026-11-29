@@ -1,23 +1,133 @@
 .tabweave_env <- new.env(parent = emptyenv())
 
-.get_tabweave_dir <- function() {
-  if (!is.null(.tabweave_env$root_dir)) return(.tabweave_env$root_dir)
-  env_root <- Sys.getenv("TABWEAVE_ROOT", unset = "")
-  candidates <- c(
-    if (nzchar(env_root)) env_root else NULL,
-    normalizePath(".", mustWork = FALSE),
-    "/Users/tano/git/XGMLP"
-  )
-  for (p in candidates) {
-    if (file.exists(file.path(p, "include", "tabweave", "c_api.h"))) {
-      .tabweave_env$root_dir <- normalizePath(p, mustWork = FALSE)
-      return(.tabweave_env$root_dir)
+.is_tabweave_root <- function(path) {
+  if (is.null(path) || !is.character(path) || length(path) != 1L || is.na(path) || !nzchar(path)) {
+    return(FALSE)
+  }
+  file.exists(file.path(path, "include", "tabweave", "c_api.h"))
+}
+
+.walk_up_for_tabweave_root <- function(start_path, max_up = 4L) {
+  if (is.null(start_path) || !is.character(start_path) || length(start_path) != 1L || is.na(start_path) || !nzchar(start_path)) {
+    return(NULL)
+  }
+  cur <- normalizePath(start_path, mustWork = FALSE)
+  if (!dir.exists(cur)) {
+    cur <- dirname(cur)
+  }
+  for (step in seq.int(0L, max_up)) {
+    if (.is_tabweave_root(cur)) {
+      return(normalizePath(cur, mustWork = TRUE))
+    }
+    parent <- dirname(cur)
+    if (identical(parent, cur) || !nzchar(parent)) break
+    cur <- parent
+  }
+  NULL
+}
+
+.detect_tabweave_sourced_root <- function() {
+  nf <- sys.nframe()
+  if (nf >= 1L) {
+    for (i in seq(nf, 1L, by = -1L)) {
+      fr <- sys.frame(i)
+      for (sym in c("ofile", "file")) {
+        if (exists(sym, envir = fr, inherits = FALSE)) {
+          val <- get(sym, envir = fr, inherits = FALSE)
+          if (is.character(val) && length(val) >= 1L && !is.na(val[1L]) && nzchar(val[1L])) {
+            found <- .walk_up_for_tabweave_root(val[1L], max_up = 4L)
+            if (!is.null(found)) return(found)
+          }
+        }
+      }
     }
   }
-  stop("Cannot locate TabWeave root directory.")
+  src_dir <- tryCatch(utils::getSrcDirectory(.detect_tabweave_sourced_root), error = function(e) "")
+  if (is.character(src_dir) && length(src_dir) >= 1L && nzchar(src_dir[1L])) {
+    found <- .walk_up_for_tabweave_root(src_dir[1L], max_up = 4L)
+    if (!is.null(found)) return(found)
+  }
+  args <- commandArgs(trailingOnly = FALSE)
+  file_arg <- grep("^--file=", args, value = TRUE)
+  if (length(file_arg) >= 1L) {
+    found <- .walk_up_for_tabweave_root(sub("^--file=", "", file_arg[1L]), max_up = 4L)
+    if (!is.null(found)) return(found)
+  }
+  NULL
+}
+
+.tabweave_env$sourced_root <- .detect_tabweave_sourced_root()
+
+tabweave_set_root <- function(path) {
+  found <- .walk_up_for_tabweave_root(path, max_up = 3L)
+  if (is.null(found)) {
+    stop(sprintf("Invalid TabWeave root '%s': could not find include/tabweave/c_api.h.", as.character(path)[1L]))
+  }
+  .tabweave_env$root_dir <- found
+  .tabweave_env$loaded <- FALSE
+  invisible(found)
+}
+
+.get_tabweave_dir <- function(root_dir = NULL) {
+  if (!is.null(root_dir)) {
+    found <- .walk_up_for_tabweave_root(root_dir, max_up = 3L)
+    if (is.null(found)) {
+      stop(sprintf("Invalid root_dir '%s': could not find include/tabweave/c_api.h.", as.character(root_dir)[1L]))
+    }
+    .tabweave_env$root_dir <- found
+    return(found)
+  }
+
+  env_root <- Sys.getenv("TABWEAVE_ROOT", unset = "")
+  if (nzchar(env_root)) {
+    found <- .walk_up_for_tabweave_root(env_root, max_up = 3L)
+    if (is.null(found)) {
+      stop(sprintf("TABWEAVE_ROOT='%s' does not point to a valid TabWeave repository (missing include/tabweave/c_api.h).", env_root))
+    }
+    .tabweave_env$root_dir <- found
+    return(found)
+  }
+
+  opt_root <- getOption("tabweave.root", NULL)
+  if (!is.null(opt_root) && is.character(opt_root) && length(opt_root) >= 1L && nzchar(opt_root[1L])) {
+    found <- .walk_up_for_tabweave_root(opt_root[1L], max_up = 3L)
+    if (is.null(found)) {
+      stop(sprintf("options(tabweave.root = '%s') does not point to a valid TabWeave repository (missing include/tabweave/c_api.h).", opt_root[1L]))
+    }
+    .tabweave_env$root_dir <- found
+    return(found)
+  }
+
+  if (!is.null(.tabweave_env$root_dir) && .is_tabweave_root(.tabweave_env$root_dir)) {
+    return(.tabweave_env$root_dir)
+  }
+
+  if (!is.null(.tabweave_env$sourced_root) && .is_tabweave_root(.tabweave_env$sourced_root)) {
+    .tabweave_env$root_dir <- .tabweave_env$sourced_root
+    return(.tabweave_env$root_dir)
+  }
+
+  cwd_found <- .walk_up_for_tabweave_root(".", max_up = 4L)
+  if (!is.null(cwd_found)) {
+    .tabweave_env$root_dir <- cwd_found
+    return(cwd_found)
+  }
+
+  stop(
+    "Cannot locate TabWeave root directory (looking for include/tabweave/c_api.h).\n",
+    "Fix by doing one of:\n",
+    "  1. source('path/to/TabWeave/bindings/r/tabweave.R') directly so the path is auto-detected,\n",
+    "  2. tabweave_set_root('path/to/TabWeave'),\n",
+    "  3. options(tabweave.root = 'path/to/TabWeave'), or\n",
+    "  4. Sys.setenv(TABWEAVE_ROOT = 'path/to/TabWeave')."
+  )
 }
 
 .find_tabweave_lib <- function(root) {
+  env_lib <- Sys.getenv("TABWEAVE_LIB_PATH", unset = "")
+  if (nzchar(env_lib) && file.exists(env_lib)) {
+    return(normalizePath(env_lib, mustWork = TRUE))
+  }
   bdir <- file.path(root, "build")
   candidates <- c(
     file.path(bdir, "libtabweave.dylib"),
@@ -31,7 +141,10 @@
   candidates[1L]
 }
 
-load_tabweave <- function(force_rebuild = FALSE) {
+load_tabweave <- function(force_rebuild = FALSE, root_dir = NULL) {
+  if (!is.null(root_dir)) {
+    tabweave_set_root(root_dir)
+  }
   root <- .get_tabweave_dir()
   r_dir <- file.path(root, "bindings", "r")
   src_cpp <- file.path(r_dir, "tabweave_r.cpp")
@@ -40,7 +153,12 @@ load_tabweave <- function(force_rebuild = FALSE) {
   dylib_path <- .find_tabweave_lib(root)
 
   if (!file.exists(dylib_path)) {
-    stop("Shared library not found in ", file.path(root, "build"), ". Run CMake build first.")
+    stop(
+      "Shared library not found in ", file.path(root, "build"), ".\n",
+      "Build the C++ core first:\n",
+      "  cmake -S ", shQuote(root), " -B ", shQuote(file.path(root, "build")), " -DCMAKE_BUILD_TYPE=Release\n",
+      "  cmake --build ", shQuote(file.path(root, "build")), " -j"
+    )
   }
 
   symbols_ok <- is.loaded("r_tabweave_fit_predict") &&

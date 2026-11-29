@@ -339,7 +339,7 @@ $$\max_{i} \big|\hat{y}_{1\text{-thread}}(x_i) - \hat{y}_{8\text{-thread}}(x_i)\
 
 ### 9.1 16-Dataset 5-Fold Cross-Validation Suite
 
-All methods are evaluated on identical stratified (classification) or quantile-stratified (regression) 5-fold splits across 16 public/synthetic benchmarks spanning $N \in [208, 58\,000]$ and $D \in [8, 69]$ (full tables in [BENCHMARKS.md](file:///Users/tano/git/XGMLP/BENCHMARKS.md)).
+All methods are evaluated on identical stratified (classification) or quantile-stratified (regression) 5-fold splits across 16 public/synthetic benchmarks spanning $N \in [208, 58\,000]$ and $D \in [8, 69]$ (full tables in [BENCHMARKS.md](BENCHMARKS.md)).
 
 #### Aggregate Rank Summary (Head-to-Head Final Models; Lower Rank = Better)
 
@@ -408,10 +408,10 @@ Measured on Apple Silicon (12 OpenMP threads, single fit + test prediction):
 ---
 
 ### Implementation Reference
-- Quantized grid & OOF target encoding: [quantized_grid.hpp](file:///Users/tano/git/XGMLP/include/tabweave/quantized_grid.hpp)
-- Stage 1 `SmoothBase` & Nyström kernels: [spectral_anchor.hpp](file:///Users/tano/git/XGMLP/include/tabweave/spectral_anchor.hpp)
-- Stage 2 `SlopeTrees` & Stage 4 `ObliviousTable`: [regime_trees.hpp](file:///Users/tano/git/XGMLP/include/tabweave/regime_trees.hpp)
-- Stage 3 Dual-Stream TabM-mini (`ResidualMLP` & `DirectTabM`): [modulated_trunk.hpp](file:///Users/tano/git/XGMLP/include/tabweave/modulated_trunk.hpp)
-- Orchestrator, `RefineTrees`, `FinalBlend` & chunked inference: [tabweave_model.hpp](file:///Users/tano/git/XGMLP/include/tabweave/tabweave_model.hpp)
-- Math primitives, Box-QP & `TS-Refinement`: [math_primitives.hpp](file:///Users/tano/git/XGMLP/include/tabweave/math_primitives.hpp)
-- Full 16-dataset benchmark tables: [BENCHMARKS.md](file:///Users/tano/git/XGMLP/BENCHMARKS.md)
+- Quantized grid & OOF target encoding: [quantized_grid.hpp](include/tabweave/quantized_grid.hpp)
+- Stage 1 `SmoothBase` & Nyström kernels: [spectral_anchor.hpp](include/tabweave/spectral_anchor.hpp)
+- Stage 2 `SlopeTrees` & Stage 4 `ObliviousTable`: [regime_trees.hpp](include/tabweave/regime_trees.hpp)
+- Stage 3 Dual-Stream TabM-mini (`ResidualMLP` & `DirectTabM`): [modulated_trunk.hpp](include/tabweave/modulated_trunk.hpp)
+- Orchestrator, `RefineTrees`, `FinalBlend` & chunked inference: [tabweave_model.hpp](include/tabweave/tabweave_model.hpp)
+- Math primitives, Box-QP & `TS-Refinement`: [math_primitives.hpp](include/tabweave/math_primitives.hpp)
+- Full 16-dataset benchmark tables: [BENCHMARKS.md](BENCHMARKS.md)

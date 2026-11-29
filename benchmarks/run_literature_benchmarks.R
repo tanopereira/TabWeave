@@ -5,7 +5,23 @@ suppressPackageStartupMessages({
   library(ranger)
 })
 
-source("/Users/tano/git/XGMLP/bindings/r/tabweave.R")
+.find_repo_root <- function() {
+  args <- commandArgs(trailingOnly = FALSE)
+  file_arg <- grep("^--file=", args, value = TRUE)
+  if (length(file_arg) >= 1L) {
+    cand <- normalizePath(file.path(dirname(sub("^--file=", "", file_arg[1L])), ".."), mustWork = FALSE)
+    if (file.exists(file.path(cand, "bindings", "r", "tabweave.R"))) return(cand)
+  }
+  for (cand in c(".", "..", Sys.getenv("TABWEAVE_ROOT", unset = ""))) {
+    if (nzchar(cand) && file.exists(file.path(cand, "bindings", "r", "tabweave.R"))) {
+      return(normalizePath(cand, mustWork = TRUE))
+    }
+  }
+  stop("Cannot locate TabWeave repository root for benchmarks.")
+}
+
+.BENCH_REPO_ROOT <- .find_repo_root()
+source(file.path(.BENCH_REPO_ROOT, "bindings", "r", "tabweave.R"))
 
 calc_rmse <- function(y, p) sqrt(mean((y - p)^2))
 calc_r2 <- function(y, p) {
@@ -262,7 +278,8 @@ run_tabm_fold <- function(X_tr, y_tr, X_te, task_id, num_classes, seed = 42L) {
 
 run_benchmarks <- function(tier_filter = NULL, only_tabweave_cls = FALSE, only_tabweave = FALSE) {
   load_tabweave()
-  manifest <- fread("/Users/tano/git/XGMLP/benchmarks/data/manifest.csv")
+  repo_root <- .get_tabweave_dir()
+  manifest <- fread(file.path(repo_root, "benchmarks", "data", "manifest.csv"))
   if (!is.null(tier_filter) && nzchar(tier_filter)) {
     manifest <- manifest[tier == tier_filter]
   }
@@ -283,6 +300,9 @@ run_benchmarks <- function(tier_filter = NULL, only_tabweave_cls = FALSE, only_t
     if (isTRUE(only_tabweave_cls) && task_id == 0L) next
     num_classes <- as.integer(manifest$num_classes[row_i])
     csv_path <- manifest$csv_path[row_i]
+    if (!file.exists(csv_path)) {
+      csv_path <- file.path(repo_root, csv_path)
+    }
 
     dt <- fread(csv_path, na.strings = c("NA", "NaN", ""))
     feat_cols <- setdiff(names(dt), c("target", "fold"))
@@ -371,7 +391,7 @@ run_benchmarks <- function(tier_filter = NULL, only_tabweave_cls = FALSE, only_t
   }
 
   new_df <- rbindlist(all_results)
-  csv_out <- "/Users/tano/git/XGMLP/benchmarks/results_5fold.csv"
+  csv_out <- file.path(repo_root, "benchmarks", "results_5fold.csv")
   if ((isTRUE(only_tabweave_cls) || isTRUE(only_tabweave)) && file.exists(csv_out)) {
     old_df <- fread(csv_out)
     old_df[, model := sub("^XGMLP_v0\\.", "TabWeave_v0.", model)]
@@ -533,7 +553,7 @@ write_benchmarks_md <- function(res_df) {
     lines <- c(lines, paste0("| ", ds, " | ", nv, " | ", dv, " | ", paste(vals, collapse = " | "), " |"))
   }
 
-  writeLines(lines, "/Users/tano/git/XGMLP/BENCHMARKS.md")
+  writeLines(lines, file.path(.get_tabweave_dir(), "BENCHMARKS.md"))
 }
 
 if (sys.nframe() == 0L) {
