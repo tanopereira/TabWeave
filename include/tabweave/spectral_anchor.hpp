@@ -80,6 +80,7 @@ public:
   // Solved ridge / IRLS weights (p_total x out_dim)
   Eigen::MatrixXd W_anchor;
   double selected_lambda = 1.0;
+  double selected_lam_rel = 0.0;
 
   // Latent projection psi(X) = Phi_nl_and_raw * P_psi (standardized)
   bool use_anchor_in_latent = true;
@@ -381,6 +382,7 @@ public:
     out_dim = (task == TaskType::Multiclass) ? std::max(2, num_classes) : 1;
     sigma_bw = 1.0;
     selected_lambda = 0.0;
+    selected_lam_rel = 0.0;
     y_mean = 0.0;
     y_std = 1.0;
     int N = grid.n_rows;
@@ -480,6 +482,7 @@ public:
       auto lean_mean = std::move(phi_mean);
       auto lean_inv = std::move(phi_inv_std);
       double lean_lam = selected_lambda;
+      double lean_lam_rel = selected_lam_rel;
 
       // 4b. Full multi-scale Nystrom basis
       nystrom_blocks = std::move(saved_blocks);
@@ -500,6 +503,7 @@ public:
         phi_mean = std::move(lean_mean);
         phi_inv_std = std::move(lean_inv);
         selected_lambda = lean_lam;
+        selected_lam_rel = lean_lam_rel;
       }
     } else {
       solve_gcv_newton_streaming(grid, TE_cached, y_work, use_ts_refinement, &shared_fold, k_cv_anchor);
@@ -1470,6 +1474,7 @@ private:
             best_oof_loss = loss;
             best_w_bar = W_prior.col(0) + alpha * w_diff;
             best_oof_eta = cand;
+            selected_lam_rel = lam_rel_grid[li];
             selected_lambda = lam_rel_grid[li] * static_cast<double>(N);
           }
         }
@@ -2050,6 +2055,7 @@ private:
               best_oof_ll = ll;
               best_w_bar = W_prior.col(0) + alpha * w_diff;
               best_oof_eta = cand;
+              selected_lam_rel = lam_rel_grid[li];
               selected_lambda = lam_rel_grid[li] * static_cast<double>(N) * 0.25;
               improved_lam = true;
             }
@@ -2081,6 +2087,7 @@ private:
               best_oof_ll = ll_ts;
               best_w_bar = W_prior.col(0) + beta_opt * w_diff;
               best_oof_eta = cand_ts;
+              selected_lam_rel = lam_rel_grid[li];
               selected_lambda = lam_rel_grid[li] * static_cast<double>(N) * 0.25;
               improved_lam = true;
             }
@@ -2377,6 +2384,7 @@ private:
               best_oof_ll = ll;
               best_W_bar = W_prior + alpha * W_diff;
               best_oof_eta = cand;
+              selected_lam_rel = lam_rel_grid[li];
               selected_lambda = lam_rel_grid[li] * static_cast<double>(N) * alpha_b;
               improved_lam = true;
             }
@@ -2395,6 +2403,7 @@ private:
               best_oof_ll = ll_ts;
               best_W_bar = beta_use * W_bar;
               best_oof_eta = cand_ts;
+              selected_lam_rel = lam_rel_grid[li];
               selected_lambda = lam_rel_grid[li] * static_cast<double>(N) * alpha_b;
               improved_lam = true;
             }
