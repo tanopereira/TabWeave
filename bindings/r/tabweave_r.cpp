@@ -1,6 +1,8 @@
 #include <R.h>
 #include <Rinternals.h>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include "tabweave/c_api.h"
 
 namespace {
@@ -97,25 +99,30 @@ SEXP r_tabweave_fit_predict(SEXP s_x_train, SEXP s_y_train, SEXP s_x_test,
 SEXP r_tabweave_train(SEXP s_x_train, SEXP s_y_train, SEXP s_x_val,
                       SEXP s_task, SEXP s_stage, SEXP s_num_classes,
                       SEXP s_n_threads, SEXP s_seed, SEXP s_params,
-                      SEXP s_verbose, SEXP s_use_ts) {
+                      SEXP s_verbose, SEXP s_use_ts, SEXP s_weights) {
   if (!isMatrix(s_x_train) || TYPEOF(s_x_train) != REALSXP) {
     error("X_train must be a numeric double matrix.");
   }
   SEXP s_y = PROTECT(coerceVector(s_y_train, REALSXP));
+  SEXP s_w = PROTECT((s_weights != R_NilValue) ? coerceVector(s_weights, REALSXP) : R_NilValue);
 
   int n_train = nrows(s_x_train);
   int d_cols = ncols(s_x_train);
   if (LENGTH(s_y) != n_train) {
-    UNPROTECT(1);
+    UNPROTECT(2);
     error("y_train length (%d) does not match nrow(X_train) (%d).", LENGTH(s_y), n_train);
+  }
+  if (s_w != R_NilValue && LENGTH(s_w) != n_train) {
+    UNPROTECT(2);
+    error("weights length (%d) does not match nrow(X_train) (%d).", LENGTH(s_w), n_train);
   }
   if (s_x_val != R_NilValue) {
     if (!isMatrix(s_x_val) || TYPEOF(s_x_val) != REALSXP) {
-      UNPROTECT(1);
+      UNPROTECT(2);
       error("X_val must be a numeric double matrix when provided.");
     }
     if (ncols(s_x_val) != d_cols) {
-      UNPROTECT(1);
+      UNPROTECT(2);
       error("X_val column count (%d) does not match X_train (%d).", ncols(s_x_val), d_cols);
     }
   }
@@ -162,7 +169,7 @@ SEXP r_tabweave_train(SEXP s_x_train, SEXP s_y_train, SEXP s_x_val,
 
   tabweave_handle h = tabweave_create(task_type, stage, num_classes, n_threads, seed);
   if (!h) {
-    UNPROTECT(1);
+    UNPROTECT(2);
     error("tabweave_create failed.");
   }
 
@@ -177,10 +184,11 @@ SEXP r_tabweave_train(SEXP s_x_train, SEXP s_y_train, SEXP s_x_val,
   tabweave_set_metric(h, use_ts);
   tabweave_set_verbose(h, verbose_val, (verbose_val > 0) ? r_tabweave_log_cb : nullptr);
 
-  int rc_fit = tabweave_fit(h, REAL(s_x_train), REAL(s_y), n_train, d_cols);
+  const double* w_ptr = (s_w != R_NilValue) ? REAL(s_w) : nullptr;
+  int rc_fit = tabweave_fit_weighted(h, REAL(s_x_train), REAL(s_y), w_ptr, n_train, d_cols);
   if (rc_fit != 0) {
-    UNPROTECT(2);
-    error("tabweave_fit failed with error code %d.", rc_fit);
+    UNPROTECT(3);
+    error("tabweave_fit_weighted failed with error code %d.", rc_fit);
   }
 
   int out_dim = tabweave_out_dim(h);
@@ -190,19 +198,51 @@ SEXP r_tabweave_train(SEXP s_x_train, SEXP s_y_train, SEXP s_x_val,
   SEXP s_imp = PROTECT(allocVector(REALSXP, d_cols));
   int rc_imp = tabweave_importances(h, REAL(s_imp), d_cols);
   if (rc_imp != 0) {
-    UNPROTECT(3);
+    UNPROTECT(4);
     error("tabweave_importances failed with error code %d.", rc_imp);
+  }
+
+  SEXP s_oof;
+  int n_oof = tabweave_n_train(h);
+  if (n_oof == n_train) {
+    s_oof = PROTECT((out_dim == 1) ? allocVector(REALSXP, n_train) : allocMatrix(REALSXP, n_train, out_dim));
+    int rc_oof = tabweave_get_oof(h, REAL(s_oof), n_train, out_dim);
+    if (rc_oof != 0) {
+      UNPROTECT(5);
+      error("tabweave_get_oof failed with error code %d.", rc_oof);
+    }
+  } else {
+    s_oof = PROTECT(R_NilValue);
+  }
+
+  SEXP s_bw = PROTECT(allocVector(REALSXP, 8));
+  int rc_bw = tabweave_blend_weights(h, REAL(s_bw));
+  if (rc_bw != 0) {
+    UNPROTECT(6);
+    error("tabweave_blend_weights failed with error code %d.", rc_bw);
+  }
+  {
+    SEXP s_bw_names = PROTECT(allocVector(STRSXP, 8));
+    static const char* kBwNames[8] = {
+      "SmoothBase", "SlopeTrees", "ResidualMLP", "DirectTabM",
+      "ObliviousTable", "RefineTrees", "UncertaintyGate", "Bias"
+    };
+    for (int i = 0; i < 8; ++i) {
+      SET_STRING_ELT(s_bw_names, i, mkChar(kBwNames[i]));
+    }
+    setAttrib(s_bw, R_NamesSymbol, s_bw_names);
+    UNPROTECT(1);
   }
 
   SEXP s_preds;
   if (s_x_val != R_NilValue) {
-    s_preds = make_preds_sexp(h, s_x_val, d_cols, out_dim, 3);
+    s_preds = make_preds_sexp(h, s_x_val, d_cols, out_dim, 6);
   } else {
     s_preds = PROTECT(R_NilValue);
   }
 
-  SEXP s_res = PROTECT(allocVector(VECSXP, 7));
-  SEXP s_names = PROTECT(allocVector(STRSXP, 7));
+  SEXP s_res = PROTECT(allocVector(VECSXP, 9));
+  SEXP s_names = PROTECT(allocVector(STRSXP, 9));
   SET_STRING_ELT(s_names, 0, mkChar("handle"));
   SET_STRING_ELT(s_names, 1, mkChar("predictions"));
   SET_STRING_ELT(s_names, 2, mkChar("importances"));
@@ -210,6 +250,8 @@ SEXP r_tabweave_train(SEXP s_x_train, SEXP s_y_train, SEXP s_x_val,
   SET_STRING_ELT(s_names, 4, mkChar("out_dim"));
   SET_STRING_ELT(s_names, 5, mkChar("task_type"));
   SET_STRING_ELT(s_names, 6, mkChar("temp_scale"));
+  SET_STRING_ELT(s_names, 7, mkChar("oof_predictions"));
+  SET_STRING_ELT(s_names, 8, mkChar("blend_weights"));
   setAttrib(s_res, R_NamesSymbol, s_names);
 
   SET_VECTOR_ELT(s_res, 0, s_ptr);
@@ -219,8 +261,10 @@ SEXP r_tabweave_train(SEXP s_x_train, SEXP s_y_train, SEXP s_x_val,
   SET_VECTOR_ELT(s_res, 4, ScalarInteger(out_dim));
   SET_VECTOR_ELT(s_res, 5, ScalarInteger(task_type));
   SET_VECTOR_ELT(s_res, 6, ScalarReal(temp_scale));
+  SET_VECTOR_ELT(s_res, 7, s_oof);
+  SET_VECTOR_ELT(s_res, 8, s_bw);
 
-  UNPROTECT(6);
+  UNPROTECT(9);
   return s_res;
 }
 
@@ -253,6 +297,103 @@ SEXP r_tabweave_predict(SEXP s_handle, SEXP s_x_test, SEXP s_d_cols, SEXP s_out_
   SEXP s_preds = make_preds_sexp(h, s_x_test, d_cols, out_dim, 0);
   UNPROTECT(1);
   return s_preds;
+}
+
+SEXP r_tabweave_predict_uncertainty(SEXP s_handle, SEXP s_x_test, SEXP s_d_cols,
+                                    SEXP s_out_dim, SEXP s_n_threads) {
+  (void)s_out_dim;
+  if (TYPEOF(s_handle) != EXTPTRSXP || R_ExternalPtrTag(s_handle) != install("tabweave_handle")) {
+    error("Invalid TabWeave handle (expected tabweave_handle external pointer).");
+  }
+  tabweave_handle h = R_ExternalPtrAddr(s_handle);
+  if (!h) {
+    error("TabWeave model handle has already been freed or is NULL.");
+  }
+  if (!isMatrix(s_x_test) || TYPEOF(s_x_test) != REALSXP) {
+    error("X_test must be a numeric double matrix.");
+  }
+
+  int d_cols = asInteger(s_d_cols);
+  int out_dim = tabweave_out_dim(h);
+  if (out_dim <= 0) {
+    error("TabWeave model handle is not fitted or has invalid output dimension.");
+  }
+  int n_threads = (s_n_threads != R_NilValue) ? asInteger(s_n_threads) : 0;
+  if (ncols(s_x_test) != d_cols) {
+    error("X_test column count (%d) does not match model (%d).", ncols(s_x_test), d_cols);
+  }
+  if (n_threads > 0) {
+    tabweave_set_threads(h, n_threads);
+  }
+
+  int n_rows = nrows(s_x_test);
+  SEXP s_preds = PROTECT((out_dim == 1) ? allocVector(REALSXP, n_rows) : allocMatrix(REALSXP, n_rows, out_dim));
+  SEXP s_tstd = PROTECT(allocVector(REALSXP, n_rows));
+  SEXP s_nstd = PROTECT(allocVector(REALSXP, n_rows));
+
+  int rc = tabweave_predict_uncertainty(h, REAL(s_x_test), n_rows, d_cols,
+                                        REAL(s_preds), REAL(s_tstd), REAL(s_nstd));
+  if (rc != 0) {
+    UNPROTECT(3);
+    error("tabweave_predict_uncertainty failed with error code %d.", rc);
+  }
+
+  SEXP s_res = PROTECT(allocVector(VECSXP, 3));
+  SEXP s_names = PROTECT(allocVector(STRSXP, 3));
+  SET_STRING_ELT(s_names, 0, mkChar("predictions"));
+  SET_STRING_ELT(s_names, 1, mkChar("tree_std"));
+  SET_STRING_ELT(s_names, 2, mkChar("nn_std"));
+  setAttrib(s_res, R_NamesSymbol, s_names);
+
+  SET_VECTOR_ELT(s_res, 0, s_preds);
+  SET_VECTOR_ELT(s_res, 1, s_tstd);
+  SET_VECTOR_ELT(s_res, 2, s_nstd);
+
+  UNPROTECT(5);
+  return s_res;
+}
+
+SEXP r_tabweave_is_null_ptr(SEXP s_handle) {
+  if (TYPEOF(s_handle) != EXTPTRSXP || R_ExternalPtrTag(s_handle) != install("tabweave_handle")) {
+    return ScalarLogical(TRUE);
+  }
+  return ScalarLogical(R_ExternalPtrAddr(s_handle) == nullptr ? TRUE : FALSE);
+}
+
+SEXP r_tabweave_serialize(SEXP s_handle) {
+  if (TYPEOF(s_handle) != EXTPTRSXP || R_ExternalPtrTag(s_handle) != install("tabweave_handle")) {
+    error("Invalid TabWeave handle (expected tabweave_handle external pointer).");
+  }
+  tabweave_handle h = R_ExternalPtrAddr(s_handle);
+  if (!h) {
+    error("TabWeave model handle has already been freed or is NULL.");
+  }
+  uint8_t* buf = nullptr;
+  size_t len = 0;
+  int rc = tabweave_serialize(h, &buf, &len);
+  if (rc != 0 || !buf || len == 0) {
+    if (buf) tabweave_free_buffer(buf);
+    error("tabweave_serialize failed with error code %d.", rc);
+  }
+  SEXP s_raw = PROTECT(allocVector(RAWSXP, static_cast<R_xlen_t>(len)));
+  std::memcpy(RAW(s_raw), buf, len);
+  tabweave_free_buffer(buf);
+  UNPROTECT(1);
+  return s_raw;
+}
+
+SEXP r_tabweave_deserialize(SEXP s_raw) {
+  if (TYPEOF(s_raw) != RAWSXP || XLENGTH(s_raw) < 16) {
+    error("Serialized TabWeave blob must be a non-empty raw vector (>= 16 bytes).");
+  }
+  tabweave_handle h = tabweave_deserialize(RAW(s_raw), static_cast<size_t>(XLENGTH(s_raw)));
+  if (!h) {
+    error("tabweave_deserialize failed (corrupt or incompatible serialized model).");
+  }
+  SEXP s_ptr = PROTECT(R_MakeExternalPtr(h, install("tabweave_handle"), R_NilValue));
+  R_RegisterCFinalizerEx(s_ptr, r_tabweave_finalizer, TRUE);
+  UNPROTECT(1);
+  return s_ptr;
 }
 
 SEXP r_tabweave_destroy(SEXP s_handle) {

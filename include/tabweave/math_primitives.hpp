@@ -600,7 +600,8 @@ inline void solve_box_qp(int d, const double* H_colmajor, const double* g,
 inline void compute_gradients_hessians(TaskType task, int n, int out_dim,
                                        const double* eta, const double* y,
                                        double* g, double* h,
-                                       double huber_delta = 0.0) {
+                                       double huber_delta = 0.0,
+                                       const double* sample_weight = nullptr) {
   if (n <= 0 || out_dim <= 0) return;
   if (task == TaskType::Regression) {
     if (huber_delta > 0.0) {
@@ -608,28 +609,38 @@ inline void compute_gradients_hessians(TaskType task, int n, int out_dim,
       for (int i = 0; i < n; ++i) {
         double r = eta[i] - y[i];
         double s = r * inv_d;
-        if (std::isnan(r)) { g[i] = 0.0; h[i] = 1e-4; continue; }
+        if (std::isnan(r)) { g[i] = 0.0; h[i] = sample_weight ? (sample_weight[i] * 1e-4) : 1e-4; continue; }
+        double gv, hv;
         if (std::isinf(r) || std::abs(s) > 1e8) {
-          g[i] = std::copysign(huber_delta, r);
-          h[i] = 1e-4;
+          gv = std::copysign(huber_delta, r);
+          hv = 1e-4;
         } else {
           double denom = std::sqrt(1.0 + s * s);
-          g[i] = r / denom;
-          h[i] = std::max(1e-4, 1.0 / (denom * denom * denom));
+          gv = r / denom;
+          hv = std::max(1e-4, 1.0 / (denom * denom * denom));
         }
+        if (sample_weight) {
+          double wi = sample_weight[i];
+          gv *= wi;
+          hv *= wi;
+        }
+        g[i] = gv;
+        h[i] = hv;
       }
     } else {
       for (int i = 0; i < n; ++i) {
-        g[i] = eta[i] - y[i];
-        h[i] = 1.0;
+        double wi = sample_weight ? sample_weight[i] : 1.0;
+        g[i] = wi * (eta[i] - y[i]);
+        h[i] = wi;
       }
     }
   } else if (task == TaskType::Binary) {
     for (int i = 0; i < n; ++i) {
       double e = std::clamp(eta[i], -30.0, 30.0);
       double p = 1.0 / (1.0 + std::exp(-e));
-      g[i] = p - y[i];
-      h[i] = std::max(1e-6, p * (1.0 - p));
+      double wi = sample_weight ? sample_weight[i] : 1.0;
+      g[i] = wi * (p - y[i]);
+      h[i] = wi * std::max(1e-6, p * (1.0 - p));
     }
   } else {
     if (out_dim < 2) return;
@@ -648,11 +659,12 @@ inline void compute_gradients_hessians(TaskType task, int n, int out_dim,
       }
       double inv_sum = (sum_exp > 0.0) ? (1.0 / sum_exp) : (1.0 / out_dim);
       int cls = std::clamp(static_cast<int>(std::llround(y[i])), 0, out_dim - 1);
+      double wi = sample_weight ? sample_weight[i] : 1.0;
       for (int c = 0; c < out_dim; ++c) {
         size_t idx = static_cast<size_t>(c) * n + i;
         double p = g[idx] * inv_sum;
-        g[idx] = p - ((c == cls) ? 1.0 : 0.0);
-        h[idx] = std::max(1e-6, p * (1.0 - p));
+        g[idx] = wi * (p - ((c == cls) ? 1.0 : 0.0));
+        h[idx] = wi * std::max(1e-6, p * (1.0 - p));
       }
     }
   }
@@ -665,7 +677,8 @@ inline void compute_gradients_hessians_indexed_range(TaskType task, int n, int o
                                                      int li0, int li1,
                                                      const double* eta, const double* y,
                                                      double* g_sub, double* h_sub,
-                                                     double huber_delta = 0.0) {
+                                                     double huber_delta = 0.0,
+                                                     const double* sample_weight = nullptr) {
   const int m = static_cast<int>(rows.size());
   li0 = std::max(0, li0);
   li1 = std::min(m, li1);
@@ -678,15 +691,23 @@ inline void compute_gradients_hessians_indexed_range(TaskType task, int n, int o
         int i = rows[li];
         double r = eta[i] - y[i];
         double s = r * inv_d;
-        if (std::isnan(r)) { g_sub[li] = 0.0; h_sub[li] = 1e-4; continue; }
+        double wi = sample_weight ? sample_weight[i] : 1.0;
+        if (std::isnan(r)) { g_sub[li] = 0.0; h_sub[li] = wi * 1e-4; continue; }
         if (std::isinf(r) || std::abs(s) > 1e8) {
-          g_sub[li] = std::copysign(huber_delta, r);
-          h_sub[li] = 1e-4;
+          g_sub[li] = wi * std::copysign(huber_delta, r);
+          h_sub[li] = wi * 1e-4;
         } else {
           double denom = std::sqrt(1.0 + s * s);
-          g_sub[li] = r / denom;
-          h_sub[li] = std::max(1e-4, 1.0 / (denom * denom * denom));
+          g_sub[li] = wi * (r / denom);
+          h_sub[li] = wi * std::max(1e-4, 1.0 / (denom * denom * denom));
         }
+      }
+    } else if (sample_weight) {
+      for (int li = li0; li < li1; ++li) {
+        int i = rows[li];
+        double wi = sample_weight[i];
+        g_sub[li] = wi * (eta[i] - y[i]);
+        h_sub[li] = wi;
       }
     } else {
       for (int li = li0; li < li1; ++li) {
@@ -704,12 +725,23 @@ inline void compute_gradients_hessians_indexed_range(TaskType task, int n, int o
         buf[k] = -std::clamp(eta[i], -30.0, 30.0);
       }
       vexp_f64(cnt, buf, buf);
-      for (int k = 0; k < cnt; ++k) {
-        int li = st + k;
-        int i = rows[li];
-        double p = 1.0 / (1.0 + buf[k]);
-        g_sub[li] = p - y[i];
-        h_sub[li] = std::max(1e-6, p * (1.0 - p));
+      if (sample_weight) {
+        for (int k = 0; k < cnt; ++k) {
+          int li = st + k;
+          int i = rows[li];
+          double p = 1.0 / (1.0 + buf[k]);
+          double wi = sample_weight[i];
+          g_sub[li] = wi * (p - y[i]);
+          h_sub[li] = wi * std::max(1e-6, p * (1.0 - p));
+        }
+      } else {
+        for (int k = 0; k < cnt; ++k) {
+          int li = st + k;
+          int i = rows[li];
+          double p = 1.0 / (1.0 + buf[k]);
+          g_sub[li] = p - y[i];
+          h_sub[li] = std::max(1e-6, p * (1.0 - p));
+        }
       }
     }
   } else {
@@ -740,11 +772,21 @@ inline void compute_gradients_hessians_indexed_range(TaskType task, int n, int o
           for (int c = 0; c < out_dim; ++c) sum_exp += row_b[c];
           double inv_sum = (sum_exp > 0.0) ? (1.0 / sum_exp) : (1.0 / out_dim);
           int cls = std::clamp(static_cast<int>(std::llround(y[i])), 0, out_dim - 1);
-          for (int c = 0; c < out_dim; ++c) {
-            size_t idx_out = static_cast<size_t>(c) * m + li;
-            double p = row_b[c] * inv_sum;
-            g_sub[idx_out] = p - ((c == cls) ? 1.0 : 0.0);
-            h_sub[idx_out] = std::max(1e-6, p * (1.0 - p));
+          if (sample_weight) {
+            double wi = sample_weight[i];
+            for (int c = 0; c < out_dim; ++c) {
+              size_t idx_out = static_cast<size_t>(c) * m + li;
+              double p = row_b[c] * inv_sum;
+              g_sub[idx_out] = wi * (p - ((c == cls) ? 1.0 : 0.0));
+              h_sub[idx_out] = wi * std::max(1e-6, p * (1.0 - p));
+            }
+          } else {
+            for (int c = 0; c < out_dim; ++c) {
+              size_t idx_out = static_cast<size_t>(c) * m + li;
+              double p = row_b[c] * inv_sum;
+              g_sub[idx_out] = p - ((c == cls) ? 1.0 : 0.0);
+              h_sub[idx_out] = std::max(1e-6, p * (1.0 - p));
+            }
           }
         }
       } else {
@@ -765,11 +807,21 @@ inline void compute_gradients_hessians_indexed_range(TaskType task, int n, int o
           }
           double inv_sum = (sum_exp > 0.0) ? (1.0 / sum_exp) : (1.0 / out_dim);
           int cls = std::clamp(static_cast<int>(std::llround(y[i])), 0, out_dim - 1);
-          for (int c = 0; c < out_dim; ++c) {
-            size_t idx_out = static_cast<size_t>(c) * m + li;
-            double p = g_sub[idx_out] * inv_sum;
-            g_sub[idx_out] = p - ((c == cls) ? 1.0 : 0.0);
-            h_sub[idx_out] = std::max(1e-6, p * (1.0 - p));
+          if (sample_weight) {
+            double wi = sample_weight[i];
+            for (int c = 0; c < out_dim; ++c) {
+              size_t idx_out = static_cast<size_t>(c) * m + li;
+              double p = g_sub[idx_out] * inv_sum;
+              g_sub[idx_out] = wi * (p - ((c == cls) ? 1.0 : 0.0));
+              h_sub[idx_out] = wi * std::max(1e-6, p * (1.0 - p));
+            }
+          } else {
+            for (int c = 0; c < out_dim; ++c) {
+              size_t idx_out = static_cast<size_t>(c) * m + li;
+              double p = g_sub[idx_out] * inv_sum;
+              g_sub[idx_out] = p - ((c == cls) ? 1.0 : 0.0);
+              h_sub[idx_out] = std::max(1e-6, p * (1.0 - p));
+            }
           }
         }
       }
@@ -782,10 +834,11 @@ inline void compute_gradients_hessians_indexed(TaskType task, int n, int out_dim
                                                const std::vector<int>& rows,
                                                const double* eta, const double* y,
                                                double* g_sub, double* h_sub,
-                                               double huber_delta = 0.0) {
+                                               double huber_delta = 0.0,
+                                               const double* sample_weight = nullptr) {
   compute_gradients_hessians_indexed_range(task, n, out_dim, rows, 0,
                                            static_cast<int>(rows.size()),
-                                           eta, y, g_sub, h_sub, huber_delta);
+                                           eta, y, g_sub, h_sub, huber_delta, sample_weight);
 }
 
 // Convert column-major raw logits eta(n, out_dim) to predictions (probabilities for cls/multiclass)
@@ -928,7 +981,8 @@ inline bool can_parallel_loss_blocks(int n_blocks) noexcept {
 }
 
 inline double compute_task_loss_from_eta(TaskType task, int n, int out_dim,
-                                         const double* eta, const double* y) {
+                                         const double* eta, const double* y,
+                                         const double* sample_weight = nullptr) {
   if (n <= 0) return 0.0;
   constexpr int kLossBlock = 4096;
   const bool use_blocked = (n >= 16384);
@@ -936,60 +990,162 @@ inline double compute_task_loss_from_eta(TaskType task, int n, int out_dim,
   const bool par = use_blocked && can_parallel_loss_blocks(n_blocks);
 
   if (task == TaskType::Regression) {
-    auto eval_block = [&](int i0, int i1) noexcept -> double {
+    if (!sample_weight) {
+      auto eval_block = [&](int i0, int i1) noexcept -> double {
+        double sse = 0.0;
+        for (int i = i0; i < i1; ++i) {
+          double d = eta[i] - y[i];
+          sse += d * d;
+        }
+        return sse;
+      };
       double sse = 0.0;
-      for (int i = i0; i < i1; ++i) {
-        double d = eta[i] - y[i];
-        sse += d * d;
+      if (use_blocked) {
+        std::vector<double> blk(n_blocks, 0.0);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 4) if (par)
+#endif
+        for (int b = 0; b < n_blocks; ++b) {
+          int i0 = b * kLossBlock;
+          blk[b] = eval_block(i0, std::min(n, i0 + kLossBlock));
+        }
+        for (int b = 0; b < n_blocks; ++b) sse += blk[b];
+      } else {
+        sse = eval_block(0, n);
       }
+      return 0.5 * sse / static_cast<double>(n);
+    }
+    auto eval_block_w = [&](int i0, int i1, double& out_w) noexcept -> double {
+      double sse = 0.0, sw = 0.0;
+      for (int i = i0; i < i1; ++i) {
+        double wi = sample_weight[i];
+        double d = eta[i] - y[i];
+        sse += wi * d * d;
+        sw += wi;
+      }
+      out_w = sw;
       return sse;
     };
-    double sse = 0.0;
+    double sse = 0.0, sum_w = 0.0;
     if (use_blocked) {
-      std::vector<double> blk(n_blocks, 0.0);
+      std::vector<double> blk(n_blocks, 0.0), blk_w(n_blocks, 0.0);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 4) if (par)
 #endif
       for (int b = 0; b < n_blocks; ++b) {
         int i0 = b * kLossBlock;
-        blk[b] = eval_block(i0, std::min(n, i0 + kLossBlock));
+        blk[b] = eval_block_w(i0, std::min(n, i0 + kLossBlock), blk_w[b]);
       }
-      for (int b = 0; b < n_blocks; ++b) sse += blk[b];
+      for (int b = 0; b < n_blocks; ++b) {
+        sse += blk[b];
+        sum_w += blk_w[b];
+      }
     } else {
-      sse = eval_block(0, n);
+      sse = eval_block_w(0, n, sum_w);
     }
-    return 0.5 * sse / static_cast<double>(n);
+    return 0.5 * sse / std::max(1e-12, sum_w);
   } else if (task == TaskType::Binary) {
-    auto eval_block = [&](int i0, int i1) noexcept -> double {
+    if (!sample_weight) {
+      auto eval_block = [&](int i0, int i1) noexcept -> double {
+        double ll = 0.0;
+        for (int i = i0; i < i1; ++i) {
+          double e = std::clamp(eta[i], -34.0, 34.0);
+          double p = 1.0 / (1.0 + std::exp(-e));
+          p = std::clamp(p, 1e-15, 1.0 - 1e-15);
+          double yi = (y[i] > 0.5) ? 1.0 : 0.0;
+          ll -= (yi * std::log(p) + (1.0 - yi) * std::log(1.0 - p));
+        }
+        return ll;
+      };
       double ll = 0.0;
+      if (use_blocked) {
+        std::vector<double> blk(n_blocks, 0.0);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 4) if (par)
+#endif
+        for (int b = 0; b < n_blocks; ++b) {
+          int i0 = b * kLossBlock;
+          blk[b] = eval_block(i0, std::min(n, i0 + kLossBlock));
+        }
+        for (int b = 0; b < n_blocks; ++b) ll += blk[b];
+      } else {
+        ll = eval_block(0, n);
+      }
+      return ll / static_cast<double>(n);
+    }
+    auto eval_block_w = [&](int i0, int i1, double& out_w) noexcept -> double {
+      double ll = 0.0, sw = 0.0;
       for (int i = i0; i < i1; ++i) {
+        double wi = sample_weight[i];
         double e = std::clamp(eta[i], -34.0, 34.0);
         double p = 1.0 / (1.0 + std::exp(-e));
         p = std::clamp(p, 1e-15, 1.0 - 1e-15);
         double yi = (y[i] > 0.5) ? 1.0 : 0.0;
-        ll -= (yi * std::log(p) + (1.0 - yi) * std::log(1.0 - p));
+        ll -= wi * (yi * std::log(p) + (1.0 - yi) * std::log(1.0 - p));
+        sw += wi;
       }
+      out_w = sw;
       return ll;
     };
-    double ll = 0.0;
+    double ll = 0.0, sum_w = 0.0;
     if (use_blocked) {
-      std::vector<double> blk(n_blocks, 0.0);
+      std::vector<double> blk(n_blocks, 0.0), blk_w(n_blocks, 0.0);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 4) if (par)
 #endif
       for (int b = 0; b < n_blocks; ++b) {
         int i0 = b * kLossBlock;
-        blk[b] = eval_block(i0, std::min(n, i0 + kLossBlock));
+        blk[b] = eval_block_w(i0, std::min(n, i0 + kLossBlock), blk_w[b]);
       }
-      for (int b = 0; b < n_blocks; ++b) ll += blk[b];
+      for (int b = 0; b < n_blocks; ++b) {
+        ll += blk[b];
+        sum_w += blk_w[b];
+      }
     } else {
-      ll = eval_block(0, n);
+      ll = eval_block_w(0, n, sum_w);
     }
-    return ll / static_cast<double>(n);
+    return ll / std::max(1e-12, sum_w);
   } else {
-    auto eval_block = [&](int i0, int i1) noexcept -> double {
+    if (!sample_weight) {
+      auto eval_block = [&](int i0, int i1) noexcept -> double {
+        double ll = 0.0;
+        for (int i = i0; i < i1; ++i) {
+          double max_e = eta[i];
+          for (int c = 1; c < out_dim; ++c) {
+            double ec = eta[static_cast<size_t>(c) * n + i];
+            if (ec > max_e) max_e = ec;
+          }
+          double sum_exp = 0.0;
+          for (int c = 0; c < out_dim; ++c) {
+            double d = std::clamp(eta[static_cast<size_t>(c) * n + i] - max_e, -60.0, 0.0);
+            sum_exp += std::exp(d);
+          }
+          int cls = std::clamp(static_cast<int>(std::llround(y[i])), 0, out_dim - 1);
+          double log_p = std::clamp(eta[static_cast<size_t>(cls) * n + i] - max_e, -60.0, 0.0) - std::log(std::max(1e-30, sum_exp));
+          ll -= log_p;
+        }
+        return ll;
+      };
       double ll = 0.0;
+      if (use_blocked) {
+        std::vector<double> blk(n_blocks, 0.0);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 4) if (par)
+#endif
+        for (int b = 0; b < n_blocks; ++b) {
+          int i0 = b * kLossBlock;
+          blk[b] = eval_block(i0, std::min(n, i0 + kLossBlock));
+        }
+        for (int b = 0; b < n_blocks; ++b) ll += blk[b];
+      } else {
+        ll = eval_block(0, n);
+      }
+      return ll / static_cast<double>(n);
+    }
+    auto eval_block_w = [&](int i0, int i1, double& out_w) noexcept -> double {
+      double ll = 0.0, sw = 0.0;
       for (int i = i0; i < i1; ++i) {
+        double wi = sample_weight[i];
         double max_e = eta[i];
         for (int c = 1; c < out_dim; ++c) {
           double ec = eta[static_cast<size_t>(c) * n + i];
@@ -1002,25 +1158,30 @@ inline double compute_task_loss_from_eta(TaskType task, int n, int out_dim,
         }
         int cls = std::clamp(static_cast<int>(std::llround(y[i])), 0, out_dim - 1);
         double log_p = std::clamp(eta[static_cast<size_t>(cls) * n + i] - max_e, -60.0, 0.0) - std::log(std::max(1e-30, sum_exp));
-        ll -= log_p;
+        ll -= wi * log_p;
+        sw += wi;
       }
+      out_w = sw;
       return ll;
     };
-    double ll = 0.0;
+    double ll = 0.0, sum_w = 0.0;
     if (use_blocked) {
-      std::vector<double> blk(n_blocks, 0.0);
+      std::vector<double> blk(n_blocks, 0.0), blk_w(n_blocks, 0.0);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 4) if (par)
 #endif
       for (int b = 0; b < n_blocks; ++b) {
         int i0 = b * kLossBlock;
-        blk[b] = eval_block(i0, std::min(n, i0 + kLossBlock));
+        blk[b] = eval_block_w(i0, std::min(n, i0 + kLossBlock), blk_w[b]);
       }
-      for (int b = 0; b < n_blocks; ++b) ll += blk[b];
+      for (int b = 0; b < n_blocks; ++b) {
+        ll += blk[b];
+        sum_w += blk_w[b];
+      }
     } else {
-      ll = eval_block(0, n);
+      ll = eval_block_w(0, n, sum_w);
     }
-    return ll / static_cast<double>(n);
+    return ll / std::max(1e-12, sum_w);
   }
 }
 
@@ -1075,6 +1236,10 @@ struct TSRefContext {
   bool use_blocked = false;
   int n_blocks = 1;
   bool has_degenerate = false;
+  bool has_weights = false;
+  const double* weight_ptr = nullptr;
+  std::vector<double> sw;
+  double sum_sw = 0.0;
 
   // Binary cached data
   double w1 = 0.0, w0 = 0.0;
@@ -1089,14 +1254,21 @@ struct TSRefContext {
   // Block reduction buffers
   std::vector<double> blk_wz, blk_raw, blk_g, blk_h, blk_ll;
 
-  void init(TaskType t, int n_in, int out_d, const double* y, double alpha_in = 1.0) {
+  void init(TaskType t, int n_in, int out_d, const double* y, double alpha_in = 1.0,
+            const double* sample_weight = nullptr) {
     initialized = false;
     task = t;
     n = n_in;
     out_dim = (t == TaskType::Multiclass) ? std::max(2, out_d) : 1;
     alpha = alpha_in;
     has_degenerate = false;
-    if (n <= 0 || t == TaskType::Regression || y == nullptr) return;
+    has_weights = (sample_weight != nullptr);
+    weight_ptr = sample_weight;
+    sum_sw = static_cast<double>(std::max(0, n));
+    if (n <= 0 || t == TaskType::Regression || y == nullptr) {
+      sw.clear();
+      return;
+    }
 
     const int C = out_dim;
     kLossBlock = (C > 1 && n < 16384) ? 1024 : 4096;
@@ -1110,89 +1282,148 @@ struct TSRefContext {
     blk_h.resize(n_blocks);
     blk_ll.resize(n_blocks);
 
+    if (has_weights) {
+      sw.assign(sample_weight, sample_weight + n);
+      sum_sw = 0.0;
+      for (int i = 0; i < n; ++i) sum_sw += sw[i];
+      if (sum_sw <= 1e-12) {
+        has_degenerate = true;
+        initialized = true;
+        return;
+      }
+    } else {
+      sw.clear();
+    }
+
     if (t == TaskType::Binary) {
       y_bin.resize(n);
-      int N1 = 0;
-      if (use_blocked) {
-        std::vector<int> blk_n1(n_blocks, 0);
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 4) if (par)
-#endif
-        for (int b = 0; b < n_blocks; ++b) {
-          int i0 = b * kLossBlock;
-          int i1 = std::min(n, i0 + kLossBlock);
-          int c1 = 0;
-          for (int i = i0; i < i1; ++i) {
-            uint8_t yi = (y[i] > 0.5) ? 1 : 0;
-            y_bin[i] = yi;
-            c1 += yi;
-          }
-          blk_n1[b] = c1;
-        }
-        for (int b = 0; b < n_blocks; ++b) N1 += blk_n1[b];
-      } else {
+      if (has_weights) {
+        double W1 = 0.0;
         for (int i = 0; i < n; ++i) {
           uint8_t yi = (y[i] > 0.5) ? 1 : 0;
           y_bin[i] = yi;
-          N1 += yi;
+          if (yi) W1 += sw[i];
         }
-      }
-      int N0 = n - N1;
-      if (N1 == 0 || N0 == 0) {
-        has_degenerate = true;
+        double W0 = sum_sw - W1;
+        if (W1 <= 1e-12 || W0 <= 1e-12) {
+          has_degenerate = true;
+        } else {
+          w1 = (W1 + alpha) / (W1 + 2.0 * alpha);
+          w0 = alpha / (W0 + 2.0 * alpha);
+          z.resize(n);
+        }
       } else {
-        w1 = (static_cast<double>(N1) + alpha) / (static_cast<double>(N1) + 2.0 * alpha);
-        w0 = alpha / (static_cast<double>(N0) + 2.0 * alpha);
-        z.resize(n);
-      }
-    } else {
-      y_cls.resize(n);
-      std::vector<int> N_c(C, 0);
-      if (use_blocked) {
-        std::vector<int> blk_nc(static_cast<size_t>(n_blocks) * C, 0);
+        int N1 = 0;
+        if (use_blocked) {
+          std::vector<int> blk_n1(n_blocks, 0);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 4) if (par)
 #endif
-        for (int b = 0; b < n_blocks; ++b) {
-          int i0 = b * kLossBlock;
-          int i1 = std::min(n, i0 + kLossBlock);
-          int* b_cnt = &blk_nc[static_cast<size_t>(b) * C];
-          for (int i = i0; i < i1; ++i) {
-            int cls = std::clamp(static_cast<int>(std::llround(y[i])), 0, C - 1);
-            y_cls[i] = cls;
-            b_cnt[cls]++;
+          for (int b = 0; b < n_blocks; ++b) {
+            int i0 = b * kLossBlock;
+            int i1 = std::min(n, i0 + kLossBlock);
+            int c1 = 0;
+            for (int i = i0; i < i1; ++i) {
+              uint8_t yi = (y[i] > 0.5) ? 1 : 0;
+              y_bin[i] = yi;
+              c1 += yi;
+            }
+            blk_n1[b] = c1;
+          }
+          for (int b = 0; b < n_blocks; ++b) N1 += blk_n1[b];
+        } else {
+          for (int i = 0; i < n; ++i) {
+            uint8_t yi = (y[i] > 0.5) ? 1 : 0;
+            y_bin[i] = yi;
+            N1 += yi;
           }
         }
-        for (int b = 0; b < n_blocks; ++b) {
-          const int* b_cnt = &blk_nc[static_cast<size_t>(b) * C];
-          for (int c = 0; c < C; ++c) N_c[c] += b_cnt[c];
+        int N0 = n - N1;
+        if (N1 == 0 || N0 == 0) {
+          has_degenerate = true;
+        } else {
+          w1 = (static_cast<double>(N1) + alpha) / (static_cast<double>(N1) + 2.0 * alpha);
+          w0 = alpha / (static_cast<double>(N0) + 2.0 * alpha);
+          z.resize(n);
         }
-      } else {
+      }
+    } else {
+      y_cls.resize(n);
+      if (has_weights) {
+        std::vector<double> W_c(C, 0.0);
         for (int i = 0; i < n; ++i) {
           int cls = std::clamp(static_cast<int>(std::llround(y[i])), 0, C - 1);
           y_cls[i] = cls;
-          N_c[cls]++;
+          W_c[cls] += sw[i];
         }
-      }
-      for (int c = 0; c < C; ++c) {
-        if (N_c[c] == n) {
-          has_degenerate = true;
-          break;
-        }
-      }
-      if (!has_degenerate) {
-        S.assign(static_cast<size_t>(C) * C, 0.0);
-        for (int k = 0; k < C; ++k) {
-          int Nk = N_c[k];
-          double true_mass = (static_cast<double>(Nk) + alpha) / (static_cast<double>(Nk) + 2.0 * alpha);
-          double leftover = alpha / (static_cast<double>(Nk) + 2.0 * alpha);
-          int others = n - Nk;
-          double per_other = (others > 0) ? (leftover / static_cast<double>(others)) : 0.0;
-          for (int j = 0; j < C; ++j) {
-            S[static_cast<size_t>(k) * C + j] = (j == k) ? true_mass : (per_other * static_cast<double>(N_c[j]));
+        for (int c = 0; c < C; ++c) {
+          if (W_c[c] >= sum_sw - 1e-12) {
+            has_degenerate = true;
+            break;
           }
         }
-        Z.resize(static_cast<size_t>(n) * C);
+        if (!has_degenerate) {
+          S.assign(static_cast<size_t>(C) * C, 0.0);
+          for (int k = 0; k < C; ++k) {
+            double Wk = W_c[k];
+            double true_mass = (Wk + alpha) / (Wk + 2.0 * alpha);
+            double leftover = alpha / (Wk + 2.0 * alpha);
+            double others = sum_sw - Wk;
+            double per_other = (others > 1e-12) ? (leftover / others) : 0.0;
+            for (int j = 0; j < C; ++j) {
+              S[static_cast<size_t>(k) * C + j] = (j == k) ? true_mass : (per_other * W_c[j]);
+            }
+          }
+          Z.resize(static_cast<size_t>(n) * C);
+        }
+      } else {
+        std::vector<int> N_c(C, 0);
+        if (use_blocked) {
+          std::vector<int> blk_nc(static_cast<size_t>(n_blocks) * C, 0);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 4) if (par)
+#endif
+          for (int b = 0; b < n_blocks; ++b) {
+            int i0 = b * kLossBlock;
+            int i1 = std::min(n, i0 + kLossBlock);
+            int* b_cnt = &blk_nc[static_cast<size_t>(b) * C];
+            for (int i = i0; i < i1; ++i) {
+              int cls = std::clamp(static_cast<int>(std::llround(y[i])), 0, C - 1);
+              y_cls[i] = cls;
+              b_cnt[cls]++;
+            }
+          }
+          for (int b = 0; b < n_blocks; ++b) {
+            const int* b_cnt = &blk_nc[static_cast<size_t>(b) * C];
+            for (int c = 0; c < C; ++c) N_c[c] += b_cnt[c];
+          }
+        } else {
+          for (int i = 0; i < n; ++i) {
+            int cls = std::clamp(static_cast<int>(std::llround(y[i])), 0, C - 1);
+            y_cls[i] = cls;
+            N_c[cls]++;
+          }
+        }
+        for (int c = 0; c < C; ++c) {
+          if (N_c[c] == n) {
+            has_degenerate = true;
+            break;
+          }
+        }
+        if (!has_degenerate) {
+          S.assign(static_cast<size_t>(C) * C, 0.0);
+          for (int k = 0; k < C; ++k) {
+            int Nk = N_c[k];
+            double true_mass = (static_cast<double>(Nk) + alpha) / (static_cast<double>(Nk) + 2.0 * alpha);
+            double leftover = alpha / (static_cast<double>(Nk) + 2.0 * alpha);
+            int others = n - Nk;
+            double per_other = (others > 0) ? (leftover / static_cast<double>(others)) : 0.0;
+            for (int j = 0; j < C; ++j) {
+              S[static_cast<size_t>(k) * C + j] = (j == k) ? true_mass : (per_other * static_cast<double>(N_c[j]));
+            }
+          }
+          Z.resize(static_cast<size_t>(n) * C);
+        }
       }
     }
     initialized = true;
@@ -1206,14 +1437,15 @@ inline double compute_ts_refinement(TaskType task, int n, int out_dim,
                                     double alpha = 1.0, double* out_beta = nullptr,
                                     TSRefContext* ctx = nullptr,
                                     double* inout_beta = nullptr,
-                                    double* out_raw_loss = nullptr) {
+                                    double* out_raw_loss = nullptr,
+                                    const double* sample_weight = nullptr) {
   if (out_beta) *out_beta = 1.0;
   if (n <= 0) {
     if (out_raw_loss) *out_raw_loss = 0.0;
     return 0.0;
   }
   if (task == TaskType::Regression) {
-    double rl = compute_task_loss_from_eta(task, n, out_dim, eta, y);
+    double rl = compute_task_loss_from_eta(task, n, out_dim, eta, y, sample_weight);
     if (out_raw_loss) *out_raw_loss = rl;
     return rl;
   }
@@ -1222,18 +1454,19 @@ inline double compute_ts_refinement(TaskType task, int n, int out_dim,
   TSRefContext* C_ptr = ctx;
   const int C_eff = (task == TaskType::Multiclass) ? std::max(2, out_dim) : 1;
   if (C_ptr == nullptr || !C_ptr->initialized || C_ptr->task != task ||
-      C_ptr->n != n || C_ptr->out_dim != C_eff || std::abs(C_ptr->alpha - alpha) > 1e-12) {
+      C_ptr->n != n || C_ptr->out_dim != C_eff || std::abs(C_ptr->alpha - alpha) > 1e-12 ||
+      C_ptr->has_weights != (sample_weight != nullptr) || C_ptr->weight_ptr != sample_weight) {
     if (C_ptr == nullptr) C_ptr = &local_ctx;
-    C_ptr->init(task, n, out_dim, y, alpha);
+    C_ptr->init(task, n, out_dim, y, alpha, sample_weight);
   }
   TSRefContext& W = *C_ptr;
   if (W.has_degenerate) {
-    double rl = compute_task_loss_from_eta(task, n, W.out_dim, eta, y);
+    double rl = compute_task_loss_from_eta(task, n, W.out_dim, eta, y, sample_weight);
     if (out_raw_loss) *out_raw_loss = rl;
     return rl;
   }
 
-  const double inv_n = 1.0 / static_cast<double>(n);
+  const double inv_n = W.has_weights ? (1.0 / std::max(1e-12, W.sum_sw)) : (1.0 / static_cast<double>(n));
   const int n_blocks = W.n_blocks;
   const int blk_len = W.use_blocked ? W.kLossBlock : n;
   const bool par = (static_cast<size_t>(n) * static_cast<size_t>(W.out_dim) >= 8192u) &&
@@ -1253,6 +1486,7 @@ inline double compute_ts_refinement(TaskType task, int n, int out_dim,
     bool converged = false;
     const bool need_raw = (out_raw_loss != nullptr);
     const uint8_t* yb = W.y_bin.data();
+    const double* swp = W.has_weights ? W.sw.data() : nullptr;
     double* zp = W.z.data();
     const double w1 = W.w1, w0 = W.w0;
 
@@ -1275,7 +1509,8 @@ inline double compute_ts_refinement(TaskType task, int n, int out_dim,
           double raw = eta[i];
           double zi = std::isfinite(raw) ? std::clamp(raw, -35.0, 35.0) : 0.0;
           zp[i] = zi;
-          bwz += (yb[i] ? w1 : w0) * zi;
+          double wi = swp ? swp[i] : 1.0;
+          bwz += wi * (yb[i] ? w1 : w0) * zi;
         }
         if (need_raw) {
           for (int st = i0; st < i1; st += kBufMax) {
@@ -1292,7 +1527,8 @@ inline double compute_ts_refinement(TaskType task, int n, int out_dim,
                 double az = std::abs(z_clip);
                 log1p_exp = (z_clip > 0.0) ? (z_clip + std::log1p(std::exp(-az))) : std::log1p(std::exp(z_clip));
               }
-              braw += log1p_exp - (yb[i] ? z_clip : 0.0);
+              double wi = swp ? swp[i] : 1.0;
+              braw += wi * (log1p_exp - (yb[i] ? z_clip : 0.0));
             }
           }
           W.blk_raw[b] = braw;
@@ -1328,10 +1564,12 @@ inline double compute_ts_refinement(TaskType task, int n, int out_dim,
             }
             vexp_f64(cnt, eb, eb);
             for (int k = 0; k < cnt; ++k) {
-              double zi = zp[st + k];
+              int i = st + k;
+              double zi = zp[i];
               double p = 1.0 / (1.0 + eb[k]);
-              bg += p * zi;
-              bh += p * (1.0 - p) * zi * zi;
+              double wi = swp ? swp[i] : 1.0;
+              bg += wi * p * zi;
+              bh += wi * p * (1.0 - p) * zi * zi;
             }
           }
           W.blk_g[b] = bg;
@@ -1371,7 +1609,8 @@ inline double compute_ts_refinement(TaskType task, int n, int out_dim,
             int i = st + k;
             double bz = std::clamp(beta * zp[i], -35.0, 35.0);
             double log1p_exp = (bz > 0.0) ? (bz + lb[k]) : lb[k];
-            bll += log1p_exp - (yb[i] ? bz : 0.0);
+            double wi = swp ? swp[i] : 1.0;
+            bll += wi * (log1p_exp - (yb[i] ? bz : 0.0));
           }
         }
         W.blk_ll[b] = bll;
@@ -1404,6 +1643,7 @@ inline double compute_ts_refinement(TaskType task, int n, int out_dim,
   bool converged = false;
   const bool need_raw = (out_raw_loss != nullptr);
   const int* yc_ptr = W.y_cls.data();
+  const double* swp = W.has_weights ? W.sw.data() : nullptr;
   const double* S_ptr = W.S.data();
   double* Z_ptr = W.Z.data();
 
@@ -1425,6 +1665,7 @@ inline double compute_ts_refinement(TaskType task, int n, int out_dim,
       double bsz = 0.0;
       double braw = 0.0;
       for (int i = i0; i < i1; ++i) {
+        double wi = swp ? swp[i] : 1.0;
         double row_max = -std::numeric_limits<double>::infinity();
         for (int c = 0; c < C; ++c) {
           double raw = eta[static_cast<size_t>(c) * n + i];
@@ -1434,11 +1675,13 @@ inline double compute_ts_refinement(TaskType task, int n, int out_dim,
         }
         const double* s_row = S_ptr + static_cast<size_t>(yc_ptr[i]) * C;
         double* z_row = Z_ptr + static_cast<size_t>(i) * C;
+        double s_dot = 0.0;
         for (int c = 0; c < C; ++c) {
           double zc = row_tmp[c] - row_max;
           z_row[c] = zc;
-          bsz += s_row[c] * zc;
+          s_dot += s_row[c] * zc;
         }
+        bsz += wi * s_dot;
         if (need_raw) {
           double max_e = -std::numeric_limits<double>::infinity();
           for (int c = 0; c < C; ++c) {
@@ -1450,7 +1693,7 @@ inline double compute_ts_refinement(TaskType task, int n, int out_dim,
             sum_e += std::exp(std::clamp(eta[static_cast<size_t>(c) * n + i] - max_e, -60.0, 0.0));
           }
           double true_d = std::clamp(eta[static_cast<size_t>(yc_ptr[i]) * n + i] - max_e, -60.0, 0.0);
-          braw -= (true_d - std::log(std::max(1e-30, sum_e)));
+          braw -= wi * (true_d - std::log(std::max(1e-30, sum_e)));
         }
       }
       W.blk_wz[b] = bsz;
@@ -1490,7 +1733,9 @@ inline double compute_ts_refinement(TaskType task, int n, int out_dim,
             }
             vexp_f64(r_cnt * C, eb, eb);
             for (int k = 0; k < r_cnt; ++k) {
-              const double* z_row = Z_ptr + static_cast<size_t>(st + k) * C;
+              int i = st + k;
+              double wi = swp ? swp[i] : 1.0;
+              const double* z_row = Z_ptr + static_cast<size_t>(i) * C;
               const double* e_row = eb + static_cast<size_t>(k) * C;
               double sum_e = 0.0, ez_acc = 0.0, ez2_acc = 0.0;
               for (int c = 0; c < C; ++c) {
@@ -1503,12 +1748,13 @@ inline double compute_ts_refinement(TaskType task, int n, int out_dim,
               double inv_se = (sum_e > 0.0) ? (1.0 / sum_e) : (1.0 / static_cast<double>(C));
               double ez = ez_acc * inv_se;
               double ez2 = ez2_acc * inv_se;
-              bg += ez;
-              bh += std::max(0.0, ez2 - ez * ez);
+              bg += wi * ez;
+              bh += wi * std::max(0.0, ez2 - ez * ez);
             }
           }
         } else {
           for (int i = i0; i < i1; ++i) {
+            double wi = swp ? swp[i] : 1.0;
             const double* z_row = Z_ptr + static_cast<size_t>(i) * C;
             double sum_e = 0.0, ez_acc = 0.0, ez2_acc = 0.0;
             for (int c = 0; c < C; ++c) {
@@ -1521,8 +1767,8 @@ inline double compute_ts_refinement(TaskType task, int n, int out_dim,
             double inv_se = (sum_e > 0.0) ? (1.0 / sum_e) : (1.0 / static_cast<double>(C));
             double ez = ez_acc * inv_se;
             double ez2 = ez2_acc * inv_se;
-            bg += ez;
-            bh += std::max(0.0, ez2 - ez * ez);
+            bg += wi * ez;
+            bh += wi * std::max(0.0, ez2 - ez * ez);
           }
         }
         W.blk_g[b] = bg;
@@ -1563,23 +1809,26 @@ inline double compute_ts_refinement(TaskType task, int n, int out_dim,
           }
           vexp_f64(r_cnt * C, eb, eb);
           for (int k = 0; k < r_cnt; ++k) {
-            const double* z_row = Z_ptr + static_cast<size_t>(st + k) * C;
+            int i = st + k;
+            double wi = swp ? swp[i] : 1.0;
+            const double* z_row = Z_ptr + static_cast<size_t>(i) * C;
             const double* e_row = eb + static_cast<size_t>(k) * C;
             double sum_e = 0.0;
             for (int c = 0; c < C; ++c) sum_e += e_row[c];
-            double true_bz = beta * z_row[yc_ptr[st + k]];
+            double true_bz = beta * z_row[yc_ptr[i]];
             double log_p = std::clamp(true_bz - std::log(std::max(1e-30, sum_e)), -34.54, 0.0);
-            bll -= log_p;
+            bll -= wi * log_p;
           }
         }
       } else {
         for (int i = i0; i < i1; ++i) {
+          double wi = swp ? swp[i] : 1.0;
           const double* z_row = Z_ptr + static_cast<size_t>(i) * C;
           double sum_e = 0.0;
           for (int c = 0; c < C; ++c) sum_e += std::exp(std::max(-60.0, beta * z_row[c]));
           double true_bz = beta * z_row[yc_ptr[i]];
           double log_p = std::clamp(true_bz - std::log(std::max(1e-30, sum_e)), -34.54, 0.0);
-          bll -= log_p;
+          bll -= wi * log_p;
         }
       }
       W.blk_ll[b] = bll;
@@ -1611,7 +1860,8 @@ struct PairedOOFResult {
 inline PairedOOFResult eval_paired_oof_improvement(TaskType task, int N, int out_dim,
                                                    const double* eta_ref, const double* eta_cand,
                                                    const double* y,
-                                                   double beta_ref = 1.0, double beta_cand = 1.0) {
+                                                   double beta_ref = 1.0, double beta_cand = 1.0,
+                                                   const double* sample_weight = nullptr) {
   PairedOOFResult res;
   if (N <= 0 || !eta_ref || !eta_cand || !y) return res;
   constexpr int kLossBlock = 4096;
@@ -1647,41 +1897,61 @@ inline PairedOOFResult eval_paired_oof_improvement(TaskType task, int N, int out
 
   std::vector<double> blk_ref(n_blocks, 0.0), blk_cand(n_blocks, 0.0);
   std::vector<double> blk_d(n_blocks, 0.0), blk_d2(n_blocks, 0.0);
+  std::vector<double> blk_wt, blk_wt2;
+  if (sample_weight) {
+    blk_wt.assign(n_blocks, 0.0);
+    blk_wt2.assign(n_blocks, 0.0);
+  }
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 4) if (par)
 #endif
   for (int b = 0; b < n_blocks; ++b) {
     int i0 = b * kLossBlock;
     int i1 = std::min(N, i0 + kLossBlock);
-    double sr = 0.0, sc = 0.0, sd = 0.0, sd2 = 0.0;
+    double sr = 0.0, sc = 0.0, sd = 0.0, sd2 = 0.0, sw = 0.0, sw2 = 0.0;
     for (int i = i0; i < i1; ++i) {
       double lr = row_loss_at(eta_ref, beta_ref, i);
       double lc = row_loss_at(eta_cand, beta_cand, i);
       double di = lr - lc;
-      sr += lr;
-      sc += lc;
-      sd += di;
-      sd2 += di * di;
+      double wi = sample_weight ? sample_weight[i] : 1.0;
+      sr += wi * lr;
+      sc += wi * lc;
+      sd += wi * di;
+      sd2 += wi * di * di;
+      if (sample_weight) {
+        sw += wi;
+        sw2 += wi * wi;
+      }
     }
     blk_ref[b] = sr;
     blk_cand[b] = sc;
     blk_d[b] = sd;
     blk_d2[b] = sd2;
+    if (sample_weight) {
+      blk_wt[b] = sw;
+      blk_wt2[b] = sw2;
+    }
   }
 
-  double sum_r = 0.0, sum_c = 0.0, sum_d = 0.0, sum_d2 = 0.0;
+  double sum_r = 0.0, sum_c = 0.0, sum_d = 0.0, sum_d2 = 0.0, sum_wt = 0.0, sum_wt2 = 0.0;
   for (int b = 0; b < n_blocks; ++b) {
     sum_r += blk_ref[b];
     sum_c += blk_cand[b];
     sum_d += blk_d[b];
     sum_d2 += blk_d2[b];
+    if (sample_weight) {
+      sum_wt += blk_wt[b];
+      sum_wt2 += blk_wt2[b];
+    }
   }
-  const double inv_n = 1.0 / static_cast<double>(N);
+  const double inv_n = sample_weight ? (1.0 / std::max(1e-12, sum_wt)) : (1.0 / static_cast<double>(N));
+  const double eff_n = sample_weight ? std::max(1.0, (sum_wt * sum_wt) / std::max(1e-24, sum_wt2)) : static_cast<double>(N);
+  const double inv_eff_n = 1.0 / eff_n;
   res.ref_loss = sum_r * inv_n;
   res.cand_loss = sum_c * inv_n;
   res.mean_d = sum_d * inv_n;
 
-  if (!std::isfinite(res.mean_d) || N < 4) {
+  if (!std::isfinite(res.mean_d) || N < 4 || (sample_weight && sum_wt <= 1e-12)) {
     res.t_stat = 0.0;
     return res;
   }
@@ -1713,8 +1983,9 @@ inline PairedOOFResult eval_paired_oof_improvement(TaskType task, int N, int out
       for (int i = i0; i < i1; ++i) {
         double di = row_loss_at(eta_ref, 1.0, i) - row_loss_at(eta_cand, 1.0, i);
         double dw = std::clamp(di, lo_w, hi_w);
-        sw += dw;
-        sw2 += dw * dw;
+        double wi = sample_weight ? sample_weight[i] : 1.0;
+        sw += wi * dw;
+        sw2 += wi * dw * dw;
       }
       blk_w[b] = sw;
       blk_w2[b] = sw2;
@@ -1727,7 +1998,7 @@ inline PairedOOFResult eval_paired_oof_improvement(TaskType task, int N, int out
     double var_w = std::max(0.0, sum_w2 * inv_n - mw * mw);
     if (std::isfinite(var_w) && var_w > 0.0) var_d = std::min(var_d, var_w);
   }
-  double se = std::sqrt(std::max(1e-24, var_d * inv_n));
+  double se = std::sqrt(std::max(1e-24, var_d * inv_eff_n));
   res.t_stat = res.mean_d / se;
   return res;
 }
@@ -1755,7 +2026,8 @@ struct AffineCalibrationResult {
 
 inline void fit_beta_calibration_on_rows(int N, const double* eta, const double* y,
                                          const std::vector<int>& rows,
-                                         double& out_a, double& out_b, double& out_c) {
+                                         double& out_a, double& out_b, double& out_c,
+                                         const double* sample_weight = nullptr) {
   out_a = 1.0;
   out_b = 1.0;
   out_c = 0.0;
@@ -1789,6 +2061,7 @@ inline void fit_beta_calibration_on_rows(int N, const double* eta, const double*
     for (int k = 0; k < nr; ++k) {
       int r = rows[k];
       if (r < 0 || r >= N) continue;
+      double wi = sample_weight ? sample_weight[r] : 1.0;
       double ei = std::isfinite(eta[r]) ? std::clamp(eta[r], -35.0, 35.0) : 0.0;
       double phi1 = -softplus_stable(-ei);
       double phi2 = softplus_stable(ei);
@@ -1796,11 +2069,11 @@ inline void fit_beta_calibration_on_rows(int N, const double* eta, const double*
       double az = std::abs(z);
       double log1p_exp = (z > 0.0) ? (z + std::log1p(std::exp(-az))) : std::log1p(std::exp(z));
       double yi = (y[r] > 0.5) ? 1.0 : 0.0;
-      obj += log1p_exp - yi * z;
+      obj += wi * (log1p_exp - yi * z);
       if (need_gh) {
         double p = 1.0 / (1.0 + std::exp(-z));
-        double w = p * (1.0 - p);
-        double diff = p - yi;
+        double w = wi * p * (1.0 - p);
+        double diff = wi * (p - yi);
         g_vec(0) += diff * phi1;
         g_vec(1) += diff * phi2;
         g_vec(2) += diff;
@@ -1859,7 +2132,8 @@ inline void fit_affine_calibration_on_rows(TaskType task, int N, int out_dim,
                                            const double* eta, const double* y,
                                            const std::vector<int>& rows,
                                            bool fit_bias,
-                                           double& out_beta, std::vector<double>& out_bias) {
+                                           double& out_beta, std::vector<double>& out_bias,
+                                           const double* sample_weight = nullptr) {
   out_beta = 1.0;
   out_bias.assign(out_dim, 0.0);
   const int nr = static_cast<int>(rows.size());
@@ -1868,15 +2142,19 @@ inline void fit_affine_calibration_on_rows(TaskType task, int N, int out_dim,
   if (!fit_bias) {
     std::vector<double> eta_sub(static_cast<size_t>(nr) * out_dim);
     std::vector<double> y_sub(nr);
+    std::vector<double> w_sub;
+    if (sample_weight) w_sub.resize(nr);
     for (int k = 0; k < nr; ++k) {
       int r = rows[k];
       y_sub[k] = y[r];
+      if (sample_weight) w_sub[k] = sample_weight[r];
       for (int c = 0; c < out_dim; ++c) {
         eta_sub[static_cast<size_t>(c) * nr + k] = eta[static_cast<size_t>(c) * N + r];
       }
     }
     double b_opt = 1.0;
-    compute_ts_refinement(task, nr, out_dim, eta_sub.data(), y_sub.data(), 1.0, &b_opt);
+    compute_ts_refinement(task, nr, out_dim, eta_sub.data(), y_sub.data(), 1.0, &b_opt,
+                          nullptr, nullptr, nullptr, sample_weight ? w_sub.data() : nullptr);
     out_beta = std::clamp(b_opt, 0.1, 10.0);
     return;
   }
@@ -1895,15 +2173,16 @@ inline void fit_affine_calibration_on_rows(TaskType task, int N, int out_dim,
       h11 = 1.0;
       for (int k = 0; k < nr; ++k) {
         int r = rows[k];
+        double wi = sample_weight ? sample_weight[r] : 1.0;
         double ei = std::isfinite(eta[r]) ? std::clamp(eta[r], -35.0, 35.0) : 0.0;
         double z = std::clamp(bt * ei + bb, -34.0, 34.0);
         double az = std::abs(z);
         double log1p_exp = (z > 0.0) ? (z + std::log1p(std::exp(-az))) : std::log1p(std::exp(z));
         double yi = (y[r] > 0.5) ? 1.0 : 0.0;
-        ll += log1p_exp - yi * z;
+        ll += wi * (log1p_exp - yi * z);
         double p = 1.0 / (1.0 + std::exp(-z));
-        double w = p * (1.0 - p);
-        double diff = p - yi;
+        double w = wi * p * (1.0 - p);
+        double diff = wi * (p - yi);
         double be = bt * ei;
         g0 += diff * be;
         g1 += diff;
@@ -1965,6 +2244,7 @@ inline void fit_affine_calibration_on_rows(TaskType task, int N, int out_dim,
     }
     for (int k = 0; k < nr; ++k) {
       int r = rows[k];
+      double wi = sample_weight ? sample_weight[r] : 1.0;
       int cls = std::clamp(static_cast<int>(std::llround(y[r])), 0, C - 1);
       double max_z = -std::numeric_limits<double>::infinity();
       for (int c = 0; c < C; ++c) {
@@ -1982,7 +2262,7 @@ inline void fit_affine_calibration_on_rows(TaskType task, int N, int out_dim,
       }
       double inv_se = (se > 0.0) ? (1.0 / se) : (1.0 / static_cast<double>(C));
       double true_d = std::clamp((bt * (std::isfinite(eta[static_cast<size_t>(cls) * N + r]) ? std::clamp(eta[static_cast<size_t>(cls) * N + r], -35.0, 35.0) : 0.0) + bv[cls]) - max_z, -60.0, 0.0);
-      obj -= (true_d - std::log(std::max(1e-30, se)));
+      obj -= wi * (true_d - std::log(std::max(1e-30, se)));
       if (need_gh) {
         double mu_e = 0.0, mu_e2 = 0.0, dot_ge = 0.0;
         for (int c = 0; c < C; ++c) {
@@ -1994,19 +2274,19 @@ inline void fit_affine_calibration_on_rows(TaskType task, int N, int out_dim,
           dot_ge += gc * e_cl;
           mu_e += p * e_cl;
           mu_e2 += p * e_cl * e_cl;
-          g_gn(1 + c) += gc;
+          g_gn(1 + c) += wi * gc;
         }
-        g_gn(0) += bt * dot_ge;
-        H_gn(0, 0) += bt * bt * std::max(0.0, mu_e2 - mu_e * mu_e);
+        g_gn(0) += wi * bt * dot_ge;
+        H_gn(0, 0) += wi * bt * bt * std::max(0.0, mu_e2 - mu_e * mu_e);
         for (int c = 0; c < C; ++c) {
           double ev = eta[static_cast<size_t>(c) * N + r];
           double e_cl = std::isfinite(ev) ? std::clamp(ev, -35.0, 35.0) : 0.0;
-          double hub = bt * probs[c] * (e_cl - mu_e);
+          double hub = wi * bt * probs[c] * (e_cl - mu_e);
           H_gn(0, 1 + c) += hub;
           H_gn(1 + c, 0) += hub;
-          H_gn(1 + c, 1 + c) += probs[c];
+          H_gn(1 + c, 1 + c) += wi * probs[c];
           for (int c2 = 0; c2 < C; ++c2) {
-            H_gn(1 + c, 1 + c2) -= probs[c] * probs[c2];
+            H_gn(1 + c, 1 + c2) -= wi * probs[c] * probs[c2];
           }
         }
       }
@@ -2053,13 +2333,14 @@ inline void fit_affine_calibration_on_rows(TaskType task, int N, int out_dim,
 // 5-fold cross-validated scalar/affine logit calibration preserving OOF strictness
 inline AffineCalibrationResult fit_cv_affine_calibration(TaskType task, int N, int out_dim,
                                                          const double* eta, const double* y,
-                                                         int seed) {
+                                                         int seed,
+                                                         const double* sample_weight = nullptr) {
   AffineCalibrationResult res;
   const int C = (task == TaskType::Multiclass) ? std::max(2, out_dim) : 1;
   res.bias.assign(C, 0.0);
   if (task == TaskType::Regression || N < 40 || !eta || !y) {
     if (N > 0 && eta && y) {
-      res.raw_cv_loss = compute_task_loss_from_eta(task, N, C, eta, y);
+      res.raw_cv_loss = compute_task_loss_from_eta(task, N, C, eta, y, sample_weight);
       res.cal_cv_loss = res.raw_cv_loss;
     }
     return res;
@@ -2087,7 +2368,7 @@ inline AffineCalibrationResult fit_cv_affine_calibration(TaskType task, int N, i
   for (int f = 0; f < kCalFolds; ++f) {
     double sb = 1.0;
     std::vector<double> sbias;
-    fit_affine_calibration_on_rows(task, N, C, eta, y, tr_r[f], false, sb, sbias);
+    fit_affine_calibration_on_rows(task, N, C, eta, y, tr_r[f], false, sb, sbias, sample_weight);
     for (int r : va_r[f]) {
       for (int c = 0; c < C; ++c) {
         oof_scalar[static_cast<size_t>(c) * N + r] = sb * eta[static_cast<size_t>(c) * N + r];
@@ -2096,7 +2377,7 @@ inline AffineCalibrationResult fit_cv_affine_calibration(TaskType task, int N, i
     if (allow_affine) {
       double ab = 1.0;
       std::vector<double> abias;
-      fit_affine_calibration_on_rows(task, N, C, eta, y, tr_r[f], true, ab, abias);
+      fit_affine_calibration_on_rows(task, N, C, eta, y, tr_r[f], true, ab, abias, sample_weight);
       for (int r : va_r[f]) {
         for (int c = 0; c < C; ++c) {
           oof_affine[static_cast<size_t>(c) * N + r] = ab * eta[static_cast<size_t>(c) * N + r] + abias[c];
@@ -2105,14 +2386,14 @@ inline AffineCalibrationResult fit_cv_affine_calibration(TaskType task, int N, i
     }
     if (allow_beta) {
       double ba = 1.0, bb = 1.0, bc = 0.0;
-      fit_beta_calibration_on_rows(N, eta, y, tr_r[f], ba, bb, bc);
+      fit_beta_calibration_on_rows(N, eta, y, tr_r[f], ba, bb, bc, sample_weight);
       for (int r : va_r[f]) {
         oof_beta[r] = apply_beta_cal_logit(eta[r], ba, bb, bc);
       }
     }
   }
 
-  PairedOOFResult pr_scalar = eval_paired_oof_improvement(task, N, C, eta, oof_scalar.data(), y);
+  PairedOOFResult pr_scalar = eval_paired_oof_improvement(task, N, C, eta, oof_scalar.data(), y, 1.0, 1.0, sample_weight);
   res.raw_cv_loss = pr_scalar.ref_loss;
   res.cal_cv_loss = pr_scalar.ref_loss;
   bool use_scalar = std::isfinite(pr_scalar.cand_loss) && (pr_scalar.mean_d > 0.0) && (pr_scalar.t_stat > 1.0);
@@ -2121,8 +2402,8 @@ inline AffineCalibrationResult fit_cv_affine_calibration(TaskType task, int N, i
 
   bool use_affine = false;
   if (allow_affine) {
-    PairedOOFResult pr_aff_raw = eval_paired_oof_improvement(task, N, C, eta, oof_affine.data(), y);
-    PairedOOFResult pr_aff_best = eval_paired_oof_improvement(task, N, C, cur_best_eta, oof_affine.data(), y);
+    PairedOOFResult pr_aff_raw = eval_paired_oof_improvement(task, N, C, eta, oof_affine.data(), y, 1.0, 1.0, sample_weight);
+    PairedOOFResult pr_aff_best = eval_paired_oof_improvement(task, N, C, cur_best_eta, oof_affine.data(), y, 1.0, 1.0, sample_weight);
     if (std::isfinite(pr_aff_raw.cand_loss) &&
         pr_aff_raw.mean_d > 0.0 && pr_aff_raw.t_stat > 1.0 &&
         pr_aff_best.mean_d > 0.0 && pr_aff_best.t_stat > 1.0) {
@@ -2134,8 +2415,8 @@ inline AffineCalibrationResult fit_cv_affine_calibration(TaskType task, int N, i
 
   bool use_beta = false;
   if (allow_beta) {
-    PairedOOFResult pr_beta_raw = eval_paired_oof_improvement(task, N, 1, eta, oof_beta.data(), y);
-    PairedOOFResult pr_beta_best = eval_paired_oof_improvement(task, N, 1, cur_best_eta, oof_beta.data(), y);
+    PairedOOFResult pr_beta_raw = eval_paired_oof_improvement(task, N, 1, eta, oof_beta.data(), y, 1.0, 1.0, sample_weight);
+    PairedOOFResult pr_beta_best = eval_paired_oof_improvement(task, N, 1, cur_best_eta, oof_beta.data(), y, 1.0, 1.0, sample_weight);
     if (std::isfinite(pr_beta_raw.cand_loss) &&
         pr_beta_raw.mean_d > 0.0 && pr_beta_raw.t_stat > 1.50 &&
         pr_beta_best.mean_d > 0.0 && pr_beta_best.t_stat > 1.50) {
@@ -2148,7 +2429,7 @@ inline AffineCalibrationResult fit_cv_affine_calibration(TaskType task, int N, i
     std::vector<int> all_rows(N);
     std::iota(all_rows.begin(), all_rows.end(), 0);
     double ba_all = 1.0, bb_all = 1.0, bc_all = 0.0;
-    fit_beta_calibration_on_rows(N, eta, y, all_rows, ba_all, bb_all, bc_all);
+    fit_beta_calibration_on_rows(N, eta, y, all_rows, ba_all, bb_all, bc_all, sample_weight);
     res.accepted = true;
     res.beta_cal_used = true;
     res.affine_used = false;
@@ -2160,7 +2441,7 @@ inline AffineCalibrationResult fit_cv_affine_calibration(TaskType task, int N, i
   } else if (use_affine || use_scalar) {
     std::vector<int> all_rows(N);
     std::iota(all_rows.begin(), all_rows.end(), 0);
-    fit_affine_calibration_on_rows(task, N, C, eta, y, all_rows, use_affine, res.beta, res.bias);
+    fit_affine_calibration_on_rows(task, N, C, eta, y, all_rows, use_affine, res.beta, res.bias, sample_weight);
     res.accepted = true;
     res.affine_used = use_affine;
     res.cal_cv_loss = cur_best_loss;
@@ -2170,14 +2451,18 @@ inline AffineCalibrationResult fit_cv_affine_calibration(TaskType task, int N, i
 
 inline double compute_eval_metric(TaskType task, int n, int out_dim,
                                   const double* eta_raw, const double* y_raw,
-                                  bool use_ts = false) {
+                                  bool use_ts = false,
+                                  const double* sample_weight = nullptr) {
   if (task == TaskType::Regression) {
+    if (sample_weight) {
+      return std::sqrt(std::max(0.0, 2.0 * compute_task_loss_from_eta(TaskType::Regression, n, out_dim, eta_raw, y_raw, sample_weight)));
+    }
     return compute_rmse(n, y_raw, eta_raw);
   }
   if (use_ts) {
-    return compute_ts_refinement(task, n, out_dim, eta_raw, y_raw);
+    return compute_ts_refinement(task, n, out_dim, eta_raw, y_raw, 1.0, nullptr, nullptr, nullptr, nullptr, sample_weight);
   }
-  return compute_task_loss_from_eta(task, n, out_dim, eta_raw, y_raw);
+  return compute_task_loss_from_eta(task, n, out_dim, eta_raw, y_raw, sample_weight);
 }
 
 // Reusable FP32 AdamW state container

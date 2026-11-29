@@ -555,7 +555,8 @@ struct DiscreteTargetEncoder {
 
   void fit(const DualFeatureGrid& grid_spec, const EncodedGrid& grid,
            const std::vector<double>& y_work, TaskType task, int out_dim,
-           const std::vector<int>* shared_fold = nullptr, int shared_k = 0) {
+           const std::vector<int>* shared_fold = nullptr, int shared_k = 0,
+           const double* sample_weight = nullptr) {
     n_te_cols = 0;
     source_cols.clear();
     hi_card_slot_idx.clear();
@@ -594,26 +595,31 @@ struct DiscreteTargetEncoder {
     }
     double tot_y_sum[6] = {0.0};
     double fold_y_sum[5][6] = {};
-    int fold_n[5] = {};
+    double fold_w_n[5] = {};
+    double tot_w_n = 0.0;
     double y_var[6] = {0.0};
     double y_mean_ch[6] = {0.0};
 
     for (int i = 0; i < N; ++i) {
       int f = row_fold[i];
-      fold_n[f]++;
+      double wi = sample_weight ? sample_weight[i] : 1.0;
+      fold_w_n[f] += wi;
+      tot_w_n += wi;
       for (int ch = 0; ch < n_channels; ++ch) {
-        double v = Y_ch(i, ch);
+        double v = wi * Y_ch(i, ch);
         tot_y_sum[ch] += v;
         fold_y_sum[f][ch] += v;
       }
     }
+    if (tot_w_n <= 1e-12) return;
     for (int ch = 0; ch < n_channels; ++ch) {
-      double ym = tot_y_sum[ch] / static_cast<double>(N);
+      double ym = tot_y_sum[ch] / tot_w_n;
       y_mean_ch[ch] = ym;
       double s = 0.0;
       for (int i = 0; i < N; ++i) {
+        double wi = sample_weight ? sample_weight[i] : 1.0;
         double d = Y_ch(i, ch) - ym;
-        s += d * d;
+        s += wi * d * d;
       }
       y_var[ch] = s;
     }
@@ -636,13 +642,13 @@ struct DiscreteTargetEncoder {
     const int n_scan_cols = std::min(D, static_cast<int>(grid_spec.cols.size()));
     std::vector<std::vector<Candidate>> col_cands(n_scan_cols);
 
-    auto map_te_val = [&](double tr_s, int tr_c, double prior, double pw_eff) noexcept -> double {
+    auto map_te_val = [&](double tr_s, double tr_c, double prior, double pw_eff) noexcept -> double {
       if (bin_log_odds) {
         double clip_p = std::clamp(prior, 1e-4, 1.0 - 1e-4);
-        double phat = std::clamp((tr_s + pw_eff * clip_p) / (static_cast<double>(tr_c) + pw_eff), 1e-4, 1.0 - 1e-4);
+        double phat = std::clamp((tr_s + pw_eff * clip_p) / (tr_c + pw_eff), 1e-4, 1.0 - 1e-4);
         return std::log(phat / (1.0 - phat)) - std::log(clip_p / (1.0 - clip_p));
       }
-      return (tr_s + pw_eff * prior) / (static_cast<double>(tr_c) + pw_eff) - prior;
+      return (tr_s + pw_eff * prior) / (tr_c + pw_eff) - prior;
     };
 
 #ifdef _OPENMP
@@ -659,16 +665,17 @@ struct DiscreteTargetEncoder {
       int hi_idx = use_hi ? cs.hi_card_idx : -1;
 
       std::vector<int> slots(N);
-      std::vector<int> tot_cnt(ns, 0);
-      std::vector<int> fold_cnt(static_cast<size_t>(k_cv_use) * ns, 0);
+      std::vector<double> tot_cnt(ns, 0.0);
+      std::vector<double> fold_cnt(static_cast<size_t>(k_cv_use) * ns, 0.0);
       if (use_hi) {
         const int16_t* hcol = grid.hi_card_col(hi_idx);
         for (int i = 0; i < N; ++i) {
           int16_t hv = hcol[i];
           int s = (hv >= 0 && hv < nb) ? static_cast<int>(hv) : nb;
           slots[i] = s;
-          tot_cnt[s]++;
-          fold_cnt[static_cast<size_t>(row_fold[i]) * ns + s]++;
+          double wi = sample_weight ? sample_weight[i] : 1.0;
+          tot_cnt[s] += wi;
+          fold_cnt[static_cast<size_t>(row_fold[i]) * ns + s] += wi;
         }
       } else {
         const uint8_t* bcol = grid.bin_col(j);
@@ -676,8 +683,9 @@ struct DiscreteTargetEncoder {
           uint8_t b = bcol[i];
           int s = (b == kMissingBin) ? nb : std::min(static_cast<int>(b), nb - 1);
           slots[i] = s;
-          tot_cnt[s]++;
-          fold_cnt[static_cast<size_t>(row_fold[i]) * ns + s]++;
+          double wi = sample_weight ? sample_weight[i] : 1.0;
+          tot_cnt[s] += wi;
+          fold_cnt[static_cast<size_t>(row_fold[i]) * ns + s] += wi;
         }
       }
 
@@ -695,15 +703,16 @@ struct DiscreteTargetEncoder {
         const double* yc = Y_ch.col(ch).data();
         for (int i = 0; i < N; ++i) {
           int s = slots[i];
-          double v = yc[i];
+          double wi = sample_weight ? sample_weight[i] : 1.0;
+          double v = wi * yc[i];
           tot_sum[s] += v;
           fold_sum[static_cast<size_t>(row_fold[i]) * ns + s] += v;
         }
 
         // O(K * ns) analytical fold table computation
         for (int f = 0; f < k_cv_use; ++f) {
-          int tr_n = N - fold_n[f];
-          double prior = (tr_n > 0) ? ((tot_y_sum[ch] - fold_y_sum[f][ch]) / static_cast<double>(tr_n)) : y_mean_ch[ch];
+          double tr_n = tot_w_n - fold_w_n[f];
+          double prior = (tr_n > 1e-12) ? ((tot_y_sum[ch] - fold_y_sum[f][ch]) / tr_n) : y_mean_ch[ch];
           double pw_eff = prior_w;
           if (bin_log_odds) {
             double cp = std::clamp(prior, 1e-4, 1.0 - 1e-4);
@@ -712,7 +721,7 @@ struct DiscreteTargetEncoder {
           }
           const size_t fbase = static_cast<size_t>(f) * ns;
           for (int s = 0; s < ns; ++s) {
-            int tr_c = tot_cnt[s] - fold_cnt[fbase + s];
+            double tr_c = tot_cnt[s] - fold_cnt[fbase + s];
             double tr_s = tot_sum[s] - fold_sum[fbase + s];
             val_fs[fbase + s] = map_te_val(tr_s, tr_c, prior, pw_eff);
           }
@@ -722,16 +731,18 @@ struct DiscreteTargetEncoder {
         for (int i = 0; i < N; ++i) {
           double ev = val_fs[static_cast<size_t>(row_fold[i]) * ns + slots[i]];
           oof_buf[i] = ev;
-          sum_o += ev;
+          double wi = sample_weight ? sample_weight[i] : 1.0;
+          sum_o += wi * ev;
         }
 
-        double mean_o = sum_o / static_cast<double>(N);
+        double mean_o = sum_o / tot_w_n;
         double var_o = 0.0, cov = 0.0;
         double ym = y_mean_ch[ch];
         for (int i = 0; i < N; ++i) {
+          double wi = sample_weight ? sample_weight[i] : 1.0;
           double do_i = oof_buf[i] - mean_o;
-          var_o += do_i * do_i;
-          cov += do_i * (yc[i] - ym);
+          var_o += wi * do_i * do_i;
+          cov += wi * do_i * (yc[i] - ym);
         }
         if (cov <= 0.0 || var_o <= 1e-12) continue;
         double r2 = (cov * cov) / (var_o * y_var[ch]);
@@ -754,7 +765,7 @@ struct DiscreteTargetEncoder {
           pw_full = prior_w * std::clamp(0.25 / pvar, 1.0, 20.0);
         }
         for (int s = 0; s < ns; ++s) {
-          if (tot_cnt[s] > 0) {
+          if (tot_cnt[s] > 1e-12) {
             cd.lookup[s] = map_te_val(tot_sum[s], tot_cnt[s], full_prior, pw_full);
           }
         }
@@ -790,14 +801,19 @@ struct DiscreteTargetEncoder {
 
       const auto& ov = cands[u].oof_vals;
       double s = 0.0;
-      for (int i = 0; i < N; ++i) s += ov[i];
-      double mu = s / static_cast<double>(N);
+      for (int i = 0; i < N; ++i) {
+        double wi = sample_weight ? sample_weight[i] : 1.0;
+        s += wi * ov[i];
+      }
+      double mu = s / tot_w_n;
       double ss = 0.0;
       for (int i = 0; i < N; ++i) {
+        double wi = sample_weight ? sample_weight[i] : 1.0;
         double d = ov[i] - mu;
-        ss += d * d;
+        ss += wi * d * d;
       }
-      double sd = (N > 1) ? std::sqrt(ss / static_cast<double>(N - 1)) : 1.0;
+      double denom_sd = sample_weight ? std::max(1.0, tot_w_n - 1.0) : static_cast<double>(N - 1);
+      double sd = (N > 1) ? std::sqrt(ss / denom_sd) : 1.0;
       double inv_s = (sd > 1e-6 && std::isfinite(sd)) ? (1.0 / sd) : 1.0;
       te_mean(u) = mu;
       te_inv_std(u) = inv_s;

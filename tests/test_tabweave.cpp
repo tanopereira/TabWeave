@@ -1139,6 +1139,443 @@ void run_test11_wave5b_fitness_upgrades() {
   }
 }
 
+// Test 12: Wave 5C Binary Serialization, Sample Weights, OOF Export, Blend Weights & Uncertainty
+void run_test12_wave5c_production() {
+  std::printf("\n[Test 12] Wave 5C Serialization, Sample Weights, OOF Export & Uncertainty...\n");
+
+  // 12a. Serialization round-trip (C++ & C ABI) across tasks & stages + corruption rejection
+  {
+    auto verify_roundtrip = [&](const char* label, tabweave::TaskType task,
+                                tabweave::AblationStage stage, int num_cls,
+                                const std::vector<double>& X_tr, const std::vector<double>& y_tr,
+                                const std::vector<double>& X_te, int N_tr, int N_te, int D, int seed) {
+      tabweave::ModelConfig cfg;
+      cfg.task = task;
+      cfg.stage = stage;
+      cfg.num_classes = num_cls;
+      cfg.seed = seed;
+      cfg.n_threads = 2;
+      cfg.use_ts_refinement = (task != tabweave::TaskType::Regression);
+
+      tabweave::TabWeaveModel m;
+      m.fit(X_tr.data(), y_tr.data(), N_tr, D, cfg);
+
+      Eigen::MatrixXd p_orig, p_unc;
+      Eigen::VectorXd ts_orig, ns_orig;
+      p_orig = m.predict(X_te.data(), N_te, D);
+      m.predict_with_uncertainty(X_te.data(), N_te, D, p_unc, ts_orig, ns_orig);
+
+      std::vector<uint8_t> blob = m.serialize();
+      tabweave::TabWeaveModel m2 = tabweave::TabWeaveModel::deserialize(blob.data(), blob.size());
+
+      Eigen::MatrixXd p_des, p_unc2;
+      Eigen::VectorXd ts_des, ns_des;
+      p_des = m2.predict(X_te.data(), N_te, D);
+      m2.predict_with_uncertainty(X_te.data(), N_te, D, p_unc2, ts_des, ns_des);
+
+      double diff_p = (p_orig - p_des).cwiseAbs().maxCoeff();
+      double diff_pu = (p_unc - p_unc2).cwiseAbs().maxCoeff();
+      double diff_ts = (ts_orig - ts_des).cwiseAbs().maxCoeff();
+      double diff_ns = (ns_orig - ns_des).cwiseAbs().maxCoeff();
+
+      auto imp1 = m.feature_importances();
+      auto imp2 = m2.feature_importances();
+      double diff_imp = 0.0;
+      if (imp1.size() != imp2.size()) diff_imp = 1.0;
+      else {
+        for (size_t j = 0; j < imp1.size(); ++j) {
+          diff_imp = std::max(diff_imp, std::abs(imp1[j] - imp2[j]));
+        }
+      }
+      auto bw1 = m.blend_weights();
+      auto bw2 = m2.blend_weights();
+      double diff_bw = 0.0;
+      for (int k = 0; k < 8; ++k) diff_bw = std::max(diff_bw, std::abs(bw1[k] - bw2[k]));
+
+      std::printf("  Test12a (%s, bytes=%zu) -> |dp|=%.3e, |dts|=%.3e, |dns|=%.3e, |dimp|=%.3e, |dbw|=%.3e\n",
+                  label, blob.size(), std::max(diff_p, diff_pu), diff_ts, diff_ns, diff_imp, diff_bw);
+      check_cond(diff_p == 0.0 && diff_pu == 0.0 && diff_ts == 0.0 && diff_ns == 0.0 &&
+                     diff_imp == 0.0 && diff_bw == 0.0 && std::abs(m.temp_scale - m2.temp_scale) == 0.0,
+                 label);
+      return blob;
+    };
+
+    // Regression Stage 5 with missingness + discrete col
+    std::mt19937 rng_r(12001);
+    std::normal_distribution<double> norm(0.0, 1.0);
+    std::uniform_real_distribution<double> uni(0.0, 1.0);
+    std::uniform_int_distribution<int> cat6(0, 5);
+    const int N_tr_r = 400, N_te_r = 150, D_r = 6;
+    std::vector<double> X_tr_r(static_cast<size_t>(N_tr_r) * D_r), y_tr_r(N_tr_r);
+    std::vector<double> X_te_r(static_cast<size_t>(N_te_r) * D_r);
+    auto gen_reg = [&](int N, std::vector<double>& X, std::vector<double>* y) {
+      for (int i = 0; i < N; ++i) {
+        int c = cat6(rng_r);
+        double x0 = norm(rng_r), x1 = norm(rng_r);
+        X[0 * N + i] = x0;
+        X[1 * N + i] = (uni(rng_r) < 0.12) ? std::numeric_limits<double>::quiet_NaN() : x1;
+        X[2 * N + i] = static_cast<double>(c);
+        for (int j = 3; j < D_r; ++j) X[static_cast<size_t>(j) * N + i] = norm(rng_r);
+        if (y) {
+          double x1_eff = std::isnan(X[1 * N + i]) ? 0.5 : x1;
+          (*y)[i] = 1.6 * x0 * (c % 2 == 0 ? 1.0 : -1.0) + 0.9 * std::sin(x1_eff) + 0.15 * norm(rng_r);
+        }
+      }
+    };
+    gen_reg(N_tr_r, X_tr_r, &y_tr_r);
+    gen_reg(N_te_r, X_te_r, nullptr);
+    verify_roundtrip("Serialization Reg Stage 5", tabweave::TaskType::Regression,
+                     tabweave::AblationStage::Stage5_FullBlend, 1, X_tr_r, y_tr_r, X_te_r, N_tr_r, N_te_r, D_r, 121);
+    verify_roundtrip("Serialization Reg Stage 1", tabweave::TaskType::Regression,
+                     tabweave::AblationStage::Stage1_SmoothBase, 1, X_tr_r, y_tr_r, X_te_r, N_tr_r, N_te_r, D_r, 122);
+    verify_roundtrip("Serialization Reg Stage 3", tabweave::TaskType::Regression,
+                     tabweave::AblationStage::Stage3_SlopeTrees, 1, X_tr_r, y_tr_r, X_te_r, N_tr_r, N_te_r, D_r, 123);
+
+    // Binary Stage 5 with asymmetric tails (BetaCal coverage)
+    const int N_tr_b = 600, N_te_b = 150, D_b = 6;
+    std::vector<double> X_tr_b(static_cast<size_t>(N_tr_b) * D_b), y_tr_b(N_tr_b);
+    std::vector<double> X_te_b(static_cast<size_t>(N_te_b) * D_b);
+    auto gen_bin = [&](int N, std::vector<double>& X, std::vector<double>* y) {
+      for (int i = 0; i < N; ++i) {
+        double x0 = 1.2 * norm(rng_r), x1 = norm(rng_r);
+        X[0 * N + i] = x0;
+        X[1 * N + i] = x1;
+        X[2 * N + i] = static_cast<double>(cat6(rng_r));
+        for (int j = 3; j < D_b; ++j) X[static_cast<size_t>(j) * N + i] = norm(rng_r);
+        if (y) {
+          double z = x0 + 0.5 * x1;
+          double eta = 2.2 * tabweave::math::softplus_stable(z) - 0.5 * tabweave::math::softplus_stable(-z) - 0.3;
+          double p = 1.0 / (1.0 + std::exp(-eta));
+          (*y)[i] = (uni(rng_r) < p) ? 1.0 : 0.0;
+        }
+      }
+    };
+    gen_bin(N_tr_b, X_tr_b, &y_tr_b);
+    gen_bin(N_te_b, X_te_b, nullptr);
+    verify_roundtrip("Serialization Bin Stage 5", tabweave::TaskType::Binary,
+                     tabweave::AblationStage::Stage5_FullBlend, 1, X_tr_b, y_tr_b, X_te_b, N_tr_b, N_te_b, D_b, 124);
+
+    // Multiclass Stage 5
+    const int N_tr_m = 500, N_te_m = 120, D_m = 6, C_m = 3;
+    std::vector<double> X_tr_m(static_cast<size_t>(N_tr_m) * D_m), y_tr_m(N_tr_m);
+    std::vector<double> X_te_m(static_cast<size_t>(N_te_m) * D_m);
+    auto gen_mc = [&](int N, std::vector<double>& X, std::vector<double>* y) {
+      for (int i = 0; i < N; ++i) {
+        double x0 = norm(rng_r), x1 = norm(rng_r);
+        X[0 * N + i] = x0;
+        X[1 * N + i] = x1;
+        for (int j = 2; j < D_m; ++j) X[static_cast<size_t>(j) * N + i] = norm(rng_r);
+        if (y) {
+          double l0 = 1.5 * x0, l1 = 1.5 * x1, l2 = -1.2 * (x0 + x1);
+          double mx = std::max({l0, l1, l2});
+          double e0 = std::exp(l0 - mx), e1 = std::exp(l1 - mx), e2 = std::exp(l2 - mx);
+          double u = uni(rng_r) * (e0 + e1 + e2);
+          (*y)[i] = (u <= e0) ? 0.0 : ((u <= e0 + e1) ? 1.0 : 2.0);
+        }
+      }
+    };
+    gen_mc(N_tr_m, X_tr_m, &y_tr_m);
+    gen_mc(N_te_m, X_te_m, nullptr);
+    verify_roundtrip("Serialization MC Stage 5", tabweave::TaskType::Multiclass,
+                     tabweave::AblationStage::Stage5_FullBlend, C_m, X_tr_m, y_tr_m, X_te_m, N_tr_m, N_te_m, D_m, 125);
+
+    // C ABI serialize/deserialize + corruption rejection
+    tabweave_handle ch = tabweave_create(2, 5, C_m, 2, 126);
+    check_cond(ch != nullptr, "C ABI create for serialization");
+    check_cond(tabweave_fit(ch, X_tr_m.data(), y_tr_m.data(), N_tr_m, D_m) == 0, "C ABI fit for serialization");
+    std::vector<double> cp1(static_cast<size_t>(N_te_m) * C_m), cp2(static_cast<size_t>(N_te_m) * C_m);
+    std::vector<double> ct1(N_te_m), cn1(N_te_m), ct2(N_te_m), cn2(N_te_m);
+    check_cond(tabweave_predict_uncertainty(ch, X_te_m.data(), N_te_m, D_m, cp1.data(), ct1.data(), cn1.data()) == 0,
+               "C ABI predict_uncertainty original");
+    uint8_t* cbuf = nullptr;
+    size_t clen = 0;
+    check_cond(tabweave_serialize(ch, &cbuf, &clen) == 0 && cbuf != nullptr && clen > 32,
+               "C ABI tabweave_serialize succeeds");
+    tabweave_handle ch2 = tabweave_deserialize(cbuf, clen);
+    check_cond(ch2 != nullptr, "C ABI tabweave_deserialize succeeds");
+    check_cond(tabweave_predict_uncertainty(ch2, X_te_m.data(), N_te_m, D_m, cp2.data(), ct2.data(), cn2.data()) == 0,
+               "C ABI predict_uncertainty deserialized");
+    double c_diff = 0.0;
+    for (size_t i = 0; i < cp1.size(); ++i) c_diff = std::max(c_diff, std::abs(cp1[i] - cp2[i]));
+    for (int i = 0; i < N_te_m; ++i) {
+      c_diff = std::max(c_diff, std::abs(ct1[i] - ct2[i]));
+      c_diff = std::max(c_diff, std::abs(cn1[i] - cn2[i]));
+    }
+    check_cond(c_diff == 0.0, "C ABI serialize -> deserialize predictions & uncertainty match 0.0");
+
+    // Corruption rejection checks
+    std::vector<uint8_t> corrupt(cbuf, cbuf + clen);
+    corrupt[clen / 2] ^= 0x5Au;
+    bool flipped_rejected = false;
+    try {
+      (void)tabweave::TabWeaveModel::deserialize(corrupt.data(), corrupt.size());
+    } catch (const std::runtime_error&) {
+      flipped_rejected = true;
+    }
+    check_cond(flipped_rejected && tabweave_deserialize(corrupt.data(), corrupt.size()) == nullptr,
+               "Deserialization rejects bit-flipped payload");
+
+    std::vector<uint8_t> bad_magic(cbuf, cbuf + clen);
+    bad_magic[3] = '0';
+    bool magic_rejected = false;
+    try {
+      (void)tabweave::TabWeaveModel::deserialize(bad_magic.data(), bad_magic.size());
+    } catch (const std::runtime_error&) {
+      magic_rejected = true;
+    }
+    check_cond(magic_rejected && tabweave_deserialize(bad_magic.data(), bad_magic.size()) == nullptr,
+               "Deserialization rejects bad magic header");
+
+    bool trunc_rejected = false;
+    try {
+      (void)tabweave::TabWeaveModel::deserialize(cbuf, clen - 7);
+    } catch (const std::runtime_error&) {
+      trunc_rejected = true;
+    }
+    check_cond(trunc_rejected && tabweave_deserialize(cbuf, clen - 7) == nullptr,
+               "Deserialization rejects truncated buffer");
+
+    std::vector<uint8_t> extra_byte(cbuf, cbuf + clen);
+    extra_byte.push_back(0x00);
+    bool trail_rejected = false;
+    try {
+      (void)tabweave::TabWeaveModel::deserialize(extra_byte.data(), extra_byte.size());
+    } catch (const std::runtime_error&) {
+      trail_rejected = true;
+    }
+    check_cond(trail_rejected && tabweave_deserialize(extra_byte.data(), extra_byte.size()) == nullptr,
+               "Deserialization rejects trailing extra bytes");
+
+    tabweave_free_buffer(cbuf);
+    tabweave_destroy(ch2);
+    tabweave_destroy(ch);
+  }
+
+  // 12b. Sample weights: uniform identity, skewed directional shift, zero-weight tolerance, determinism, invalid rejection
+  {
+    std::mt19937 rng_w(12002);
+    std::normal_distribution<double> norm(0.0, 1.0);
+    std::uniform_real_distribution<double> uni(0.0, 1.0);
+    const int N_tr = 500, N_te = 150, D = 5;
+
+    // Regression: overlapping clusters (+/- 3.0 + 0.5*x0)
+    std::vector<double> X_tr(static_cast<size_t>(N_tr) * D), y_tr(N_tr), w_unif(N_tr, 3.7), w_pos_reg(N_tr);
+    std::vector<double> X_te(static_cast<size_t>(N_te) * D);
+    for (int i = 0; i < N_tr; ++i) {
+      for (int j = 0; j < D; ++j) X_tr[static_cast<size_t>(j) * N_tr + i] = norm(rng_w);
+      bool up = (i < N_tr / 2);
+      y_tr[i] = (up ? 3.0 : -3.0) + 0.5 * X_tr[0 * N_tr + i] + 0.2 * norm(rng_w);
+      w_pos_reg[i] = up ? 10.0 : 1.0;
+    }
+    for (int i = 0; i < N_te; ++i) {
+      for (int j = 0; j < D; ++j) X_te[static_cast<size_t>(j) * N_te + i] = norm(rng_w);
+    }
+
+    tabweave::ModelConfig cfg;
+    cfg.task = tabweave::TaskType::Regression;
+    cfg.stage = tabweave::AblationStage::Stage5_FullBlend;
+    cfg.seed = 201;
+    cfg.n_threads = 2;
+    tabweave::TabWeaveModel mr_u, mr_c, mr_s1, mr_s8;
+    mr_u.fit(X_tr.data(), y_tr.data(), N_tr, D, cfg);
+    mr_c.fit(X_tr.data(), y_tr.data(), N_tr, D, cfg, w_unif.data());
+    Eigen::MatrixXd pr_u = mr_u.predict(X_te.data(), N_te, D);
+    Eigen::MatrixXd pr_c = mr_c.predict(X_te.data(), N_te, D);
+    check_cond((pr_u - pr_c).cwiseAbs().maxCoeff() == 0.0, "Regression uniform weights (3.7) == unweighted (0.0)");
+
+    cfg.n_threads = 1;
+    mr_s1.fit(X_tr.data(), y_tr.data(), N_tr, D, cfg, w_pos_reg.data());
+    cfg.n_threads = 8;
+    mr_s8.fit(X_tr.data(), y_tr.data(), N_tr, D, cfg, w_pos_reg.data());
+    Eigen::MatrixXd pr_s1 = mr_s1.predict(X_te.data(), N_te, D);
+    Eigen::MatrixXd pr_s8 = mr_s8.predict(X_te.data(), N_te, D);
+    check_cond((pr_s1 - pr_s8).cwiseAbs().maxCoeff() == 0.0, "Weighted Regression 1T vs 8T == 0.0");
+    double reg_shift = pr_s8.mean() - pr_u.mean();
+    std::printf("  Test12b (Reg 10x shift) -> mean_shift=%+.3f\n", reg_shift);
+    check_cond(reg_shift > 1.5, "10x weight on +3 cluster shifts Regression mean by > 1.5");
+
+    // Binary: uniform, 5x positive weight shift, 10% zero weights, 1T vs 8T
+    std::vector<double> yb_tr(N_tr), wb_shift(N_tr), wb_zeros(N_tr, 1.0);
+    for (int i = 0; i < N_tr; ++i) {
+      double p = 1.0 / (1.0 + std::exp(-0.8 * X_tr[0 * N_tr + i]));
+      yb_tr[i] = (uni(rng_w) < p) ? 1.0 : 0.0;
+      wb_shift[i] = (yb_tr[i] > 0.5) ? 5.0 : 1.0;
+      if (i % 10 == 0) wb_zeros[i] = 0.0;
+    }
+    cfg.task = tabweave::TaskType::Binary;
+    cfg.use_ts_refinement = true;
+    cfg.n_threads = 2;
+    tabweave::TabWeaveModel mb_u, mb_c, mb_s1, mb_s8, mb_z;
+    mb_u.fit(X_tr.data(), yb_tr.data(), N_tr, D, cfg);
+    mb_c.fit(X_tr.data(), yb_tr.data(), N_tr, D, cfg, w_unif.data());
+    Eigen::MatrixXd pb_u = mb_u.predict(X_te.data(), N_te, D);
+    Eigen::MatrixXd pb_c = mb_c.predict(X_te.data(), N_te, D);
+    check_cond((pb_u - pb_c).cwiseAbs().maxCoeff() == 0.0, "Binary uniform weights (3.7) == unweighted (0.0)");
+
+    cfg.n_threads = 1;
+    mb_s1.fit(X_tr.data(), yb_tr.data(), N_tr, D, cfg, wb_shift.data());
+    cfg.n_threads = 8;
+    mb_s8.fit(X_tr.data(), yb_tr.data(), N_tr, D, cfg, wb_shift.data());
+    Eigen::MatrixXd pb_s1 = mb_s1.predict(X_te.data(), N_te, D);
+    Eigen::MatrixXd pb_s8 = mb_s8.predict(X_te.data(), N_te, D);
+    check_cond((pb_s1 - pb_s8).cwiseAbs().maxCoeff() == 0.0, "Weighted Binary 1T vs 8T == 0.0");
+    double bin_shift = pb_s8.mean() - pb_u.mean();
+    std::printf("  Test12b (Bin 5x pos shift) -> mean_shift=%+.3f\n", bin_shift);
+    check_cond(bin_shift > 0.10, "5x weight on positives shifts Binary mean prob by > 0.10");
+
+    mb_z.fit(X_tr.data(), yb_tr.data(), N_tr, D, cfg, wb_zeros.data());
+    Eigen::MatrixXd pb_z = mb_z.predict(X_te.data(), N_te, D);
+    check_cond(pb_z.allFinite() && pb_z.minCoeff() >= 0.0 && pb_z.maxCoeff() <= 1.0,
+               "10% zero-weight rows train cleanly with valid probabilities");
+
+    // Multiclass: uniform, 5x class-2 weight shift, 1T vs 8T
+    const int C_mc = 3;
+    std::vector<double> ym_tr(N_tr), wm_shift(N_tr);
+    for (int i = 0; i < N_tr; ++i) {
+      double u = uni(rng_w);
+      int c = (u < 0.33) ? 0 : ((u < 0.66) ? 1 : 2);
+      ym_tr[i] = static_cast<double>(c);
+      wm_shift[i] = (c == 2) ? 5.0 : 1.0;
+    }
+    cfg.task = tabweave::TaskType::Multiclass;
+    cfg.num_classes = C_mc;
+    cfg.n_threads = 2;
+    tabweave::TabWeaveModel mm_u, mm_c, mm_s1, mm_s8;
+    mm_u.fit(X_tr.data(), ym_tr.data(), N_tr, D, cfg);
+    mm_c.fit(X_tr.data(), ym_tr.data(), N_tr, D, cfg, w_unif.data());
+    Eigen::MatrixXd pm_u = mm_u.predict(X_te.data(), N_te, D);
+    Eigen::MatrixXd pm_c = mm_c.predict(X_te.data(), N_te, D);
+    check_cond((pm_u - pm_c).cwiseAbs().maxCoeff() == 0.0, "Multiclass uniform weights (3.7) == unweighted (0.0)");
+
+    cfg.n_threads = 1;
+    mm_s1.fit(X_tr.data(), ym_tr.data(), N_tr, D, cfg, wm_shift.data());
+    cfg.n_threads = 8;
+    mm_s8.fit(X_tr.data(), ym_tr.data(), N_tr, D, cfg, wm_shift.data());
+    Eigen::MatrixXd pm_s1 = mm_s1.predict(X_te.data(), N_te, D);
+    Eigen::MatrixXd pm_s8 = mm_s8.predict(X_te.data(), N_te, D);
+    check_cond((pm_s1 - pm_s8).cwiseAbs().maxCoeff() == 0.0, "Weighted Multiclass 1T vs 8T == 0.0");
+    double mc_shift = pm_s8.col(2).mean() - pm_u.col(2).mean();
+    std::printf("  Test12b (MC 5x class-2 shift) -> mean_shift=%+.3f\n", mc_shift);
+    check_cond(mc_shift > 0.10, "5x weight on class 2 shifts Multiclass mean P(class 2) by > 0.10");
+
+    // Invalid weights rejection (C++ and C ABI)
+    cfg.task = tabweave::TaskType::Regression;
+    cfg.num_classes = 1;
+    tabweave_handle ch_bad = tabweave_create(0, 5, 1, 1, 42);
+    auto test_bad_weight = [&](const char* wlabel, std::vector<double> wbad) {
+      bool threw = false;
+      try {
+        tabweave::TabWeaveModel mbad;
+        mbad.fit(X_tr.data(), y_tr.data(), N_tr, D, cfg, wbad.data());
+      } catch (const std::invalid_argument&) {
+        threw = true;
+      }
+      int rc = tabweave_fit_weighted(ch_bad, X_tr.data(), y_tr.data(), wbad.data(), N_tr, D);
+      check_cond(threw && rc == -1, wlabel);
+    };
+    { std::vector<double> w(N_tr, 1.0); w[5] = -0.1; test_bad_weight("Negative weight rejected", w); }
+    { std::vector<double> w(N_tr, 1.0); w[5] = std::numeric_limits<double>::quiet_NaN(); test_bad_weight("NaN weight rejected", w); }
+    { std::vector<double> w(N_tr, 1.0); w[5] = std::numeric_limits<double>::infinity(); test_bad_weight("Inf weight rejected", w); }
+    { std::vector<double> w(N_tr, 0.0); test_bad_weight("All-zero weights rejected", w); }
+    tabweave_destroy(ch_bad);
+  }
+
+  // 12c. OOF export, blend weights & uncertainty quantification (+ chunked >32768 parity)
+  {
+    std::mt19937 rng_u(12003);
+    std::normal_distribution<double> norm(0.0, 1.0);
+    const int N_tr = 450, D = 6;
+    std::vector<double> X_tr(static_cast<size_t>(N_tr) * D), y_tr(N_tr);
+    for (int i = 0; i < N_tr; ++i) {
+      for (int j = 0; j < D; ++j) X_tr[static_cast<size_t>(j) * N_tr + i] = norm(rng_u);
+      double x0 = X_tr[0 * N_tr + i], x1 = X_tr[1 * N_tr + i];
+      y_tr[i] = 2.0 * x0 * (x1 > 0.0 ? 1.0 : -1.0) + std::sin(X_tr[2 * N_tr + i]) + 0.2 * norm(rng_u);
+    }
+
+    tabweave_handle ch = tabweave_create(0, 5, 1, 4, 303);
+    check_cond(tabweave_fit(ch, X_tr.data(), y_tr.data(), N_tr, D) == 0, "Test12c C ABI fit");
+    check_cond(tabweave_n_train(ch) == N_tr, "tabweave_n_train matches N_tr");
+    std::vector<double> oof_c(N_tr);
+    check_cond(tabweave_get_oof(ch, oof_c.data(), N_tr, 1) == 0, "tabweave_get_oof succeeds");
+    double bw_c[8];
+    check_cond(tabweave_blend_weights(ch, bw_c) == 0, "tabweave_blend_weights succeeds");
+
+    tabweave::ModelConfig cfg1;
+    cfg1.task = tabweave::TaskType::Regression;
+    cfg1.stage = tabweave::AblationStage::Stage5_FullBlend;
+    cfg1.seed = 303;
+    cfg1.n_threads = 1;
+    tabweave::TabWeaveModel m1;
+    m1.fit(X_tr.data(), y_tr.data(), N_tr, D, cfg1);
+
+    cfg1.n_threads = 4;
+    tabweave::TabWeaveModel m4;
+    m4.fit(X_tr.data(), y_tr.data(), N_tr, D, cfg1);
+
+    double oof_diff = 0.0;
+    for (int i = 0; i < N_tr; ++i) oof_diff = std::max(oof_diff, std::abs(oof_c[i] - m4.train_oof_preds(i, 0)));
+    auto bw_cpp = m4.blend_weights();
+    double bw_diff = 0.0;
+    for (int k = 0; k < 8; ++k) bw_diff = std::max(bw_diff, std::abs(bw_c[k] - bw_cpp[k]));
+    check_cond(oof_diff == 0.0 && m4.train_oof_preds.allFinite(), "C++ & C ABI OOF predictions match 0.0 and finite");
+    check_cond(bw_diff == 0.0, "C++ & C ABI blend_weights match 0.0");
+
+    // Chunked test uncertainty (> kTestChunk = 32768)
+    const int N_big = 33000;
+    std::vector<double> X_big(static_cast<size_t>(N_big) * D);
+    for (int j = 0; j < D; ++j) {
+      for (int i = 0; i < N_big; ++i) {
+        X_big[static_cast<size_t>(j) * N_big + i] = norm(rng_u);
+      }
+    }
+    Eigen::MatrixXd p_big, p_big_u, p_big_1;
+    Eigen::VectorXd tstd_big, nstd_big, tstd_1, nstd_1;
+    p_big = m4.predict(X_big.data(), N_big, D);
+    m4.predict_with_uncertainty(X_big.data(), N_big, D, p_big_u, tstd_big, nstd_big);
+    m1.predict_with_uncertainty(X_big.data(), N_big, D, p_big_1, tstd_1, nstd_1);
+
+    check_cond((p_big - p_big_u).cwiseAbs().maxCoeff() == 0.0,
+               "predict_with_uncertainty predictions == predict() (0.0)");
+    check_cond(tstd_big.allFinite() && tstd_big.minCoeff() >= 0.0 && tstd_big.maxCoeff() > 0.0,
+               "tree_std is finite, non-negative, and strictly positive on Stage 5");
+    check_cond(nstd_big.allFinite() && nstd_big.minCoeff() >= 0.0,
+               "nn_std is finite and non-negative");
+    check_cond((p_big_u - p_big_1).cwiseAbs().maxCoeff() == 0.0 &&
+                   (tstd_big - tstd_1).cwiseAbs().maxCoeff() == 0.0 &&
+                   (nstd_big - nstd_1).cwiseAbs().maxCoeff() == 0.0,
+               "predict_with_uncertainty is bitwise identical 1T vs 4T on n_test=33000");
+
+    // Slice parity for kTestChunk boundary
+    const int n_c1 = 32768, n_c2 = N_big - n_c1;
+    auto extract_slice = [&](int off, int len) {
+      std::vector<double> xs(static_cast<size_t>(len) * D);
+      for (int j = 0; j < D; ++j) {
+        std::memcpy(xs.data() + static_cast<size_t>(j) * len,
+                    X_big.data() + static_cast<size_t>(j) * N_big + off,
+                    static_cast<size_t>(len) * sizeof(double));
+      }
+      return xs;
+    };
+    auto xs1 = extract_slice(0, n_c1);
+    auto xs2 = extract_slice(n_c1, n_c2);
+    Eigen::MatrixXd ps1, ps2;
+    Eigen::VectorXd ts1, ns1, ts2, ns2;
+    m4.predict_with_uncertainty(xs1.data(), n_c1, D, ps1, ts1, ns1);
+    m4.predict_with_uncertainty(xs2.data(), n_c2, D, ps2, ts2, ns2);
+    double chunk_diff = std::max({
+        (p_big_u.topRows(n_c1) - ps1).cwiseAbs().maxCoeff(),
+        (p_big_u.bottomRows(n_c2) - ps2).cwiseAbs().maxCoeff(),
+        (tstd_big.head(n_c1) - ts1).cwiseAbs().maxCoeff(),
+        (tstd_big.tail(n_c2) - ts2).cwiseAbs().maxCoeff(),
+        (nstd_big.head(n_c1) - ns1).cwiseAbs().maxCoeff(),
+        (nstd_big.tail(n_c2) - ns2).cwiseAbs().maxCoeff()
+    });
+    check_cond(chunk_diff == 0.0, "Chunked predict_with_uncertainty (>32768) matches sliced evaluation (0.0)");
+
+    tabweave_destroy(ch);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -1154,6 +1591,7 @@ int main() {
   run_test9_wave2_chunked_cat_and_mode_grid();
   run_test10_wave4_direct_tabm_obv_and_multiclass();
   run_test11_wave5b_fitness_upgrades();
+  run_test12_wave5c_production();
   std::printf("=== ALL TESTS PASSED ===\n");
   return 0;
 }

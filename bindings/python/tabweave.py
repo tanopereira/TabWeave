@@ -2,13 +2,26 @@
 
 from __future__ import annotations
 
+import copy
 import ctypes
 import math
 import os
+import pickle
 import random
 import sys
 from pathlib import Path
-from typing import Any, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
+
+_BLEND_WEIGHT_NAMES = (
+    "SmoothBase",
+    "SlopeTrees",
+    "ResidualMLP",
+    "DirectTabM",
+    "ObliviousTable",
+    "RefineTrees",
+    "UncertaintyGate",
+    "Bias",
+)
 
 try:
     import numpy as np  # type: ignore
@@ -52,6 +65,7 @@ class _TabWeaveLib:
         self.lib = ctypes.CDLL(path)
 
         c_double_p = ctypes.POINTER(ctypes.c_double)
+        c_uint8_p = ctypes.POINTER(ctypes.c_uint8)
 
         self.lib.tabweave_create.argtypes = [
             ctypes.c_int,
@@ -110,6 +124,16 @@ class _TabWeaveLib:
         ]
         self.lib.tabweave_fit.restype = ctypes.c_int
 
+        self.lib.tabweave_fit_weighted.argtypes = [
+            ctypes.c_void_p,
+            c_double_p,
+            c_double_p,
+            c_double_p,
+            ctypes.c_int,
+            ctypes.c_int,
+        ]
+        self.lib.tabweave_fit_weighted.restype = ctypes.c_int
+
         self.lib.tabweave_predict.argtypes = [
             ctypes.c_void_p,
             c_double_p,
@@ -119,8 +143,36 @@ class _TabWeaveLib:
         ]
         self.lib.tabweave_predict.restype = ctypes.c_int
 
+        self.lib.tabweave_predict_uncertainty.argtypes = [
+            ctypes.c_void_p,
+            c_double_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            c_double_p,
+            c_double_p,
+            c_double_p,
+        ]
+        self.lib.tabweave_predict_uncertainty.restype = ctypes.c_int
+
         self.lib.tabweave_out_dim.argtypes = [ctypes.c_void_p]
         self.lib.tabweave_out_dim.restype = ctypes.c_int
+
+        self.lib.tabweave_n_train.argtypes = [ctypes.c_void_p]
+        self.lib.tabweave_n_train.restype = ctypes.c_int
+
+        self.lib.tabweave_get_oof.argtypes = [
+            ctypes.c_void_p,
+            c_double_p,
+            ctypes.c_int,
+            ctypes.c_int,
+        ]
+        self.lib.tabweave_get_oof.restype = ctypes.c_int
+
+        self.lib.tabweave_blend_weights.argtypes = [
+            ctypes.c_void_p,
+            c_double_p,
+        ]
+        self.lib.tabweave_blend_weights.restype = ctypes.c_int
 
         self.lib.tabweave_importances.argtypes = [
             ctypes.c_void_p,
@@ -131,6 +183,19 @@ class _TabWeaveLib:
 
         self.lib.tabweave_temp_scale.argtypes = [ctypes.c_void_p]
         self.lib.tabweave_temp_scale.restype = ctypes.c_double
+
+        self.lib.tabweave_serialize.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(c_uint8_p),
+            ctypes.POINTER(ctypes.c_size_t),
+        ]
+        self.lib.tabweave_serialize.restype = ctypes.c_int
+
+        self.lib.tabweave_free_buffer.argtypes = [c_uint8_p]
+        self.lib.tabweave_free_buffer.restype = None
+
+        self.lib.tabweave_deserialize.argtypes = [c_uint8_p, ctypes.c_size_t]
+        self.lib.tabweave_deserialize.restype = ctypes.c_void_p
 
         self.lib.tabweave_fit_predict.argtypes = [
             c_double_p,
@@ -242,6 +307,8 @@ class _BaseTabWeave:
         self.out_dim_: int = 1
         self.temp_scale_: float = 1.0
         self.feature_importances_: Any = []
+        self.oof_predictions_: Any = None
+        self.blend_weights_: Dict[str, float] = {}
 
     def __del__(self) -> None:
         self.close()
@@ -260,21 +327,91 @@ class _BaseTabWeave:
     def __exit__(self, exc_type, exc, tb) -> None:
         self.close()
 
-    def __copy__(self):
-        raise TypeError("TabWeave model handles cannot be shallow-copied")
+    def to_bytes(self) -> bytes:
+        if not self._handle:
+            raise RuntimeError("Model is not fitted yet")
+        buf_ptr = ctypes.POINTER(ctypes.c_uint8)()
+        length = ctypes.c_size_t(0)
+        rc = self._lib.tabweave_serialize(
+            self._handle, ctypes.byref(buf_ptr), ctypes.byref(length)
+        )
+        try:
+            if rc != 0 or not buf_ptr or int(length.value) == 0:
+                raise RuntimeError(f"tabweave_serialize failed with code {rc}")
+            return ctypes.string_at(buf_ptr, int(length.value))
+        finally:
+            if buf_ptr:
+                self._lib.tabweave_free_buffer(buf_ptr)
 
-    def __deepcopy__(self, memo):
-        raise TypeError("TabWeave model handles cannot be deep-copied")
+    def _restore_from_bytes(self, blob: bytes) -> None:
+        self.close()
+        if not isinstance(blob, (bytes, bytearray, memoryview)) or len(blob) < 16:
+            raise ValueError("Serialized TabWeave payload must be >= 16 bytes")
+        raw = bytes(blob)
+        arr = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw)
+        h = self._lib.tabweave_deserialize(arr, ctypes.c_size_t(len(raw)))
+        if not h:
+            raise RuntimeError("tabweave_deserialize failed (corrupt or incompatible blob)")
+        self._handle = h
 
     def __getstate__(self):
-        raise TypeError("TabWeave model handles cannot be pickled")
+        state = dict(self.__dict__)
+        state.pop("_lib", None)
+        state.pop("_handle", None)
+        state["_serialized_bytes"] = self.to_bytes() if self._handle else None
+        return state
 
-    def _fit_core(self, X, y, num_classes: int) -> None:
+    def __setstate__(self, state):
+        s = dict(state)
+        blob = s.pop("_serialized_bytes", None)
+        self.__dict__.update(s)
+        self._lib = _get_lib().lib
+        self._handle = None
+        if blob is not None:
+            self._restore_from_bytes(blob)
+
+    def __copy__(self):
+        cls = self.__class__
+        clone = cls.__new__(cls)
+        clone.__setstate__(self.__getstate__())
+        return clone
+
+    def __deepcopy__(self, memo):
+        cls = self.__class__
+        clone = cls.__new__(cls)
+        memo[id(self)] = clone
+        state = self.__getstate__()
+        blob = state.pop("_serialized_bytes", None)
+        cloned_state = copy.deepcopy(state, memo)
+        cloned_state["_serialized_bytes"] = blob
+        clone.__setstate__(cloned_state)
+        return clone
+
+    def save(self, path) -> None:
+        with open(path, "wb") as f:
+            pickle.dump(self, f, protocol=pickle.HIGHEST_PROTOCOL)
+
+    @classmethod
+    def load(cls, path):
+        with open(path, "rb") as f:
+            obj = pickle.load(f)
+        if not isinstance(obj, cls):
+            raise TypeError(f"Expected {cls.__name__}, got {type(obj).__name__}")
+        return obj
+
+    def _fit_core(self, X, y, num_classes: int, sample_weight=None) -> None:
         self.close()
         x_ptr, n_rows, n_cols, _x_keep = _to_col_major_buffer(X)
         y_ptr, n_y, _y_keep = _to_double_vec(y)
         if n_y != n_rows:
             raise ValueError(f"y length ({n_y}) != X rows ({n_rows})")
+        w_ptr = None
+        _w_keep = None
+        if sample_weight is not None:
+            w_ptr, n_w, _w_keep = _to_double_vec(sample_weight)
+            if n_w != n_rows:
+                raise ValueError(f"sample_weight length ({n_w}) != X rows ({n_rows})")
+
         handle = self._lib.tabweave_create(
             self.task_type, self.stage, num_classes, self.n_threads, self.seed
         )
@@ -288,7 +425,14 @@ class _BaseTabWeave:
             self._lib.tabweave_set_tree_options(
                 handle, self.min_child_cnt, self.enable_regime_gain, self.regime_alpha
             )
-            rc = self._lib.tabweave_fit(handle, x_ptr, y_ptr, n_rows, n_cols)
+            if w_ptr is not None:
+                rc = self._lib.tabweave_fit_weighted(
+                    handle, x_ptr, y_ptr, w_ptr, n_rows, n_cols
+                )
+                if rc == -1:
+                    raise ValueError("Invalid sample_weight (must be finite, non-negative, positive sum)")
+            else:
+                rc = self._lib.tabweave_fit(handle, x_ptr, y_ptr, n_rows, n_cols)
             if rc != 0:
                 raise RuntimeError(f"tabweave_fit failed with code {rc}")
         except Exception:
@@ -307,6 +451,50 @@ class _BaseTabWeave:
             )
         else:
             self.feature_importances_ = []
+
+        bw_buf = (ctypes.c_double * 8)()
+        if self._lib.tabweave_blend_weights(handle, bw_buf) == 0:
+            self.blend_weights_ = {
+                name: float(bw_buf[i]) for i, name in enumerate(_BLEND_WEIGHT_NAMES)
+            }
+        else:
+            self.blend_weights_ = {}
+
+        n_oof = int(self._lib.tabweave_n_train(handle))
+        if n_oof == n_rows and self.out_dim_ > 0:
+            if _HAS_NUMPY:
+                oof_arr = np.empty((n_rows, self.out_dim_), dtype=np.float64, order="F")
+                rc_oof = self._lib.tabweave_get_oof(
+                    handle,
+                    oof_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    n_rows,
+                    self.out_dim_,
+                )
+                if rc_oof == 0:
+                    self.oof_predictions_ = (
+                        oof_arr.ravel()
+                        if self.out_dim_ == 1
+                        else np.ascontiguousarray(oof_arr)
+                    )
+                else:
+                    self.oof_predictions_ = None
+            else:
+                oof_buf = (ctypes.c_double * (n_rows * self.out_dim_))()
+                rc_oof = self._lib.tabweave_get_oof(
+                    handle, oof_buf, n_rows, self.out_dim_
+                )
+                if rc_oof == 0:
+                    if self.out_dim_ == 1:
+                        self.oof_predictions_ = [float(oof_buf[i]) for i in range(n_rows)]
+                    else:
+                        self.oof_predictions_ = [
+                            [float(oof_buf[c * n_rows + i]) for c in range(self.out_dim_)]
+                            for i in range(n_rows)
+                        ]
+                else:
+                    self.oof_predictions_ = None
+        else:
+            self.oof_predictions_ = None
 
     def _predict_raw(self, X):
         if not self._handle:
@@ -338,6 +526,49 @@ class _BaseTabWeave:
             for i in range(n_rows)
         ]
 
+    def _predict_with_uncertainty_raw(self, X):
+        if not self._handle:
+            raise RuntimeError("Model is not fitted yet")
+        x_ptr, n_rows, n_cols, _x_keep = _to_col_major_buffer(X)
+        if n_cols != self.n_features_:
+            raise ValueError(f"Expected {self.n_features_} features, got {n_cols}")
+        if _HAS_NUMPY:
+            out = np.empty((n_rows, self.out_dim_), dtype=np.float64, order="F")
+            tstd = np.empty(n_rows, dtype=np.float64)
+            nstd = np.empty(n_rows, dtype=np.float64)
+            rc = self._lib.tabweave_predict_uncertainty(
+                self._handle,
+                x_ptr,
+                n_rows,
+                n_cols,
+                out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                tstd.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                nstd.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            )
+            if rc != 0:
+                raise RuntimeError(f"tabweave_predict_uncertainty failed with code {rc}")
+            preds = out.ravel() if self.out_dim_ == 1 else np.ascontiguousarray(out)
+            return preds, tstd, nstd
+
+        buf = (ctypes.c_double * (n_rows * self.out_dim_))()
+        t_buf = (ctypes.c_double * n_rows)()
+        n_buf = (ctypes.c_double * n_rows)()
+        rc = self._lib.tabweave_predict_uncertainty(
+            self._handle, x_ptr, n_rows, n_cols, buf, t_buf, n_buf
+        )
+        if rc != 0:
+            raise RuntimeError(f"tabweave_predict_uncertainty failed with code {rc}")
+        if self.out_dim_ == 1:
+            preds = [float(buf[i]) for i in range(n_rows)]
+        else:
+            preds = [
+                [float(buf[c * n_rows + i]) for c in range(self.out_dim_)]
+                for i in range(n_rows)
+            ]
+        tstd_l = [float(t_buf[i]) for i in range(n_rows)]
+        nstd_l = [float(n_buf[i]) for i in range(n_rows)]
+        return preds, tstd_l, nstd_l
+
 
 class TabWeaveRegressor(_BaseTabWeave):
     def __init__(
@@ -362,12 +593,15 @@ class TabWeaveRegressor(_BaseTabWeave):
             regime_alpha=regime_alpha,
         )
 
-    def fit(self, X, y) -> "TabWeaveRegressor":
-        self._fit_core(X, y, num_classes=1)
+    def fit(self, X, y, sample_weight=None) -> "TabWeaveRegressor":
+        self._fit_core(X, y, num_classes=1, sample_weight=sample_weight)
         return self
 
     def predict(self, X):
         return self._predict_raw(X)
+
+    def predict_with_uncertainty(self, X):
+        return self._predict_with_uncertainty_raw(X)
 
 
 class TabWeaveClassifier(_BaseTabWeave):
@@ -395,7 +629,15 @@ class TabWeaveClassifier(_BaseTabWeave):
         )
         self.classes_: List[Any] = []
 
-    def fit(self, X, y) -> "TabWeaveClassifier":
+    def _raw_to_proba(self, raw):
+        if self.task_type == 1:
+            if _HAS_NUMPY:
+                p1 = np.asarray(raw, dtype=np.float64)
+                return np.column_stack([1.0 - p1, p1])
+            return [[1.0 - p, p] for p in raw]
+        return raw
+
+    def fit(self, X, y, sample_weight=None) -> "TabWeaveClassifier":
         if _HAS_NUMPY and (isinstance(y, np.ndarray) or hasattr(y, "to_numpy") or hasattr(y, "__array__")):
             arr = np.asarray(y)
             if arr.ndim == 2 and arr.shape[1] == 1:
@@ -415,22 +657,22 @@ class TabWeaveClassifier(_BaseTabWeave):
         if len(uniq) == 2:
             self.task_type = 1
             y_bin = [1.0 if v == uniq[-1] else 0.0 for v in y_list]
-            self._fit_core(X, y_bin, num_classes=1)
+            self._fit_core(X, y_bin, num_classes=1, sample_weight=sample_weight)
+            if self.oof_predictions_ is not None:
+                self.oof_predictions_ = self._raw_to_proba(self.oof_predictions_)
         else:
             self.task_type = 2
             cls_map = {v: idx for idx, v in enumerate(uniq)}
             y_mc = [float(cls_map[v]) for v in y_list]
-            self._fit_core(X, y_mc, num_classes=len(uniq))
+            self._fit_core(X, y_mc, num_classes=len(uniq), sample_weight=sample_weight)
         return self
 
     def predict_proba(self, X):
-        raw = self._predict_raw(X)
-        if self.task_type == 1:
-            if _HAS_NUMPY:
-                p1 = np.asarray(raw, dtype=np.float64)
-                return np.column_stack([1.0 - p1, p1])
-            return [[1.0 - p, p] for p in raw]
-        return raw
+        return self._raw_to_proba(self._predict_raw(X))
+
+    def predict_with_uncertainty(self, X):
+        raw, tstd, nstd = self._predict_with_uncertainty_raw(X)
+        return self._raw_to_proba(raw), tstd, nstd
 
     def predict(self, X):
         probs = self.predict_proba(X)
@@ -476,11 +718,75 @@ def _smoke_test() -> None:
     mc_preds = mc.predict(X_te)
     mc_acc = sum(1 for a, b in zip(ym_te, mc_preds) if a == b) / len(ym_te)
 
+    assert rmse < 0.8 and acc > 0.80 and mc_acc > 0.75 and len(clf.feature_importances_) == 3
+
+    # Wave 5C checks: pickle, deepcopy, OOF, blend_weights, uncertainty, sample_weight
+    def _max_abs_diff(a, b):
+        if _HAS_NUMPY:
+            return float(np.max(np.abs(np.asarray(a) - np.asarray(b))))
+        if a and isinstance(a[0], list):
+            return max(abs(x - y) for r1, r2 in zip(a, b) for x, y in zip(r1, r2))
+        return max(abs(x - y) for x, y in zip(a, b))
+
+    for name, mod, pred_fn in [
+        ("reg", reg, lambda m, x: m.predict(x)),
+        ("bin", clf, lambda m, x: m.predict_proba(x)),
+        ("mc", mc, lambda m, x: m.predict_proba(x)),
+    ]:
+        assert len(mod.blend_weights_) == 8 and set(mod.blend_weights_.keys()) == set(_BLEND_WEIGHT_NAMES)
+        assert mod.oof_predictions_ is not None and len(mod.oof_predictions_) == len(X_tr)
+
+        p_orig, ts_orig, ns_orig = mod.predict_with_uncertainty(X_te)
+        assert _max_abs_diff(p_orig, pred_fn(mod, X_te)) == 0.0, f"{name}: unc preds mismatch"
+        assert all(math.isfinite(float(v)) and float(v) >= 0.0 for v in ts_orig)
+        assert all(math.isfinite(float(v)) and float(v) >= 0.0 for v in ns_orig)
+
+        mod_pkl = pickle.loads(pickle.dumps(mod))
+        p_pkl, ts_pkl, ns_pkl = mod_pkl.predict_with_uncertainty(X_te)
+        assert _max_abs_diff(p_orig, p_pkl) == 0.0, f"{name}: pickle pred mismatch"
+        assert _max_abs_diff(ts_orig, ts_pkl) == 0.0, f"{name}: pickle tstd mismatch"
+        assert _max_abs_diff(ns_orig, ns_pkl) == 0.0, f"{name}: pickle nstd mismatch"
+
+        mod_cp = copy.deepcopy(mod)
+        assert mod_cp._handle != mod._handle
+        p_cp = pred_fn(mod_cp, X_te)
+        assert _max_abs_diff(p_orig, p_cp) == 0.0, f"{name}: deepcopy mismatch"
+        mod_cp.close()
+        mod_pkl.close()
+
+    # Binary OOF shape check: (n_train, 2)
+    assert len(clf.oof_predictions_[0]) == 2
+    assert len(mc.oof_predictions_[0]) == 3
+
+    # Uniform sample_weight == unweighted (0.0 diff) + skewed sample_weight shifts predictions
+    w_unif = [3.7] * len(X_tr)
+    reg_unif = TabWeaveRegressor(stage=5, n_threads=2, seed=42).fit(X_tr, y_tr, sample_weight=w_unif)
+    assert _max_abs_diff(preds, reg_unif.predict(X_te)) == 0.0
+
+    # Pure aleatoric overlap: 10x weight on y=+3/+1 shifts Bayes prediction clearly upward
+    X_ov = [[rng.gauss(0.0, 1.0), rng.gauss(0.0, 1.0)] for _ in range(160)]
+    y_ov_reg = [3.0 if i < 80 else -3.0 for i in range(160)]
+    y_ov_bin = [1 if i < 80 else 0 for i in range(160)]
+    w_ov_skew = [10.0 if i < 80 else 1.0 for i in range(160)]
+    X_ov_te = [[rng.gauss(0.0, 1.0), rng.gauss(0.0, 1.0)] for _ in range(40)]
+
+    r_ov_u = TabWeaveRegressor(stage=5, n_threads=2, seed=42).fit(X_ov, y_ov_reg)
+    r_ov_s = TabWeaveRegressor(stage=5, n_threads=2, seed=42).fit(X_ov, y_ov_reg, sample_weight=w_ov_skew)
+    pr_ov_u = r_ov_u.predict(X_ov_te)
+    pr_ov_s = r_ov_s.predict(X_ov_te)
+    assert (sum(pr_ov_s) / len(pr_ov_s)) > (sum(pr_ov_u) / len(pr_ov_u)) + 1.2
+
+    c_ov_u = TabWeaveClassifier(stage=5, n_threads=2, seed=42).fit(X_ov, y_ov_bin)
+    c_ov_s = TabWeaveClassifier(stage=5, n_threads=2, seed=42).fit(X_ov, y_ov_bin, sample_weight=w_ov_skew)
+    pb_ov_u = [r[1] for r in c_ov_u.predict_proba(X_ov_te)]
+    pb_ov_s = [r[1] for r in c_ov_s.predict_proba(X_ov_te)]
+    assert (sum(pb_ov_s) / len(pb_ov_s)) > (sum(pb_ov_u) / len(pb_ov_u)) + 0.25
+
     print(
         f"[Python Smoke Test] RMSE={rmse:.4f}, BinAcc={acc:.4f} (T_scale={clf.temp_scale_:.3f}), "
-        f"McAcc={mc_acc:.4f} (T_scale={mc.temp_scale_:.3f}), imp_len={len(clf.feature_importances_)}"
+        f"McAcc={mc_acc:.4f} (T_scale={mc.temp_scale_:.3f}), imp_len={len(clf.feature_importances_)}, "
+        f"Wave5C(pickle/copy/weights/oof/unc)=OK"
     )
-    assert rmse < 0.8 and acc > 0.80 and mc_acc > 0.75 and len(clf.feature_importances_) == 3
 
 
 if __name__ == "__main__":

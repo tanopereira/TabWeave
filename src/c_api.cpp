@@ -1,7 +1,9 @@
 #include "tabweave/c_api.h"
 #include "tabweave/tabweave_model.hpp"
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <memory>
@@ -125,11 +127,16 @@ void tabweave_destroy(tabweave_handle handle) {
 
 int tabweave_fit(tabweave_handle handle, const double* X_train_col_major, const double* y_train,
                  int n_train, int d_cols) {
+  return tabweave_fit_weighted(handle, X_train_col_major, y_train, nullptr, n_train, d_cols);
+}
+
+int tabweave_fit_weighted(tabweave_handle handle, const double* X_train_col_major, const double* y_train,
+                          const double* sample_weight, int n_train, int d_cols) {
   if (!handle || !X_train_col_major || !y_train || n_train <= 0 || d_cols <= 0) return -1;
   auto* w = static_cast<TabWeaveWrapper*>(handle);
   try {
     tabweave::TabWeaveModel tmp;
-    tmp.fit(X_train_col_major, y_train, n_train, d_cols, w->cfg);
+    tmp.fit(X_train_col_major, y_train, n_train, d_cols, w->cfg, sample_weight);
     w->model = std::move(tmp);
     w->is_fitted = true;
     return 0;
@@ -158,10 +165,65 @@ int tabweave_predict(tabweave_handle handle, const double* X_test_col_major,
   }
 }
 
+int tabweave_predict_uncertainty(tabweave_handle handle, const double* X_test_col_major,
+                                 int n_test, int d_cols, double* preds_out_col_major,
+                                 double* tree_std_out, double* nn_std_out) {
+  if (!handle || !X_test_col_major || !preds_out_col_major || n_test < 0 || d_cols <= 0) return -1;
+  auto* w = static_cast<TabWeaveWrapper*>(handle);
+  if (!w->is_fitted || d_cols != w->model.n_features) return -1;
+  if (n_test == 0) return 0;
+  try {
+    Eigen::MatrixXd preds;
+    Eigen::VectorXd tstd, nstd;
+    w->model.predict_with_uncertainty(X_test_col_major, n_test, d_cols, preds, tstd, nstd);
+    std::memcpy(preds_out_col_major, preds.data(),
+                static_cast<size_t>(preds.size()) * sizeof(double));
+    if (tree_std_out && tstd.size() == n_test) {
+      std::memcpy(tree_std_out, tstd.data(), static_cast<size_t>(n_test) * sizeof(double));
+    }
+    if (nn_std_out && nstd.size() == n_test) {
+      std::memcpy(nn_std_out, nstd.data(), static_cast<size_t>(n_test) * sizeof(double));
+    }
+    return 0;
+  } catch (const std::invalid_argument&) {
+    return -1;
+  } catch (...) {
+    return -2;
+  }
+}
+
 int tabweave_out_dim(tabweave_handle handle) {
   if (!handle) return 0;
   auto* w = static_cast<TabWeaveWrapper*>(handle);
   return w->is_fitted ? w->model.out_dim : w->cfg.num_classes;
+}
+
+int tabweave_n_train(tabweave_handle handle) {
+  if (!handle) return 0;
+  auto* w = static_cast<TabWeaveWrapper*>(handle);
+  return w->is_fitted ? static_cast<int>(w->model.train_oof_preds.rows()) : 0;
+}
+
+int tabweave_get_oof(tabweave_handle handle, double* oof_out_col_major, int n_train, int out_dim) {
+  if (!handle || !oof_out_col_major || n_train <= 0 || out_dim <= 0) return -1;
+  auto* w = static_cast<TabWeaveWrapper*>(handle);
+  if (!w->is_fitted) return -1;
+  if (w->model.train_oof_preds.rows() != n_train ||
+      w->model.train_oof_preds.cols() != out_dim) {
+    return -1;
+  }
+  std::memcpy(oof_out_col_major, w->model.train_oof_preds.data(),
+              static_cast<size_t>(n_train) * static_cast<size_t>(out_dim) * sizeof(double));
+  return 0;
+}
+
+int tabweave_blend_weights(tabweave_handle handle, double* weights_out_8) {
+  if (!handle || !weights_out_8) return -1;
+  auto* w = static_cast<TabWeaveWrapper*>(handle);
+  if (!w->is_fitted) return -1;
+  std::array<double, 8> bw = w->model.blend_weights();
+  for (int i = 0; i < 8; ++i) weights_out_8[i] = bw[i];
+  return 0;
 }
 
 int tabweave_importances(tabweave_handle handle, double* imp_out, int d_cols) {
@@ -183,6 +245,43 @@ double tabweave_temp_scale(tabweave_handle handle) {
   if (!handle) return 1.0;
   auto* w = static_cast<TabWeaveWrapper*>(handle);
   return w->is_fitted ? w->model.temp_scale : 1.0;
+}
+
+int tabweave_serialize(tabweave_handle handle, uint8_t** out_buf, size_t* out_len) {
+  if (!handle || !out_buf || !out_len) return -1;
+  *out_buf = nullptr;
+  *out_len = 0;
+  auto* w = static_cast<TabWeaveWrapper*>(handle);
+  if (!w->is_fitted || !w->model.is_fitted) return -1;
+  try {
+    std::vector<uint8_t> bytes = w->model.serialize();
+    if (bytes.empty()) return -2;
+    uint8_t* raw = static_cast<uint8_t*>(std::malloc(bytes.size()));
+    if (!raw) return -2;
+    std::memcpy(raw, bytes.data(), bytes.size());
+    *out_buf = raw;
+    *out_len = bytes.size();
+    return 0;
+  } catch (...) {
+    return -2;
+  }
+}
+
+void tabweave_free_buffer(uint8_t* buf) {
+  std::free(buf);
+}
+
+tabweave_handle tabweave_deserialize(const uint8_t* buf, size_t len) {
+  if (!buf || len < 16) return nullptr;
+  try {
+    auto* w = new TabWeaveWrapper();
+    w->model = tabweave::TabWeaveModel::deserialize(buf, len);
+    w->cfg = w->model.cfg;
+    w->is_fitted = w->model.is_fitted;
+    return static_cast<tabweave_handle>(w);
+  } catch (...) {
+    return nullptr;
+  }
 }
 
 int tabweave_fit_predict(const double* X_train_col_major, const double* y_train,

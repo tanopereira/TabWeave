@@ -1,6 +1,6 @@
 # TabWeave Literature Benchmarks & Model Progression (5-Fold CV)
 
-Generated: 2026-11-29 09:27:19
+Generated: 2026-11-29 12:54:55
 
 All models are evaluated on identical stratified/quantile-stratified 5-fold cross-validation splits across 16 benchmark datasets (`8` larger datasets with $N \in [4\,601, 58\,000]$ and `8` classic/synthetic datasets with $N \in [208, 3\,000]$).
 
@@ -20,8 +20,8 @@ Baselines include gradient boosted trees (`XGBoost`, `LightGBM`), random forests
 | Dataset | N | D | Task | Metric | XGBoost | LightGBM | Ranger | RealMLP | TabM | TabWeave_v0.5 |
 |---|---:|---:|---|---|---:|---:|---:|---:|---:|---:|
 | shuttle | 58000 | 9 | binary | LogLoss | **0.0003** | 0.0004 | 0.0005 | 0.0481 | 0.0010 | 0.0003 |
-| diamonds | 53940 | 26 | regression | RMSE | 544.6561 | 539.4291 | 572.9627 | 552.6707 | 553.2950 | **524.5674** |
-| california_housing | 20640 | 13 | regression | RMSE | 45734.4186 | 44868.0233 | 51180.8582 | 49882.5445 | 46406.6584 | **44585.2864** |
+| diamonds | 53940 | 26 | regression | RMSE | 544.6561 | 539.4291 | 572.9627 | 552.6707 | 553.2950 | **524.5672** |
+| california_housing | 20640 | 13 | regression | RMSE | 45734.4186 | 44868.0233 | 51180.8582 | 49882.5445 | 46406.6584 | **44585.2517** |
 | letter_vowels | 20000 | 16 | binary | LogLoss | 0.0576 | 0.0396 | 0.0908 | 0.0803 | 0.0419 | **0.0385** |
 | txhousing | 8034 | 53 | regression | RMSE | 0.0283 | 0.0280 | 0.0630 | 0.0354 | 0.0401 | **0.0249** |
 | flchain | 7874 | 8 | binary | LogLoss | 0.4205 | 0.4231 | 0.4345 | 0.4217 | **0.4193** | 0.4194 |
@@ -57,8 +57,8 @@ Baselines include gradient boosted trees (`XGBoost`, `LightGBM`), random forests
 | Dataset | N | D | Task | Metric | XGBoost | LightGBM | Ranger | RealMLP | TabM | TabWeave_v0.1 | TabWeave_v0.2 | TabWeave_v0.3 | TabWeave_v0.4 | TabWeave_v0.5 |
 |---|---:|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | shuttle | 58000 | 9 | binary | LogLoss | **0.0003** | 0.0004 | 0.0005 | 0.0481 | 0.0010 | 0.0039 | 0.0003 | 0.0003 | 0.0003 | 0.0003 |
-| diamonds | 53940 | 26 | regression | RMSE | 544.6561 | 539.4291 | 572.9627 | 552.6707 | 553.2950 | 723.2690 | 532.9116 | 527.0778 | 526.6682 | **524.5674** |
-| california_housing | 20640 | 13 | regression | RMSE | 45734.4186 | 44868.0233 | 51180.8582 | 49882.5445 | 46406.6584 | 56903.4673 | 44668.0322 | **44559.6378** | 44596.8959 | 44585.2864 |
+| diamonds | 53940 | 26 | regression | RMSE | 544.6561 | 539.4291 | 572.9627 | 552.6707 | 553.2950 | 723.2690 | 532.9116 | 527.0778 | 526.6682 | **524.5672** |
+| california_housing | 20640 | 13 | regression | RMSE | 45734.4186 | 44868.0233 | 51180.8582 | 49882.5445 | 46406.6584 | 56903.4673 | 44668.0322 | **44559.6378** | 44596.8958 | 44585.2517 |
 | letter_vowels | 20000 | 16 | binary | LogLoss | 0.0576 | 0.0396 | 0.0908 | 0.0803 | 0.0419 | 0.1550 | 0.0429 | 0.0386 | **0.0385** | 0.0385 |
 | txhousing | 8034 | 53 | regression | RMSE | 0.0283 | 0.0280 | 0.0630 | 0.0354 | 0.0401 | 0.0337 | 0.0250 | **0.0249** | 0.0249 | 0.0249 |
 | flchain | 7874 | 8 | binary | LogLoss | 0.4205 | 0.4231 | 0.4345 | 0.4217 | **0.4193** | 0.4237 | 0.4231 | 0.4234 | 0.4197 | 0.4194 |
@@ -98,19 +98,19 @@ Baselines include gradient boosted trees (`XGBoost`, `LightGBM`), random forests
 
 | Dataset | N | D | XGBoost | LightGBM | Ranger | RealMLP | TabM | TabWeave_v0.1 | TabWeave_v0.2 | TabWeave_v0.3 | TabWeave_v0.4 | TabWeave_v0.5 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| shuttle | 58000 | 9 | 1.78s | 5.24s | 2.31s | 6.37s | 16.66s | 3.61s | 8.24s | 12.70s | 43.05s | 45.67s |
-| diamonds | 53940 | 26 | 3.00s | 6.45s | 9.73s | 10.46s | 15.96s | 0.65s | 25.21s | 25.04s | 56.19s | 61.87s |
-| california_housing | 20640 | 13 | 4.80s | 17.56s | 5.32s | 4.54s | 8.38s | 0.29s | 12.61s | 21.32s | 43.64s | 45.58s |
-| letter_vowels | 20000 | 16 | 3.75s | 13.63s | 2.49s | 4.08s | 8.16s | 2.02s | 8.56s | 12.76s | 36.60s | 38.48s |
-| txhousing | 8034 | 53 | 2.34s | 3.81s | 1.90s | 2.70s | 3.39s | 0.43s | 4.95s | 6.59s | 21.38s | 22.31s |
-| flchain | 7874 | 8 | 0.41s | 1.00s | 1.26s | 1.06s | 0.88s | 1.43s | 2.07s | 2.44s | 13.94s | 14.13s |
-| satellite | 6435 | 36 | 5.86s | 6.60s | 1.05s | 1.34s | 2.62s | 1.90s | 9.84s | 16.73s | 30.77s | 33.46s |
-| spam | 4601 | 57 | 2.05s | 3.11s | 0.88s | 1.59s | 1.63s | 2.21s | 4.71s | 6.32s | 15.59s | 16.75s |
-| regime_xor_switch | 3000 | 16 | 3.36s | 4.57s | 1.60s | 0.79s | 1.69s | 0.10s | 1.39s | 2.96s | 7.65s | 8.20s |
-| friedman1_noisy | 2500 | 30 | 1.68s | 2.24s | 1.36s | 0.80s | 1.50s | 0.14s | 1.86s | 4.16s | 8.20s | 8.63s |
-| german_credit | 1000 | 69 | 0.43s | 0.79s | 0.21s | 0.22s | 0.37s | 0.21s | 0.50s | 0.63s | 2.93s | 2.99s |
-| vehicle | 846 | 18 | 3.47s | 4.95s | 0.15s | 0.31s | 0.43s | 0.25s | 0.67s | 0.99s | 3.19s | 3.31s |
-| boston_housing | 506 | 13 | 0.92s | 1.57s | 0.11s | 0.16s | 0.15s | 0.06s | 0.17s | 0.25s | 1.54s | 1.60s |
-| ozone | 361 | 59 | 0.19s | 0.42s | 0.10s | 0.14s | 0.19s | 0.09s | 0.21s | 0.26s | 1.27s | 1.33s |
-| ionosphere | 351 | 34 | 0.62s | 0.80s | 0.07s | 0.08s | 0.15s | 0.42s | 0.55s | 0.64s | 1.60s | 1.65s |
-| sonar | 208 | 60 | 0.68s | 0.62s | 0.06s | 0.08s | 0.19s | 0.47s | 0.69s | 0.97s | 2.42s | 2.48s |
+| shuttle | 58000 | 9 | 1.78s | 5.24s | 2.31s | 6.37s | 16.66s | 3.54s | 8.28s | 12.69s | 13.16s | 13.31s |
+| diamonds | 53940 | 26 | 3.00s | 6.45s | 9.73s | 10.46s | 15.96s | 0.66s | 25.08s | 24.93s | 59.56s | 64.67s |
+| california_housing | 20640 | 13 | 4.80s | 17.56s | 5.32s | 4.54s | 8.38s | 0.30s | 12.50s | 21.11s | 42.83s | 44.76s |
+| letter_vowels | 20000 | 16 | 3.75s | 13.63s | 2.49s | 4.08s | 8.16s | 2.02s | 8.45s | 12.60s | 33.33s | 35.10s |
+| txhousing | 8034 | 53 | 2.34s | 3.81s | 1.90s | 2.70s | 3.39s | 0.43s | 4.92s | 6.59s | 18.00s | 18.89s |
+| flchain | 7874 | 8 | 0.41s | 1.00s | 1.26s | 1.06s | 0.88s | 1.43s | 2.09s | 2.48s | 12.03s | 12.02s |
+| satellite | 6435 | 36 | 5.86s | 6.60s | 1.05s | 1.34s | 2.62s | 1.99s | 10.20s | 16.89s | 27.95s | 30.97s |
+| spam | 4601 | 57 | 2.05s | 3.11s | 0.88s | 1.59s | 1.63s | 2.28s | 4.72s | 6.46s | 13.75s | 14.71s |
+| regime_xor_switch | 3000 | 16 | 3.36s | 4.57s | 1.60s | 0.79s | 1.69s | 0.10s | 1.39s | 2.98s | 6.69s | 7.16s |
+| friedman1_noisy | 2500 | 30 | 1.68s | 2.24s | 1.36s | 0.80s | 1.50s | 0.14s | 1.88s | 4.23s | 7.27s | 7.74s |
+| german_credit | 1000 | 69 | 0.43s | 0.79s | 0.21s | 0.22s | 0.37s | 0.21s | 0.50s | 0.61s | 2.42s | 2.58s |
+| vehicle | 846 | 18 | 3.47s | 4.95s | 0.15s | 0.31s | 0.43s | 0.27s | 0.67s | 0.99s | 2.71s | 2.84s |
+| boston_housing | 506 | 13 | 0.92s | 1.57s | 0.11s | 0.16s | 0.15s | 0.06s | 0.16s | 0.25s | 1.37s | 1.43s |
+| ozone | 361 | 59 | 0.19s | 0.42s | 0.10s | 0.14s | 0.19s | 0.09s | 0.20s | 0.26s | 1.13s | 1.15s |
+| ionosphere | 351 | 34 | 0.62s | 0.80s | 0.07s | 0.08s | 0.15s | 0.42s | 0.54s | 0.67s | 1.45s | 1.50s |
+| sonar | 208 | 60 | 0.68s | 0.62s | 0.06s | 0.08s | 0.19s | 0.47s | 0.70s | 0.97s | 2.41s | 2.48s |

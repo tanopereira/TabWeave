@@ -46,6 +46,10 @@ load_tabweave <- function(force_rebuild = FALSE) {
   symbols_ok <- is.loaded("r_tabweave_fit_predict") &&
     is.loaded("r_tabweave_train") &&
     is.loaded("r_tabweave_predict") &&
+    is.loaded("r_tabweave_predict_uncertainty") &&
+    is.loaded("r_tabweave_serialize") &&
+    is.loaded("r_tabweave_deserialize") &&
+    is.loaded("r_tabweave_is_null_ptr") &&
     is.loaded("r_tabweave_destroy")
 
   need_compile <- force_rebuild || !file.exists(so_path) ||
@@ -332,6 +336,47 @@ tabweave_default_threads <- function() {
   opt_level
 }
 
+.tabweave_extract_model <- function(model) {
+  if (is.list(model) && !inherits(model, "tabweave_model") && inherits(model$model, "tabweave_model")) {
+    return(model$model)
+  }
+  model
+}
+
+.tabweave_format_preds <- function(preds, task_id, levels_target = NULL) {
+  if (is.null(preds)) return(NULL)
+  if (task_id == 2L) {
+    preds <- as.matrix(preds)
+    if (!is.null(levels_target) && ncol(preds) == length(levels_target)) {
+      colnames(preds) <- levels_target
+    }
+    return(preds)
+  }
+  as.numeric(preds)
+}
+
+.tabweave_ensure_handle <- function(model) {
+  load_tabweave()
+  if (is.null(model) || !is.list(model)) {
+    stop("Invalid TabWeave model object.")
+  }
+  if (!is.null(model$handle) && !isTRUE(.Call("r_tabweave_is_null_ptr", model$handle))) {
+    return(model$handle)
+  }
+  if (is.environment(model$.cache) && !is.null(model$.cache$handle) &&
+      !isTRUE(.Call("r_tabweave_is_null_ptr", model$.cache$handle))) {
+    return(model$.cache$handle)
+  }
+  if (!is.null(model$raw_blob) && is.raw(model$raw_blob) && length(model$raw_blob) >= 16L) {
+    h_new <- .Call("r_tabweave_deserialize", model$raw_blob)
+    if (is.environment(model$.cache)) {
+      model$.cache$handle <- h_new
+    }
+    return(h_new)
+  }
+  stop("TabWeave model handle is NULL and no serialized raw_blob is available (train with serializable = TRUE or use tabweave_pack()).")
+}
+
 tabweave_train <- function(X_train, y_train, X_val = NULL,
                            task = c("regression", "binary", "classification", "multiclass"),
                            stage = 5L, num_classes = 1L,
@@ -341,7 +386,8 @@ tabweave_train <- function(X_train, y_train, X_val = NULL,
                            tree_lr = -1.0, lambda_level = -1.0,
                            subsample = -1.0, colsample = -1.0,
                            hidden_dim = -1L, trunk_lr = -1.0, weight_decay = -1.0,
-                           min_child_cnt = -1L, enable_regime_gain = -1L, regime_alpha = -1.0) {
+                           min_child_cnt = -1L, enable_regime_gain = -1L, regime_alpha = -1.0,
+                           weights = NULL, serializable = TRUE) {
   load_tabweave()
   task_id <- .tabweave_task_id(task)
   use_ts <- .tabweave_resolve_use_ts(metric, task_id, use_ts_refinement = use_ts_refinement)
@@ -350,6 +396,20 @@ tabweave_train <- function(X_train, y_train, X_val = NULL,
   fnames <- colnames(X_tr)
   cat_levels <- tr_prep$cat_levels
   X_va <- .tabweave_prepare_x_matrix(X_val, feature_names = fnames, cat_levels = cat_levels)$mat
+
+  w_vec <- NULL
+  if (!is.null(weights)) {
+    w_vec <- as.double(weights)
+    if (length(w_vec) != nrow(X_tr)) {
+      stop(sprintf("weights length (%d) does not match nrow(X_train) (%d).", length(w_vec), nrow(X_tr)))
+    }
+    if (any(!is.finite(w_vec)) || any(w_vec < 0.0)) {
+      stop("weights must be finite and non-negative.")
+    }
+    if (sum(w_vec) <= 0.0) {
+      stop("weights sum must be strictly positive.")
+    }
+  }
 
   tgt <- .tabweave_prepare_target(y_train, task_id, num_class = num_classes)
   nc_use <- if (task_id == 2L) tgt$num_classes else 1L
@@ -377,35 +437,31 @@ tabweave_train <- function(X_train, y_train, X_val = NULL,
                X_tr, tgt$y_num, X_va,
                as.integer(task_id), as.integer(stage), as.integer(nc_use),
                as.integer(n_threads), as.integer(seed), params_vec,
-               as.integer(verbose_int), as.integer(use_ts))
+               as.integer(verbose_int), as.integer(use_ts), w_vec)
 
   imp <- as.numeric(raw$importances)
   if (!is.null(fnames) && length(fnames) == length(imp)) {
     names(imp) <- fnames
   }
 
-  preds <- raw$predictions
-  if (!is.null(preds)) {
-    if (task_id == 2L) {
-      preds <- as.matrix(preds)
-      if (!is.null(tgt$levels_target) && ncol(preds) == length(tgt$levels_target)) {
-        colnames(preds) <- tgt$levels_target
-      }
-    } else {
-      preds <- as.numeric(preds)
-    }
-  }
-
+  preds <- .tabweave_format_preds(raw$predictions, task_id, tgt$levels_target)
+  oof_preds <- .tabweave_format_preds(raw$oof_predictions, task_id, tgt$levels_target)
+  blend_weights <- raw$blend_weights
   temp_scale <- as.numeric(raw$temp_scale)
+  raw_blob <- if (isTRUE(serializable)) .Call("r_tabweave_serialize", raw$handle) else NULL
+  cache_env <- new.env(parent = emptyenv())
 
   model_obj <- list(
     handle = raw$handle,
+    raw_blob = raw_blob,
+    .cache = cache_env,
     d_cols = as.integer(raw$d_cols),
     out_dim = as.integer(raw$out_dim),
     task_id = as.integer(task_id),
     stage = as.integer(stage),
     n_threads = as.integer(n_threads),
     temp_scale = temp_scale,
+    blend_weights = blend_weights,
     feature_names = fnames,
     cat_levels = cat_levels,
     levels_target = tgt$levels_target
@@ -415,6 +471,8 @@ tabweave_train <- function(X_train, y_train, X_val = NULL,
   list(
     model = model_obj,
     predictions = preds,
+    oof_predictions = oof_preds,
+    blend_weights = blend_weights,
     importances = imp,
     temp_scale = temp_scale,
     best_iteration = NA_integer_
@@ -423,9 +481,8 @@ tabweave_train <- function(X_train, y_train, X_val = NULL,
 
 tabweave_predict <- function(model, X_test, n_threads = NULL) {
   load_tabweave()
-  if (is.list(model) && !inherits(model, "tabweave_model") && inherits(model$model, "tabweave_model")) {
-    model <- model$model
-  }
+  model <- .tabweave_extract_model(model)
+  h <- .tabweave_ensure_handle(model)
   th <- if (!is.null(n_threads) && length(n_threads) == 1L && is.finite(n_threads)) {
     max(1L, as.integer(n_threads))
   } else if (!is.null(model$n_threads) && length(model$n_threads) == 1L && is.finite(model$n_threads)) {
@@ -434,26 +491,148 @@ tabweave_predict <- function(model, X_test, n_threads = NULL) {
     tabweave_default_threads()
   }
   X_te <- .tabweave_prepare_x_matrix(X_test, feature_names = model$feature_names, cat_levels = model$cat_levels)$mat
+  d_cols_use <- if (!is.null(model$d_cols)) as.integer(model$d_cols) else as.integer(ncol(X_te))
+  out_dim_use <- if (!is.null(model$out_dim)) as.integer(model$out_dim) else 1L
   preds <- .Call("r_tabweave_predict",
-                 model$handle, X_te,
-                 as.integer(model$d_cols), as.integer(model$out_dim),
+                 h, X_te,
+                 d_cols_use, out_dim_use,
                  as.integer(th))
-  if (model$task_id == 2L) {
-    preds <- as.matrix(preds)
-    if (!is.null(model$levels_target) && ncol(preds) == length(model$levels_target)) {
-      colnames(preds) <- model$levels_target
-    }
-    return(preds)
+  .tabweave_format_preds(preds, model$task_id, model$levels_target)
+}
+
+predict.tabweave_model <- function(object, newdata, n_threads = NULL, ...) {
+  tabweave_predict(object, newdata, n_threads = n_threads)
+}
+
+tabweave_predict_uncertainty <- function(model, X_test, n_threads = NULL) {
+  load_tabweave()
+  model <- .tabweave_extract_model(model)
+  h <- .tabweave_ensure_handle(model)
+  th <- if (!is.null(n_threads) && length(n_threads) == 1L && is.finite(n_threads)) {
+    max(1L, as.integer(n_threads))
+  } else if (!is.null(model$n_threads) && length(model$n_threads) == 1L && is.finite(model$n_threads)) {
+    max(1L, as.integer(model$n_threads))
+  } else {
+    tabweave_default_threads()
   }
-  as.numeric(preds)
+  X_te <- .tabweave_prepare_x_matrix(X_test, feature_names = model$feature_names, cat_levels = model$cat_levels)$mat
+  d_cols_use <- if (!is.null(model$d_cols)) as.integer(model$d_cols) else as.integer(ncol(X_te))
+  out_dim_use <- if (!is.null(model$out_dim)) as.integer(model$out_dim) else 1L
+  res <- .Call("r_tabweave_predict_uncertainty",
+               h, X_te,
+               d_cols_use, out_dim_use,
+               as.integer(th))
+  list(
+    predictions = .tabweave_format_preds(res$predictions, model$task_id, model$levels_target),
+    tree_std = as.numeric(res$tree_std),
+    nn_std = as.numeric(res$nn_std)
+  )
+}
+
+tabweave_serialize <- function(model) {
+  load_tabweave()
+  model <- .tabweave_extract_model(model)
+  if (!is.null(model$raw_blob) && is.raw(model$raw_blob) && length(model$raw_blob) >= 16L) {
+    return(model$raw_blob)
+  }
+  h <- .tabweave_ensure_handle(model)
+  .Call("r_tabweave_serialize", h)
+}
+
+tabweave_pack <- function(model) {
+  load_tabweave()
+  m <- .tabweave_extract_model(model)
+  if (is.null(m$raw_blob) || !is.raw(m$raw_blob) || length(m$raw_blob) < 16L) {
+    h <- .tabweave_ensure_handle(m)
+    m$raw_blob <- .Call("r_tabweave_serialize", h)
+  }
+  if (!is.environment(m$.cache)) {
+    m$.cache <- new.env(parent = emptyenv())
+  }
+  if (is.list(model) && !inherits(model, "tabweave_model") && inherits(model$model, "tabweave_model")) {
+    model$model <- m
+    return(model)
+  }
+  m
+}
+
+tabweave_deserialize <- function(raw_blob,
+                                 task = c("regression", "binary", "classification", "multiclass"),
+                                 d_cols = NULL, out_dim = NULL, stage = 5L,
+                                 n_threads = tabweave_default_threads(),
+                                 feature_names = NULL, cat_levels = NULL, levels_target = NULL) {
+  load_tabweave()
+  if (!is.raw(raw_blob) || length(raw_blob) < 16L) {
+    stop("raw_blob must be a non-empty raw vector (>= 16 bytes).")
+  }
+  task_id <- .tabweave_task_id(task)
+  h <- .Call("r_tabweave_deserialize", raw_blob)
+  d_use <- if (!is.null(d_cols)) as.integer(d_cols) else if (!is.null(feature_names)) as.integer(length(feature_names)) else NULL
+  od_use <- if (!is.null(out_dim)) as.integer(out_dim) else if (task_id == 2L && !is.null(levels_target)) as.integer(length(levels_target)) else 1L
+  model_obj <- list(
+    handle = h,
+    raw_blob = raw_blob,
+    .cache = new.env(parent = emptyenv()),
+    d_cols = d_use,
+    out_dim = od_use,
+    task_id = as.integer(task_id),
+    stage = as.integer(stage),
+    n_threads = as.integer(n_threads),
+    temp_scale = 1.0,
+    blend_weights = NULL,
+    feature_names = feature_names,
+    cat_levels = cat_levels,
+    levels_target = levels_target
+  )
+  class(model_obj) <- "tabweave_model"
+  model_obj
+}
+
+tabweave_save <- function(model, path) {
+  packed <- tabweave_pack(model)
+  saveRDS(packed, file = path)
+  invisible(path)
+}
+
+tabweave_load <- function(path) {
+  m <- readRDS(path)
+  load_tabweave()
+  inner <- .tabweave_extract_model(m)
+  invisible(.tabweave_ensure_handle(inner))
+  m
 }
 
 tabweave_fit_predict <- function(X_train, y_train, X_test,
                                  task = c("regression", "binary", "classification", "multiclass"),
                                  stage = 5L, num_classes = 1L,
                                  n_threads = tabweave_default_threads(), seed = 42L,
-                                 verbose = 0L, metric = "auto", use_ts_refinement = NULL) {
+                                 verbose = 0L, metric = "auto", use_ts_refinement = NULL,
+                                 weights = NULL) {
   load_tabweave()
+  if (!is.null(weights)) {
+    fit <- tabweave_train(
+      X_train = X_train,
+      y_train = y_train,
+      X_val = X_test,
+      task = task,
+      stage = stage,
+      num_classes = num_classes,
+      n_threads = n_threads,
+      seed = seed,
+      verbose = verbose,
+      metric = metric,
+      use_ts_refinement = use_ts_refinement,
+      weights = weights,
+      serializable = FALSE
+    )
+    on.exit({
+      if (is.list(fit) && is.list(fit$model) && !is.null(fit$model$handle) && is.loaded("r_tabweave_destroy")) {
+        try(.Call("r_tabweave_destroy", fit$model$handle), silent = TRUE)
+      }
+    }, add = TRUE)
+    return(fit$predictions)
+  }
+
   task_id <- .tabweave_task_id(task)
   use_ts <- .tabweave_resolve_use_ts(metric, task_id, use_ts_refinement = use_ts_refinement)
   verbose_int <- .tabweave_parse_verbose(verbose, 0L)
@@ -471,14 +650,7 @@ tabweave_fit_predict <- function(X_train, y_train, X_test,
                X_tr, tgt$y_num, X_te,
                as.integer(task_id), as.integer(stage), as.integer(nc_use),
                th_int, as.integer(seed), as.integer(use_ts), as.integer(verbose_int))
-  if (task_id == 2L) {
-    out <- as.matrix(out)
-    if (!is.null(tgt$levels_target) && ncol(out) == length(tgt$levels_target)) {
-      colnames(out) <- tgt$levels_target
-    }
-    return(out)
-  }
-  as.numeric(out)
+  .tabweave_format_preds(out, task_id, tgt$levels_target)
 }
 
 register_tabweave_evaluator <- function(name = "tabweave", stage = 5L,
@@ -510,6 +682,14 @@ register_tabweave_evaluator <- function(name = "tabweave", stage = 5L,
       metric_val <- if (!is.null(extra$metric)) extra$metric else "auto"
       use_ts_opt <- extra$use_ts_refinement
       verbose_int <- .tabweave_resolve_verbose(extra)
+      w_val <- NULL
+      for (wk in c("weights", "sample_weight", "sample_weights", "adv_weights", "obs_weights")) {
+        if (!is.null(extra[[wk]])) {
+          w_val <- extra[[wk]]
+          break
+        }
+      }
+      ser_flag <- if (!is.null(extra$serializable)) isTRUE(extra$serializable) else TRUE
       fit <- tabweave_train(
         X_train = x_train,
         y_train = y_train,
@@ -534,7 +714,9 @@ register_tabweave_evaluator <- function(name = "tabweave", stage = 5L,
         weight_decay = .tabweave_opt_num(extra$weight_decay, -1.0),
         min_child_cnt = .tabweave_opt_num(extra$min_child_cnt, -1.0),
         enable_regime_gain = .tabweave_opt_num(extra$enable_regime_gain, -1.0),
-        regime_alpha = .tabweave_opt_num(extra$regime_alpha, -1.0)
+        regime_alpha = .tabweave_opt_num(extra$regime_alpha, -1.0),
+        weights = w_val,
+        serializable = ser_flag
       )
       if (isFALSE(extra$compute_importances)) {
         fit$importances <- NULL
@@ -553,8 +735,15 @@ register_tabweave_evaluator <- function(name = "tabweave", stage = 5L,
   }
 
   cleanup_fn <- function(model) {
-    if (is.list(model) && !is.null(model$handle) && is.loaded("r_tabweave_destroy")) {
-      try(.Call("r_tabweave_destroy", model$handle), silent = TRUE)
+    m <- .tabweave_extract_model(model)
+    if (is.list(m) && is.loaded("r_tabweave_destroy")) {
+      if (!is.null(m$handle)) {
+        try(.Call("r_tabweave_destroy", m$handle), silent = TRUE)
+      }
+      if (is.environment(m$.cache) && !is.null(m$.cache$handle)) {
+        try(.Call("r_tabweave_destroy", m$.cache$handle), silent = TRUE)
+        m$.cache$handle <- NULL
+      }
     }
     invisible(NULL)
   }

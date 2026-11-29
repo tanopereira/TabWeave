@@ -1,6 +1,9 @@
 #ifndef TABWEAVE_C_API_H
 #define TABWEAVE_C_API_H
 
+#include <stddef.h>
+#include <stdint.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -38,14 +41,26 @@ TABWEAVE_API void tabweave_destroy(tabweave_handle handle);
 /* X_train_col_major is (n_train x d_cols) in column-major order */
 TABWEAVE_API int tabweave_fit(tabweave_handle handle, const double* X_train_col_major, const double* y_train,
                               int n_train, int d_cols);
+TABWEAVE_API int tabweave_fit_weighted(tabweave_handle handle, const double* X_train_col_major, const double* y_train,
+                                       const double* sample_weight, int n_train, int d_cols);
 
 /* preds_out_col_major is (n_test x out_dim) in column-major order */
 TABWEAVE_API int tabweave_predict(tabweave_handle handle, const double* X_test_col_major,
                                   int n_test, int d_cols, double* preds_out_col_major);
+TABWEAVE_API int tabweave_predict_uncertainty(tabweave_handle handle, const double* X_test_col_major,
+                                              int n_test, int d_cols, double* preds_out_col_major,
+                                              double* tree_std_out, double* nn_std_out);
 
 TABWEAVE_API int tabweave_out_dim(tabweave_handle handle);
+TABWEAVE_API int tabweave_n_train(tabweave_handle handle);
+TABWEAVE_API int tabweave_get_oof(tabweave_handle handle, double* oof_out_col_major, int n_train, int out_dim);
+TABWEAVE_API int tabweave_blend_weights(tabweave_handle handle, double* weights_out_8);
 TABWEAVE_API int tabweave_importances(tabweave_handle handle, double* imp_out, int d_cols);
 TABWEAVE_API double tabweave_temp_scale(tabweave_handle handle);
+
+TABWEAVE_API int tabweave_serialize(tabweave_handle handle, uint8_t** out_buf, size_t* out_len);
+TABWEAVE_API void tabweave_free_buffer(uint8_t* buf);
+TABWEAVE_API tabweave_handle tabweave_deserialize(const uint8_t* buf, size_t len);
 
 TABWEAVE_API int tabweave_fit_predict(const double* X_train_col_major, const double* y_train,
                                       int n_train, int d_cols,

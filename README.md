@@ -46,9 +46,20 @@ ctest --test-dir /Users/tano/git/XGMLP/build --output-on-failure
 ```r
 source("/Users/tano/git/XGMLP/bindings/r/tabweave.R")
 
-# Standalone training & prediction
-fit <- tabweave_train(X_train, y_train, X_val = X_test, task = "classification", verbose = 1L)
-preds <- tabweave_predict(fit$model, X_test)
+# Standalone training & prediction (with optional sample weights)
+fit <- tabweave_train(X_train, y_train, X_val = X_test, weights = w_train,
+                      task = "classification", verbose = 1L)
+preds <- predict(fit$model, X_test)
+
+# Out-of-fold predictions, 8-component blend weights & predictive uncertainty
+oof <- fit$oof_predictions
+bw <- fit$blend_weights
+unc <- tabweave_predict_uncertainty(fit$model, X_test) # $predictions, $tree_std, $nn_std
+
+# Transparent cross-process serialization via RDS or tabweave_save / tabweave_load
+saveRDS(fit, "tabweave_fit.rds")
+fit2 <- readRDS("tabweave_fit.rds")
+preds2 <- tabweave_predict(fit2$model, X_test)
 
 # Register inside evoFE (registers tabweave, tabweave_v0.1..v0.5, tabweave_mbo, tabweave_tabarena)
 library(evoFE)
@@ -69,21 +80,31 @@ Use `"tabweave_mbo"` or `"tabweave_tabarena"` as `evaluator` (or `tune_final`) f
 
 ### Python
 
-Works with NumPy arrays or plain Python nested lists (`bindings/python/tabweave.py`):
+Works with NumPy arrays or plain Python nested lists (`bindings/python/tabweave.py`), including `sample_weight`, `pickle` / `copy.deepcopy` / `save` / `load`, `oof_predictions_`, `blend_weights_`, and `predict_with_uncertainty`:
 
 ```python
+import pickle
 from bindings.python.tabweave import TabWeaveRegressor, TabWeaveClassifier
 
-reg = TabWeaveRegressor(n_threads=4, seed=42).fit(X_train, y_train)
-y_hat = reg.predict(X_test)
+reg = TabWeaveRegressor(n_threads=4, seed=42).fit(X_train, y_train, sample_weight=w_train)
+y_hat, tree_std, nn_std = reg.predict_with_uncertainty(X_test)
+oof_reg = reg.oof_predictions_
+weights = reg.blend_weights_
 
 clf = TabWeaveClassifier(n_threads=4, seed=42, use_ts_refinement=True).fit(X_train, y_cls)
 probs = clf.predict_proba(X_test)
+clf_restored = pickle.loads(pickle.dumps(clf))
 ```
 
 ### C / C++
 
-Include [c_api.h](file:///Users/tano/git/XGMLP/include/tabweave/c_api.h) and link against `libtabweave` (`tabweave_create`, `tabweave_set_metric`, `tabweave_set_params`, `tabweave_fit`, `tabweave_predict`, `tabweave_temp_scale`, `tabweave_destroy`), or include [tabweave_model.hpp](file:///Users/tano/git/XGMLP/include/tabweave/tabweave_model.hpp) directly for header-only C++20 usage.
+Include [c_api.h](file:///Users/tano/git/XGMLP/include/tabweave/c_api.h) and link against `libtabweave` (`tabweave_create`, `tabweave_fit`, `tabweave_fit_weighted`, `tabweave_predict`, `tabweave_predict_uncertainty`, `tabweave_get_oof`, `tabweave_blend_weights`, `tabweave_serialize`, `tabweave_deserialize`, `tabweave_destroy`), or include [tabweave_model.hpp](file:///Users/tano/git/XGMLP/include/tabweave/tabweave_model.hpp) directly for header-only C++20 usage.
+
+## Production Capabilities
+
+- **Versioned Binary Serialization (`"TWV1"`)**: Compact little-endian snapshot of fitted inference weights across all stages with 64-bit FNV-1a integrity verification (`serialize()` / `deserialize()`, C ABI `tabweave_serialize`, transparent R `saveRDS`/`readRDS`, and Python `pickle`/`copy`).
+- **Per-Row Sample Weights**: Weighted empirical risk minimization across `SmoothBase`, `SlopeTrees` / `ObliviousTable` / `RefineTrees`, `ResidualMLP` / `DirectTabM`, box-QP blending, paired-$t$ gating, and calibration (with an exact unweighted/uniform fast-path).
+- **OOF Export, Blend Attribution & Uncertainty**: `oof_predictions` / `oof_predictions_` export, 8-entry `blend_weights`, and epistemic uncertainty decomposition (`tree_std`, `nn_std`) via `predict_with_uncertainty()`.
 
 ---
 
@@ -93,11 +114,11 @@ Evaluated against `XGBoost`, `LightGBM`, `Ranger`, `RealMLP`, and `TabM` across 
 
 | Model | Avg Rank (All 16, Lower = Better) | Secondary Rank (R² / AUC / Acc) | First-Place Wins | Large-Tier Rank (`N >= 4,500`) |
 |---|---:|---:|---:|---:|
-| **TabWeave (`v0.5`)** | **1.38** | **1.44** | **12** | **1.62** |
-| XGBoost | 3.25 | 3.81 | 1 | 2.75 |
+| **TabWeave (`v0.5`)** | **1.25** | **1.50** | **12** | **1.38** |
+| XGBoost | 3.31 | 3.81 | 1 | 2.88 |
 | LightGBM | 3.31 | 3.19 | 1 | 2.62 |
 | TabM | 3.50 | 3.81 | 2 | 3.62 |
-| RealMLP | 4.62 | 4.50 | 0 | 4.88 |
-| Ranger | 4.94 | 4.25 | 0 | 5.50 |
+| RealMLP | 4.69 | 4.50 | 0 | 5.00 |
+| Ranger | 4.94 | 4.19 | 0 | 5.50 |
 
 Full per-dataset scores, ablation progression (`v0.1`–`v0.5`), and wall-clock timings are in [BENCHMARKS.md](file:///Users/tano/git/XGMLP/BENCHMARKS.md).

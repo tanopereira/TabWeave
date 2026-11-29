@@ -375,7 +375,7 @@ public:
 
   void fit(const DualFeatureGrid& feature_grid, const EncodedGrid& grid,
            const double* y_train, TaskType task_type, int num_classes, int seed = 42,
-           bool use_ts_refinement = true) {
+           bool use_ts_refinement = true, const double* sample_weight = nullptr) {
     task = task_type;
     n_cols = grid.n_cols;
     n_miss_cols = grid.n_miss_cols;
@@ -408,48 +408,91 @@ public:
       return;
     }
     std::vector<double> y_work(N, 0.0);
-    if (task == TaskType::Regression) {
-      double s = 0.0;
-      for (int i = 0; i < N; ++i) s += y_train[i];
-      y_mean = (N > 0) ? (s / static_cast<double>(N)) : 0.0;
-      double ss = 0.0;
-      for (int i = 0; i < N; ++i) {
-        double d = y_train[i] - y_mean;
-        ss += d * d;
+    if (sample_weight) {
+      double sum_w = 0.0;
+      for (int i = 0; i < N; ++i) sum_w += sample_weight[i];
+      double tot_w = std::max(1e-12, sum_w);
+      if (task == TaskType::Regression) {
+        double s = 0.0;
+        for (int i = 0; i < N; ++i) s += sample_weight[i] * y_train[i];
+        y_mean = s / tot_w;
+        double ss = 0.0;
+        for (int i = 0; i < N; ++i) {
+          double d = y_train[i] - y_mean;
+          ss += sample_weight[i] * d * d;
+        }
+        double denom_w = std::max(1.0, tot_w - 1.0);
+        y_std = (N > 1) ? std::sqrt(ss / denom_w) : 1.0;
+        if (!std::isfinite(y_std) || y_std < 1e-8) y_std = 1.0;
+        for (int i = 0; i < N; ++i) y_work[i] = (y_train[i] - y_mean) / y_std;
+      } else if (task == TaskType::Binary) {
+        double pos = 0.0;
+        for (int i = 0; i < N; ++i) {
+          y_work[i] = (y_train[i] > 0.5) ? 1.0 : 0.0;
+          pos += sample_weight[i] * y_work[i];
+        }
+        double p0 = std::clamp((pos + 1.0) / (tot_w + 2.0), 1e-4, 1.0 - 1e-4);
+        base_logits[0] = std::log(p0 / (1.0 - p0));
+      } else {
+        std::vector<double> counts(out_dim, 1.0);
+        for (int i = 0; i < N; ++i) {
+          int c = std::clamp(static_cast<int>(std::llround(y_train[i])), 0, out_dim - 1);
+          y_work[i] = static_cast<double>(c);
+          counts[c] += sample_weight[i];
+        }
+        double tot = tot_w + static_cast<double>(out_dim);
+        double mean_log = 0.0;
+        for (int c = 0; c < out_dim; ++c) {
+          base_logits[c] = std::log(counts[c] / tot);
+          mean_log += base_logits[c];
+        }
+        mean_log /= static_cast<double>(out_dim);
+        for (int c = 0; c < out_dim; ++c) base_logits[c] -= mean_log;
       }
-      y_std = (N > 1) ? std::sqrt(ss / static_cast<double>(N - 1)) : 1.0;
-      if (!std::isfinite(y_std) || y_std < 1e-8) y_std = 1.0;
-      for (int i = 0; i < N; ++i) y_work[i] = (y_train[i] - y_mean) / y_std;
-    } else if (task == TaskType::Binary) {
-      double pos = 0.0;
-      for (int i = 0; i < N; ++i) {
-        y_work[i] = (y_train[i] > 0.5) ? 1.0 : 0.0;
-        pos += y_work[i];
-      }
-      double p0 = std::clamp((pos + 1.0) / (static_cast<double>(N) + 2.0), 1e-4, 1.0 - 1e-4);
-      base_logits[0] = std::log(p0 / (1.0 - p0));
     } else {
-      std::vector<double> counts(out_dim, 1.0);
-      for (int i = 0; i < N; ++i) {
-        int c = std::clamp(static_cast<int>(std::llround(y_train[i])), 0, out_dim - 1);
-        y_work[i] = static_cast<double>(c);
-        counts[c] += 1.0;
+      if (task == TaskType::Regression) {
+        double s = 0.0;
+        for (int i = 0; i < N; ++i) s += y_train[i];
+        y_mean = (N > 0) ? (s / static_cast<double>(N)) : 0.0;
+        double ss = 0.0;
+        for (int i = 0; i < N; ++i) {
+          double d = y_train[i] - y_mean;
+          ss += d * d;
+        }
+        y_std = (N > 1) ? std::sqrt(ss / static_cast<double>(N - 1)) : 1.0;
+        if (!std::isfinite(y_std) || y_std < 1e-8) y_std = 1.0;
+        for (int i = 0; i < N; ++i) y_work[i] = (y_train[i] - y_mean) / y_std;
+      } else if (task == TaskType::Binary) {
+        double pos = 0.0;
+        for (int i = 0; i < N; ++i) {
+          y_work[i] = (y_train[i] > 0.5) ? 1.0 : 0.0;
+          pos += y_work[i];
+        }
+        double p0 = std::clamp((pos + 1.0) / (static_cast<double>(N) + 2.0), 1e-4, 1.0 - 1e-4);
+        base_logits[0] = std::log(p0 / (1.0 - p0));
+      } else {
+        std::vector<double> counts(out_dim, 1.0);
+        for (int i = 0; i < N; ++i) {
+          int c = std::clamp(static_cast<int>(std::llround(y_train[i])), 0, out_dim - 1);
+          y_work[i] = static_cast<double>(c);
+          counts[c] += 1.0;
+        }
+        double tot = static_cast<double>(N) + static_cast<double>(out_dim);
+        double mean_log = 0.0;
+        for (int c = 0; c < out_dim; ++c) {
+          base_logits[c] = std::log(counts[c] / tot);
+          mean_log += base_logits[c];
+        }
+        mean_log /= static_cast<double>(out_dim);
+        for (int c = 0; c < out_dim; ++c) base_logits[c] -= mean_log;
       }
-      double tot = static_cast<double>(N) + static_cast<double>(out_dim);
-      double mean_log = 0.0;
-      for (int c = 0; c < out_dim; ++c) {
-        base_logits[c] = std::log(counts[c] / tot);
-        mean_log += base_logits[c];
-      }
-      mean_log /= static_cast<double>(out_dim);
-      for (int c = 0; c < out_dim; ++c) base_logits[c] -= mean_log;
     }
 
     // 2. Stratified CV fold assignment + Fast Feature, Discrete Target & 2D Interaction Screening (F9)
     int k_cv_anchor = (N >= 100000) ? 3 : std::clamp(5, 2, std::max(2, std::min(5, N / 4)));
     std::vector<int> shared_fold = math::make_stratified_folds(
         y_work.data(), task, N, k_cv_anchor, static_cast<uint64_t>(seed) + 17ULL);
-    disc_te.fit(feature_grid, grid, y_work, task, out_dim, &shared_fold, k_cv_anchor);
+    disc_te.fit(feature_grid, grid, y_work, task, out_dim, &shared_fold, k_cv_anchor, sample_weight);
     screen_features_and_pairs(feature_grid, grid, y_work, seed);
 
     // 3. Construct adaptive basis specs (poly, multi-scale Nystrom, hinges, interactions)
@@ -474,8 +517,8 @@ public:
       int off_k = n_cols + n_miss_cols + disc_te.n_te_cols + 2 * n_poly;
       for (int c = 0; c < off_k; ++c) col_penalty_mult(c) = saved_pen(c);
       for (int c = off_k; c < p_total; ++c) col_penalty_mult(c) = saved_pen(c + saved_nk);
-      solve_gcv_newton_streaming(grid, TE_cached, y_work, use_ts_refinement, &shared_fold, k_cv_anchor);
-      double lean_oob = math::compute_eval_metric(task, N, out_dim, train_loo_eta.data(), y_train, use_ts_refinement);
+      solve_gcv_newton_streaming(grid, TE_cached, y_work, use_ts_refinement, &shared_fold, k_cv_anchor, sample_weight);
+      double lean_oob = math::compute_eval_metric(task, N, out_dim, train_loo_eta.data(), y_train, use_ts_refinement, sample_weight);
       auto lean_pen = std::move(col_penalty_mult);
       auto lean_W = std::move(W_anchor);
       auto lean_loo = std::move(train_loo_eta);
@@ -489,8 +532,8 @@ public:
       n_kernel_cols = saved_nk;
       p_total = saved_pt;
       col_penalty_mult = std::move(saved_pen);
-      solve_gcv_newton_streaming(grid, TE_cached, y_work, use_ts_refinement, &shared_fold, k_cv_anchor);
-      double kern_oob = math::compute_eval_metric(task, N, out_dim, train_loo_eta.data(), y_train, use_ts_refinement);
+      solve_gcv_newton_streaming(grid, TE_cached, y_work, use_ts_refinement, &shared_fold, k_cv_anchor, sample_weight);
+      double kern_oob = math::compute_eval_metric(task, N, out_dim, train_loo_eta.data(), y_train, use_ts_refinement, sample_weight);
 
       double req_rel = (N < 1500) ? 0.04 : 0.025;
       if (!(std::isfinite(kern_oob) && kern_oob < lean_oob * (1.0 - req_rel))) {
@@ -506,7 +549,7 @@ public:
         selected_lam_rel = lean_lam_rel;
       }
     } else {
-      solve_gcv_newton_streaming(grid, TE_cached, y_work, use_ts_refinement, &shared_fold, k_cv_anchor);
+      solve_gcv_newton_streaming(grid, TE_cached, y_work, use_ts_refinement, &shared_fold, k_cv_anchor, sample_weight);
     }
 
     // 5. Build and calibrate latent space psi(X) from strictly OOF anchor logits
@@ -1199,7 +1242,8 @@ private:
                                   const std::vector<double>& y_work,
                                   bool use_ts_refinement,
                                   const std::vector<int>* shared_fold = nullptr,
-                                  int shared_k = 0) {
+                                  int shared_k = 0,
+                                  const double* sample_weight = nullptr) {
     int N = grid.n_rows;
     int P = p_total;
     W_anchor = Eigen::MatrixXd::Zero(P, out_dim);
@@ -1315,6 +1359,18 @@ private:
       fold_rows[f].push_back(i);
     }
 
+    std::vector<double> fold_w_sum(k_folds, 0.0);
+    double tot_w_all = 0.0;
+    if (sample_weight) {
+      for (int i = 0; i < N; ++i) {
+        fold_w_sum[row_to_fold[i]] += sample_weight[i];
+        tot_w_all += sample_weight[i];
+      }
+    } else {
+      tot_w_all = static_cast<double>(N);
+      for (int f = 0; f < k_folds; ++f) fold_w_sum[f] = static_cast<double>(fold_rows[f].size());
+    }
+
     const double lam_rel_grid[9] = {2.5e-4, 1e-3, 4e-3, 1.5e-2, 6e-2, 0.25, 1.0, 4.0, 16.0};
     const int n_lam = 9;
     const double alpha_grid[5] = {0.0, 0.25, 0.5, 0.75, 1.0};
@@ -1341,7 +1397,8 @@ private:
         for (int r = 0; r < nc; ++r) {
           int f = row_to_fold[st + r];
           int u = cur_f[f]++;
-          y_cf[f](u) = y_work[st + r];
+          double sw_r = sample_weight ? std::sqrt(sample_weight[st + r]) : 1.0;
+          y_cf[f](u) = sw_r * y_work[st + r];
         }
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if (P >= 8 && nc >= 256)
@@ -1349,9 +1406,16 @@ private:
         for (int c = 0; c < P; ++c) {
           const double* src = Phi_ch.col(c).data();
           int pos_f[5] = {0, 0, 0, 0, 0};
-          for (int r = 0; r < nc; ++r) {
-            int f = row_to_fold[st + r];
-            Phi_cf[f](pos_f[f]++, c) = src[r];
+          if (sample_weight) {
+            for (int r = 0; r < nc; ++r) {
+              int f = row_to_fold[st + r];
+              Phi_cf[f](pos_f[f]++, c) = std::sqrt(sample_weight[st + r]) * src[r];
+            }
+          } else {
+            for (int r = 0; r < nc; ++r) {
+              int f = row_to_fold[st + r];
+              Phi_cf[f](pos_f[f]++, c) = src[r];
+            }
           }
         }
 #ifdef _OPENMP
@@ -1387,7 +1451,8 @@ private:
         for (int f = 0; f < k_folds; ++f) {
           int nf = static_cast<int>(fold_rows[f].size());
           int ntr = N - nf;
-          double lam = lam_rel_grid[li] * static_cast<double>(std::max(1, ntr));
+          double w_tr = sample_weight ? std::max(1.0, tot_w_all - fold_w_sum[f]) : static_cast<double>(std::max(1, ntr));
+          double lam = lam_rel_grid[li] * w_tr;
           Eigen::MatrixXd A = G_tot - G_f[f];
           Eigen::VectorXd b = rhs_tot - rhs_f[f];
           for (int c = 0; c < P - 1; ++c) A(c, c) += lam * col_penalty_mult(c);
@@ -1459,7 +1524,7 @@ private:
         }
       }
 
-      double best_oof_loss = math::compute_task_loss_from_eta(TaskType::Regression, N, 1, eta_prior.data(), y_work.data());
+      double best_oof_loss = math::compute_task_loss_from_eta(TaskType::Regression, N, 1, eta_prior.data(), y_work.data(), sample_weight);
       Eigen::VectorXd best_w_bar = W_prior.col(0);
       Eigen::VectorXd best_oof_eta = eta_prior.col(0);
       for (int li = n_lam - 1; li >= 0; --li) {
@@ -1469,13 +1534,13 @@ private:
         Eigen::VectorXd w_diff = W_sum_all.col(li) - W_prior.col(0);
         for (double alpha : alpha_grid) {
           Eigen::VectorXd cand = eta_prior.col(0) + alpha * eta_diff;
-          double loss = math::compute_task_loss_from_eta(TaskType::Regression, N, 1, cand.data(), y_work.data());
+          double loss = math::compute_task_loss_from_eta(TaskType::Regression, N, 1, cand.data(), y_work.data(), sample_weight);
           if (std::isfinite(loss) && loss < best_oof_loss - 1e-7) {
             best_oof_loss = loss;
             best_w_bar = W_prior.col(0) + alpha * w_diff;
             best_oof_eta = cand;
             selected_lam_rel = lam_rel_grid[li];
-            selected_lambda = lam_rel_grid[li] * static_cast<double>(N);
+            selected_lambda = lam_rel_grid[li] * tot_w_all;
           }
         }
       }
@@ -1486,10 +1551,16 @@ private:
 
     // Classification (Binary / Multiclass): stream directly into Phi_f32 or Phi_f (P10)
     std::vector<std::vector<double>> y_fold(k_folds);
+    std::vector<std::vector<double>> w_fold;
+    if (sample_weight) w_fold.resize(k_folds);
     for (int f = 0; f < k_folds; ++f) {
       int nf = static_cast<int>(fold_rows[f].size());
       y_fold[f].resize(nf);
       for (int r = 0; r < nf; ++r) y_fold[f][r] = y_work[fold_rows[f][r]];
+      if (sample_weight) {
+        w_fold[f].resize(nf);
+        for (int r = 0; r < nf; ++r) w_fold[f][r] = sample_weight[fold_rows[f][r]];
+      }
     }
 
     struct FoldTrainBlocks {
@@ -1569,7 +1640,7 @@ private:
     };
 
     if (task == TaskType::Binary) {
-      double best_oof_ll = math::compute_task_loss_from_eta(TaskType::Binary, N, 1, eta_prior.data(), y_work.data());
+      double best_oof_ll = math::compute_task_loss_from_eta(TaskType::Binary, N, 1, eta_prior.data(), y_work.data(), sample_weight);
       Eigen::VectorXd best_w_bar = W_prior.col(0);
       Eigen::VectorXd best_oof_eta = eta_prior.col(0);
 
@@ -1668,7 +1739,7 @@ private:
           hess_w_sqrt_f[f][r] = sel_pw[r].second;
         }
         std::vector<int> hess_g, hess_lr;
-        if (n_hess < ntr && n_hess > 0) {
+        if (sample_weight || (n_hess < ntr && n_hess > 0)) {
           hess_g.resize(n_hess);
           hess_lr.resize(n_hess);
           int b = 0;
@@ -1677,6 +1748,9 @@ private:
             while (b + 1 < tb.nb && pos >= tb.blk_off[b + 1]) ++b;
             hess_g[r] = tb.blk_g[b];
             hess_lr[r] = pos - tb.blk_off[b];
+            if (sample_weight) {
+              hess_w_sqrt_f[f][r] *= std::sqrt(w_fold[hess_g[r]][hess_lr[r]]);
+            }
           }
         }
         if (use_f32_cls) {
@@ -1721,7 +1795,8 @@ private:
           int ntr = tb.ntr;
           int nf = static_cast<int>(fold_rows[f].size());
           int n_hess = static_cast<int>(hess_pos_f[f].size());
-          double lam = lam_rel_grid[li] * static_cast<double>(std::max(1, ntr)) * 0.25;
+          double w_tr = sample_weight ? std::max(1.0, tot_w_all - fold_w_sum[f]) : static_cast<double>(std::max(1, ntr));
+          double lam = lam_rel_grid[li] * w_tr * 0.25;
           Eigen::VectorXd w = w_warm[f];
 
           if (use_f32_cls) {
@@ -1747,6 +1822,7 @@ private:
               for (int si = 0; si < n_sl; ++si) {
                 const TrSlice& sl = slices[si];
                 const double* yg = y_fold[sl.g_id].data() + sl.g_off;
+                const double* wg = sample_weight ? (w_fold[sl.g_id].data() + sl.g_off) : nullptr;
                 float* ga = g_all_f32.data() + sl.tr_off;
                 const float* ep = eta_f32.data() + sl.tr_off;
                 float* arg_p = sl_arg[si].data();
@@ -1757,7 +1833,8 @@ private:
                 math::vexp_f32(sl.len, arg_p, exp_p);
                 for (int r = 0; r < sl.len; ++r) {
                   double p = 1.0 / (1.0 + static_cast<double>(exp_p[r]));
-                  ga[r] = static_cast<float>(p - yg[r]);
+                  double wi = wg ? wg[r] : 1.0;
+                  ga[r] = static_cast<float>(wi * (p - yg[r]));
                 }
                 const int ng_tot = static_cast<int>(Phi_f32[sl.g_id].rows());
                 math::gemv_f32_raw(true, sl.len, P, Phi_f32[sl.g_id].data() + sl.g_off, ng_tot,
@@ -1833,6 +1910,7 @@ private:
                 for (int si = 0; si < n_sl; ++si) {
                   const TrSlice& sl = slices[si];
                   const double* yg = y_fold[sl.g_id].data() + sl.g_off;
+                  const double* wg = sample_weight ? (w_fold[sl.g_id].data() + sl.g_off) : nullptr;
                   const float* ep = eta_f32.data() + sl.tr_off;
                   const float* dp = d_eta_f32.data() + sl.tr_off;
                   float* arg_p = sl_arg[si].data();
@@ -1844,9 +1922,10 @@ private:
                   math::vexp_f32(sl.len, arg_p, exp_p);
                   double o_s = 0.0;
                   for (int r = 0; r < sl.len; ++r) {
+                    double wi = wg ? wg[r] : 1.0;
                     double e = static_cast<double>(ep[r] + scale_a * dp[r]);
                     double log1pe = ((e > 0.0) ? e : 0.0) + std::log1p(static_cast<double>(exp_p[r]));
-                    o_s += log1pe - yg[r] * e;
+                    o_s += wi * (log1pe - yg[r] * e);
                   }
                   sl_obj[si] = o_s;
                 }
@@ -1906,10 +1985,12 @@ private:
                 int off = tb.blk_off[b];
                 int ng = tb.blk_off[b + 1] - off;
                 const double* yg = y_fold[g_id].data();
+                const double* wg = sample_weight ? w_fold[g_id].data() : nullptr;
                 for (int r = 0; r < ng; ++r) {
                   double e = std::clamp(eta(off + r), -20.0, 20.0);
                   double p = 1.0 / (1.0 + std::exp(-e));
-                  g_all(off + r) = p - yg[r];
+                  double wi = wg ? wg[r] : 1.0;
+                  g_all(off + r) = wi * (p - yg[r]);
                 }
               }
               bool first_g = true;
@@ -1986,10 +2067,12 @@ private:
                   int off = tb.blk_off[b];
                   int ng = tb.blk_off[b + 1] - off;
                   const double* yg = y_fold[g_id].data();
+                  const double* wg = sample_weight ? w_fold[g_id].data() : nullptr;
                   for (int r = 0; r < ng; ++r) {
+                    double wi = wg ? wg[r] : 1.0;
                     double e = eta(off + r) + scale_a * d_eta(off + r);
                     double log1pe = (e > 0.0) ? (e + std::log1p(std::exp(-e))) : std::log1p(std::exp(e));
-                    obj += log1pe - yg[r] * e;
+                    obj += wi * (log1pe - yg[r] * e);
                   }
                 }
                 for (int c = 0; c < P - 1; ++c) obj += 0.5 * lam * col_penalty_mult(c) * wc(c) * wc(c);
@@ -2048,7 +2131,7 @@ private:
         double iter_best_ll = std::numeric_limits<double>::infinity();
         for (double alpha : alpha_grid) {
           Eigen::VectorXd cand = eta_prior.col(0) + alpha * eta_diff;
-          double ll = math::compute_task_loss_from_eta(TaskType::Binary, N, 1, cand.data(), y_work.data());
+          double ll = math::compute_task_loss_from_eta(TaskType::Binary, N, 1, cand.data(), y_work.data(), sample_weight);
           if (std::isfinite(ll)) {
             iter_best_ll = std::min(iter_best_ll, ll);
             if (ll < best_oof_ll - 1e-7) {
@@ -2056,7 +2139,7 @@ private:
               best_w_bar = W_prior.col(0) + alpha * w_diff;
               best_oof_eta = cand;
               selected_lam_rel = lam_rel_grid[li];
-              selected_lambda = lam_rel_grid[li] * static_cast<double>(N) * 0.25;
+              selected_lambda = lam_rel_grid[li] * tot_w_all * 0.25;
               improved_lam = true;
             }
           }
@@ -2068,11 +2151,12 @@ private:
           for (int ts_it = 0; ts_it < 6; ++ts_it) {
             double g_ts = 0.0, h_ts = 1e-6;
             for (int i = 0; i < N; ++i) {
+              double wi = sample_weight ? sample_weight[i] : 1.0;
               double d = eta_diff(i);
               double e = std::clamp(eta_prior(i, 0) + beta_opt * d, -30.0, 30.0);
               double p = 1.0 / (1.0 + std::exp(-e));
-              g_ts += (p - y_work[i]) * d;
-              h_ts += p * (1.0 - p) * d * d;
+              g_ts += wi * (p - y_work[i]) * d;
+              h_ts += wi * p * (1.0 - p) * d * d;
             }
             double sb = std::clamp(g_ts / h_ts, -0.5, 0.5);
             double max_b = (N >= 2000) ? 1.5 : 1.0;
@@ -2080,7 +2164,7 @@ private:
             if (std::abs(sb) < 1e-4) break;
           }
           Eigen::VectorXd cand_ts = eta_prior.col(0) + beta_opt * eta_diff;
-          double ll_ts = math::compute_task_loss_from_eta(TaskType::Binary, N, 1, cand_ts.data(), y_work.data());
+          double ll_ts = math::compute_task_loss_from_eta(TaskType::Binary, N, 1, cand_ts.data(), y_work.data(), sample_weight);
           if (std::isfinite(ll_ts)) {
             iter_best_ll = std::min(iter_best_ll, ll_ts);
             if (ll_ts < best_oof_ll - 1e-7) {
@@ -2088,7 +2172,7 @@ private:
               best_w_bar = W_prior.col(0) + beta_opt * w_diff;
               best_oof_eta = cand_ts;
               selected_lam_rel = lam_rel_grid[li];
-              selected_lambda = lam_rel_grid[li] * static_cast<double>(N) * 0.25;
+              selected_lambda = lam_rel_grid[li] * tot_w_all * 0.25;
               improved_lam = true;
             }
           }
@@ -2129,7 +2213,17 @@ private:
         if (use_f32_cls) {
           if (nf > 0) {
             Eigen::MatrixXf G_tmp_f32(P, P);
-            math::syrk_f32_lower(true, P, nf, Phi_f32[f].data(), nf, G_tmp_f32.data(), P, 1.0f, 0.0f);
+            if (sample_weight) {
+              Eigen::MatrixXf Phi_w(nf, P);
+              for (int c = 0; c < P; ++c) {
+                const float* src_c = Phi_f32[f].col(c).data();
+                float* dst_c = Phi_w.col(c).data();
+                for (int r = 0; r < nf; ++r) dst_c[r] = src_c[r] * static_cast<float>(std::sqrt(w_fold[f][r]));
+              }
+              math::syrk_f32_lower(true, P, nf, Phi_w.data(), nf, G_tmp_f32.data(), P, 1.0f, 0.0f);
+            } else {
+              math::syrk_f32_lower(true, P, nf, Phi_f32[f].data(), nf, G_tmp_f32.data(), P, 1.0f, 0.0f);
+            }
             G_f[f] = G_tmp_f32.cast<double>();
             math::mirror_lower_to_upper(P, G_f[f].data(), P);
           }
@@ -2137,7 +2231,17 @@ private:
           for (int c = 0; c < out_dim; ++c) eta_warm_f32[f].col(c).setConstant(static_cast<float>(base_logits[c]));
         } else {
           if (nf > 0) {
-            math::syrk_f64_lower(true, P, nf, Phi_f[f].data(), nf, G_f[f].data(), P, 1.0, 0.0);
+            if (sample_weight) {
+              Eigen::MatrixXd Phi_w(nf, P);
+              for (int c = 0; c < P; ++c) {
+                const double* src_c = Phi_f[f].col(c).data();
+                double* dst_c = Phi_w.col(c).data();
+                for (int r = 0; r < nf; ++r) dst_c[r] = src_c[r] * std::sqrt(w_fold[f][r]);
+              }
+              math::syrk_f64_lower(true, P, nf, Phi_w.data(), nf, G_f[f].data(), P, 1.0, 0.0);
+            } else {
+              math::syrk_f64_lower(true, P, nf, Phi_f[f].data(), nf, G_f[f].data(), P, 1.0, 0.0);
+            }
             math::mirror_lower_to_upper(P, G_f[f].data(), P);
           }
           eta_warm[f].resize(ntr, out_dim);
@@ -2146,7 +2250,7 @@ private:
       }
       for (int f = 0; f < k_folds; ++f) G_tot += G_f[f];
 
-      double best_oof_ll = math::compute_task_loss_from_eta(TaskType::Multiclass, N, out_dim, eta_prior.data(), y_work.data());
+      double best_oof_ll = math::compute_task_loss_from_eta(TaskType::Multiclass, N, out_dim, eta_prior.data(), y_work.data(), sample_weight);
       Eigen::MatrixXd best_W_bar = W_prior;
       Eigen::MatrixXd best_oof_eta = eta_prior;
 
@@ -2169,7 +2273,8 @@ private:
           const int n_sl = static_cast<int>(slices.size());
           int ntr = tb.ntr;
           int nf = static_cast<int>(fold_rows[f].size());
-          double lam = lam_rel_grid[li] * static_cast<double>(std::max(1, ntr)) * alpha_b;
+          double w_tr = sample_weight ? std::max(1.0, tot_w_all - fold_w_sum[f]) : static_cast<double>(std::max(1, ntr));
+          double lam = lam_rel_grid[li] * w_tr * alpha_b;
           Eigen::MatrixXd A = alpha_b * (G_tot - G_f[f]);
           for (int c = 0; c < P - 1; ++c) A(c, c) += lam * col_penalty_mult(c);
           A(P - 1, P - 1) += 1e-8;
@@ -2194,9 +2299,11 @@ private:
               for (int si = 0; si < n_sl; ++si) {
                 const TrSlice& sl = slices[si];
                 const double* yg = y_fold[sl.g_id].data() + sl.g_off;
+                const double* wg = sample_weight ? (w_fold[sl.g_id].data() + sl.g_off) : nullptr;
                 std::vector<double> row_p(out_dim);
                 for (int r = 0; r < sl.len; ++r) {
                   int rr = sl.tr_off + r;
+                  double wi = wg ? wg[r] : 1.0;
                   double max_e = static_cast<double>(eta_nest(rr, 0));
                   for (int c = 1; c < out_dim; ++c) {
                     double ec = static_cast<double>(eta_nest(rr, c));
@@ -2214,7 +2321,7 @@ private:
                   for (int c = 0; c < out_dim; ++c) {
                     double g_val = row_p[c] * inv_sum - ((c == cls) ? 1.0 : 0.0);
                     double e_d = static_cast<double>(eta_nest(rr, c));
-                    Z_f32(rr, c) = static_cast<float>(alpha_b * e_d - g_val);
+                    Z_f32(rr, c) = static_cast<float>(wi * (alpha_b * e_d - g_val));
                   }
                 }
                 const int ng_tot = static_cast<int>(Phi_f32[sl.g_id].rows());
@@ -2288,8 +2395,10 @@ private:
                 int off = tb.blk_off[b];
                 int ng = tb.blk_off[b + 1] - off;
                 const double* yg = y_fold[g_id].data();
+                const double* wg = sample_weight ? w_fold[g_id].data() : nullptr;
                 for (int r = 0; r < ng; ++r) {
                   int rr = off + r;
+                  double wi = wg ? wg[r] : 1.0;
                   double max_e = eta_nest(rr, 0);
                   for (int c = 1; c < out_dim; ++c) {
                     double ec = eta_nest(rr, c);
@@ -2305,7 +2414,7 @@ private:
                   int cls = std::clamp(static_cast<int>(std::llround(yg[r])), 0, out_dim - 1);
                   for (int c = 0; c < out_dim; ++c) {
                     double g_val = row_p[c] * inv_sum - ((c == cls) ? 1.0 : 0.0);
-                    Z(rr, c) = alpha_b * eta_nest(rr, c) - g_val;
+                    Z(rr, c) = wi * (alpha_b * eta_nest(rr, c) - g_val);
                   }
                 }
               }
@@ -2377,7 +2486,7 @@ private:
         double iter_best_ll = std::numeric_limits<double>::infinity();
         for (double alpha : alpha_grid) {
           Eigen::MatrixXd cand = eta_prior + alpha * eta_diff;
-          double ll = math::compute_task_loss_from_eta(TaskType::Multiclass, N, out_dim, cand.data(), y_work.data());
+          double ll = math::compute_task_loss_from_eta(TaskType::Multiclass, N, out_dim, cand.data(), y_work.data(), sample_weight);
           if (std::isfinite(ll)) {
             iter_best_ll = std::min(iter_best_ll, ll);
             if (ll < best_oof_ll - 1e-7) {
@@ -2385,7 +2494,7 @@ private:
               best_W_bar = W_prior + alpha * W_diff;
               best_oof_eta = cand;
               selected_lam_rel = lam_rel_grid[li];
-              selected_lambda = lam_rel_grid[li] * static_cast<double>(N) * alpha_b;
+              selected_lambda = lam_rel_grid[li] * tot_w_all * alpha_b;
               improved_lam = true;
             }
           }
@@ -2393,10 +2502,10 @@ private:
 
         if (use_ts_refinement) {
           double beta_opt = 1.0;
-          math::compute_ts_refinement(TaskType::Multiclass, N, out_dim, oof_eta.data(), y_work.data(), 1.0, &beta_opt);
+          math::compute_ts_refinement(TaskType::Multiclass, N, out_dim, oof_eta.data(), y_work.data(), 1.0, &beta_opt, nullptr, nullptr, nullptr, sample_weight);
           double beta_use = std::clamp(beta_opt, 0.1, 4.0);
           Eigen::MatrixXd cand_ts = beta_use * oof_eta;
-          double ll_ts = math::compute_task_loss_from_eta(TaskType::Multiclass, N, out_dim, cand_ts.data(), y_work.data());
+          double ll_ts = math::compute_task_loss_from_eta(TaskType::Multiclass, N, out_dim, cand_ts.data(), y_work.data(), sample_weight);
           if (std::isfinite(ll_ts)) {
             iter_best_ll = std::min(iter_best_ll, ll_ts);
             if (ll_ts < best_oof_ll - 1e-7) {
@@ -2404,7 +2513,7 @@ private:
               best_W_bar = beta_use * W_bar;
               best_oof_eta = cand_ts;
               selected_lam_rel = lam_rel_grid[li];
-              selected_lambda = lam_rel_grid[li] * static_cast<double>(N) * alpha_b;
+              selected_lambda = lam_rel_grid[li] * tot_w_all * alpha_b;
               improved_lam = true;
             }
           }
