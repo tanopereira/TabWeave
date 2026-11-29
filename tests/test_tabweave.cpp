@@ -1008,6 +1008,137 @@ void run_test10_wave4_direct_tabm_obv_and_multiclass() {
   }
 }
 
+// Test 11: Wave 5B Beta Calibration, Small-N/High-D DirectTabM & Sparse L1 Leaf Determinism
+void run_test11_wave5b_fitness_upgrades() {
+  std::printf("\n[Test 11] Wave 5B Beta Calibration, Small-N DirectTabM & Sparse L1 Leaves...\n");
+
+  // 11a. CV-gated Binary Beta Calibration on asymmetric tail slopes
+  {
+    std::mt19937 rng(11001);
+    std::normal_distribution<double> norm(0.0, 1.4);
+    std::uniform_real_distribution<double> uni(0.0, 1.0);
+    const int N = 2000;
+    std::vector<double> z(N), y(N);
+    for (int i = 0; i < N; ++i) {
+      double zi = norm(rng);
+      z[i] = zi;
+      double eta_true = 2.4 * tabweave::math::softplus_stable(zi) -
+                        0.55 * tabweave::math::softplus_stable(-zi) - 0.2;
+      double p = 1.0 / (1.0 + std::exp(-eta_true));
+      y[i] = (uni(rng) < p) ? 1.0 : 0.0;
+    }
+    tabweave::math::AffineCalibrationResult cal = tabweave::math::fit_cv_affine_calibration(
+        tabweave::TaskType::Binary, N, 1, z.data(), y.data(), 1101);
+    bool mono = true;
+    double prev = tabweave::math::apply_beta_cal_logit(-10.0, cal.beta_a, cal.beta_b, cal.bias[0]);
+    for (int k = -99; k <= 100; ++k) {
+      double x = 0.1 * k;
+      double cur = tabweave::math::apply_beta_cal_logit(x, cal.beta_a, cal.beta_b, cal.bias[0]);
+      if (!std::isfinite(cur) || cur < prev) mono = false;
+      prev = cur;
+    }
+    std::printf("  Test11a (BetaCal Asymmetric Tails) -> accepted=%d, beta_used=%d, a=%.3f, b=%.3f, c=%+.3f, raw=%.4f -> cal=%.4f\n",
+                cal.accepted ? 1 : 0, cal.beta_cal_used ? 1 : 0,
+                cal.beta_a, cal.beta_b, cal.bias[0], cal.raw_cv_loss, cal.cal_cv_loss);
+    check_cond(cal.accepted && cal.beta_cal_used, "Asymmetric binary logits select CV-gated BetaCal");
+    check_cond(cal.beta_b > cal.beta_a + 0.3, "BetaCal recovers stronger positive tail slope (b > a + 0.3)");
+    check_cond(cal.cal_cv_loss < cal.raw_cv_loss - 0.01, "BetaCal reduces 5-fold CV LogLoss by > 0.01");
+    check_cond(mono, "apply_beta_cal_logit is finite and strictly monotone on [-10, 10]");
+  }
+
+  // 11b. Small-N, High-D smooth nonlinear binary task (DirectTabM small-N schedule & determinism)
+  {
+    std::mt19937 rng(11002);
+    std::normal_distribution<double> norm(0.0, 1.0);
+    std::uniform_real_distribution<double> uni(0.0, 1.0);
+    const int N_tr = 220, N_te = 160, D = 50;
+    std::vector<double> X_tr(static_cast<size_t>(N_tr) * D), y_tr(N_tr);
+    std::vector<double> X_te(static_cast<size_t>(N_te) * D), y_te(N_te);
+    auto gen = [&](int N, std::vector<double>& X, std::vector<double>& y) {
+      for (int i = 0; i < N; ++i) {
+        for (int j = 0; j < D; ++j) X[static_cast<size_t>(j) * N + i] = norm(rng);
+        double signal = 0.0;
+        for (int j = 0; j < 6; j += 2) {
+          double u = X[static_cast<size_t>(j) * N + i];
+          double v = X[static_cast<size_t>(j + 1) * N + i];
+          signal += 1.2 * (u * u + v * v - 2.0) + 1.4 * std::sin(1.3 * (u - v));
+        }
+        double p = 1.0 / (1.0 + std::exp(-signal));
+        y[i] = (uni(rng) < p) ? 1.0 : 0.0;
+      }
+    };
+    gen(N_tr, X_tr, y_tr);
+    gen(N_te, X_te, y_te);
+
+    tabweave::ModelConfig cfg;
+    cfg.task = tabweave::TaskType::Binary;
+    cfg.stage = tabweave::AblationStage::Stage5_FullBlend;
+    cfg.seed = 1122;
+    cfg.n_threads = 1;
+    tabweave::TabWeaveModel m1;
+    m1.fit(X_tr.data(), y_tr.data(), N_tr, D, cfg);
+    Eigen::MatrixXd p1 = m1.predict(X_te.data(), N_te, D);
+
+    cfg.n_threads = 8;
+    tabweave::TabWeaveModel m8;
+    m8.fit(X_tr.data(), y_tr.data(), N_tr, D, cfg);
+    Eigen::MatrixXd p8 = m8.predict(X_te.data(), N_te, D);
+
+    double auc = tabweave::math::compute_roc_auc(N_te, y_te.data(), p8.data());
+    double max_diff = (p1 - p8).cwiseAbs().maxCoeff();
+    std::printf("  Test11b (Small-N High-D DirectTabM N=220 D=50) -> dir_act=%d, dir_ep=%d, AUC=%.4f, |t1-t8|=%.3e\n",
+                m8.direct_trunk.active_model ? 1 : 0, m8.direct_trunk_best_epoch, auc, max_diff);
+    check_cond(m8.direct_trunk.active_model, "DirectTabM activates on small-N high-D nonlinear binary task");
+    check_cond(auc > 0.78, "Wave 5B small-N high-D binary achieves AUC > 0.78");
+    check_cond(max_diff == 0.0, "Test11b predictions are bitwise identical across 1 vs 8 threads");
+  }
+
+  // 11c. High-D 55%-zero sparse binary dataset (L1 leaf shrinkage & determinism)
+  {
+    std::mt19937 rng(11003);
+    std::normal_distribution<double> norm(0.0, 1.0);
+    std::uniform_real_distribution<double> uni(0.0, 1.0);
+    const int N_tr = 800, N_te = 300, D = 40;
+    std::vector<double> X_tr(static_cast<size_t>(N_tr) * D), y_tr(N_tr);
+    std::vector<double> X_te(static_cast<size_t>(N_te) * D), y_te(N_te);
+    auto gen = [&](int N, std::vector<double>& X, std::vector<double>& y) {
+      for (int i = 0; i < N; ++i) {
+        for (int j = 0; j < D; ++j) {
+          X[static_cast<size_t>(j) * N + i] = (uni(rng) < 0.55) ? 0.0 : (0.6 + std::abs(norm(rng)));
+        }
+        double logit = -0.8 +
+                       2.1 * X[0 * N + i] + 1.8 * X[1 * N + i] - 2.0 * X[2 * N + i] +
+                       1.8 * ((X[3 * N + i] > 0.0 && X[4 * N + i] > 0.0) ? 1.5 : 0.0) -
+                       1.7 * X[5 * N + i];
+        double p = 1.0 / (1.0 + std::exp(-logit));
+        y[i] = (uni(rng) < p) ? 1.0 : 0.0;
+      }
+    };
+    gen(N_tr, X_tr, y_tr);
+    gen(N_te, X_te, y_te);
+
+    tabweave::ModelConfig cfg;
+    cfg.task = tabweave::TaskType::Binary;
+    cfg.stage = tabweave::AblationStage::Stage5_FullBlend;
+    cfg.seed = 1133;
+    cfg.n_threads = 1;
+    tabweave::TabWeaveModel m1;
+    m1.fit(X_tr.data(), y_tr.data(), N_tr, D, cfg);
+    Eigen::MatrixXd p1 = m1.predict(X_te.data(), N_te, D);
+
+    cfg.n_threads = 8;
+    tabweave::TabWeaveModel m8;
+    m8.fit(X_tr.data(), y_tr.data(), N_tr, D, cfg);
+    Eigen::MatrixXd p8 = m8.predict(X_te.data(), N_te, D);
+
+    double auc = tabweave::math::compute_roc_auc(N_te, y_te.data(), p8.data());
+    double max_diff = (p1 - p8).cwiseAbs().maxCoeff();
+    std::printf("  Test11c (Sparse D=40 L1 Leaf N=800) -> AUC=%.4f, |t1-t8|=%.3e\n", auc, max_diff);
+    check_cond(auc > 0.85, "Wave 5B sparse D=40 binary achieves AUC > 0.85");
+    check_cond(max_diff == 0.0, "Test11c predictions are bitwise identical across 1 vs 8 threads");
+  }
+}
+
 } // namespace
 
 int main() {
@@ -1022,6 +1153,7 @@ int main() {
   run_test8_capi_safety_and_edge_cases();
   run_test9_wave2_chunked_cat_and_mode_grid();
   run_test10_wave4_direct_tabm_obv_and_multiclass();
+  run_test11_wave5b_fitness_upgrades();
   std::printf("=== ALL TESTS PASSED ===\n");
   return 0;
 }

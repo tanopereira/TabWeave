@@ -1732,14 +1732,128 @@ inline PairedOOFResult eval_paired_oof_improvement(TaskType task, int N, int out
   return res;
 }
 
+inline double softplus_stable(double x) noexcept {
+  return (x > 0.0) ? (x + std::log1p(std::exp(-x))) : std::log1p(std::exp(x));
+}
+
+inline double apply_beta_cal_logit(double eta, double a, double b, double c) noexcept {
+  double e = std::isfinite(eta) ? std::clamp(eta, -35.0, 35.0) : 0.0;
+  return b * softplus_stable(e) - a * softplus_stable(-e) + c;
+}
+
 struct AffineCalibrationResult {
   double beta = 1.0;
   std::vector<double> bias;
   bool accepted = false;
   bool affine_used = false;
+  bool beta_cal_used = false;
+  double beta_a = 1.0;
+  double beta_b = 1.0;
   double raw_cv_loss = 0.0;
   double cal_cv_loss = 0.0;
 };
+
+inline void fit_beta_calibration_on_rows(int N, const double* eta, const double* y,
+                                         const std::vector<int>& rows,
+                                         double& out_a, double& out_b, double& out_c) {
+  out_a = 1.0;
+  out_b = 1.0;
+  out_c = 0.0;
+  const int nr = static_cast<int>(rows.size());
+  if (nr <= 0 || !eta || !y) return;
+
+  constexpr double lam_s = 1.0;
+  constexpr double lam_d = 4.0;
+  constexpr double lam_c = 1.0;
+  double a = 1.0, b = 1.0, c = 0.0;
+
+  auto eval_obj = [&](double ca, double cb, double cc, bool need_gh,
+                      Eigen::Vector3d& g_vec, Eigen::Matrix3d& H_mat) -> double {
+    double obj = 0.5 * lam_s * ((ca - 1.0) * (ca - 1.0) + (cb - 1.0) * (cb - 1.0)) +
+                 0.5 * lam_d * (ca - cb) * (ca - cb) +
+                 0.5 * lam_c * cc * cc;
+    if (need_gh) {
+      g_vec(0) = lam_s * (ca - 1.0) + lam_d * (ca - cb);
+      g_vec(1) = lam_s * (cb - 1.0) - lam_d * (ca - cb);
+      g_vec(2) = lam_c * cc;
+      H_mat(0, 0) = lam_s + lam_d + 1e-6;
+      H_mat(0, 1) = -lam_d;
+      H_mat(0, 2) = 0.0;
+      H_mat(1, 0) = -lam_d;
+      H_mat(1, 1) = lam_s + lam_d + 1e-6;
+      H_mat(1, 2) = 0.0;
+      H_mat(2, 0) = 0.0;
+      H_mat(2, 1) = 0.0;
+      H_mat(2, 2) = lam_c + 1e-6;
+    }
+    for (int k = 0; k < nr; ++k) {
+      int r = rows[k];
+      if (r < 0 || r >= N) continue;
+      double ei = std::isfinite(eta[r]) ? std::clamp(eta[r], -35.0, 35.0) : 0.0;
+      double phi1 = -softplus_stable(-ei);
+      double phi2 = softplus_stable(ei);
+      double z = std::clamp(ca * phi1 + cb * phi2 + cc, -34.0, 34.0);
+      double az = std::abs(z);
+      double log1p_exp = (z > 0.0) ? (z + std::log1p(std::exp(-az))) : std::log1p(std::exp(z));
+      double yi = (y[r] > 0.5) ? 1.0 : 0.0;
+      obj += log1p_exp - yi * z;
+      if (need_gh) {
+        double p = 1.0 / (1.0 + std::exp(-z));
+        double w = p * (1.0 - p);
+        double diff = p - yi;
+        g_vec(0) += diff * phi1;
+        g_vec(1) += diff * phi2;
+        g_vec(2) += diff;
+        H_mat(0, 0) += w * phi1 * phi1;
+        H_mat(0, 1) += w * phi1 * phi2;
+        H_mat(0, 2) += w * phi1;
+        H_mat(1, 1) += w * phi2 * phi2;
+        H_mat(1, 2) += w * phi2;
+        H_mat(2, 2) += w;
+      }
+    }
+    if (need_gh) {
+      H_mat(1, 0) = H_mat(0, 1);
+      H_mat(2, 0) = H_mat(0, 2);
+      H_mat(2, 1) = H_mat(1, 2);
+    }
+    return obj;
+  };
+
+  Eigen::Vector3d g_vec;
+  Eigen::Matrix3d H_mat;
+  for (int it = 0; it < 12; ++it) {
+    double cur_obj = eval_obj(a, b, c, true, g_vec, H_mat);
+    Eigen::LDLT<Eigen::Matrix3d> ldlt(H_mat);
+    if (ldlt.info() != Eigen::Success) break;
+    Eigen::Vector3d step = ldlt.solve(g_vec);
+    if (!step.allFinite()) break;
+    double step_s = 1.0;
+    bool acc = false;
+    for (int ls = 0; ls < 6; ++ls) {
+      double ac = std::clamp(a - step_s * step(0), 0.05, 10.0);
+      double bc = std::clamp(b - step_s * step(1), 0.05, 10.0);
+      double cc = std::clamp(c - step_s * step(2), -3.0, 3.0);
+      Eigen::Vector3d dg;
+      Eigen::Matrix3d dH;
+      double no = eval_obj(ac, bc, cc, false, dg, dH);
+      if (std::isfinite(no) && no <= cur_obj) {
+        double chg = std::abs(ac - a) + std::abs(bc - b) + std::abs(cc - c);
+        a = ac;
+        b = bc;
+        c = cc;
+        acc = true;
+        if (chg < 1e-6) it = 99;
+        break;
+      }
+      step_s *= 0.5;
+    }
+    if (!acc) break;
+  }
+  out_a = a;
+  out_b = b;
+  out_c = c;
+}
 
 inline void fit_affine_calibration_on_rows(TaskType task, int N, int out_dim,
                                            const double* eta, const double* y,
@@ -1963,9 +2077,12 @@ inline AffineCalibrationResult fit_cv_affine_calibration(TaskType task, int N, i
   }
 
   const bool allow_affine = (task == TaskType::Binary) || (N >= 25 * C);
+  const bool allow_beta = (task == TaskType::Binary) && (N >= 400);
   std::vector<double> oof_scalar(static_cast<size_t>(N) * C, 0.0);
   std::vector<double> oof_affine;
   if (allow_affine) oof_affine.assign(static_cast<size_t>(N) * C, 0.0);
+  std::vector<double> oof_beta;
+  if (allow_beta) oof_beta.assign(N, 0.0);
 
   for (int f = 0; f < kCalFolds; ++f) {
     double sb = 1.0;
@@ -1986,6 +2103,13 @@ inline AffineCalibrationResult fit_cv_affine_calibration(TaskType task, int N, i
         }
       }
     }
+    if (allow_beta) {
+      double ba = 1.0, bb = 1.0, bc = 0.0;
+      fit_beta_calibration_on_rows(N, eta, y, tr_r[f], ba, bb, bc);
+      for (int r : va_r[f]) {
+        oof_beta[r] = apply_beta_cal_logit(eta[r], ba, bb, bc);
+      }
+    }
   }
 
   PairedOOFResult pr_scalar = eval_paired_oof_improvement(task, N, C, eta, oof_scalar.data(), y);
@@ -2003,11 +2127,37 @@ inline AffineCalibrationResult fit_cv_affine_calibration(TaskType task, int N, i
         pr_aff_raw.mean_d > 0.0 && pr_aff_raw.t_stat > 1.0 &&
         pr_aff_best.mean_d > 0.0 && pr_aff_best.t_stat > 1.0) {
       use_affine = true;
+      cur_best_eta = oof_affine.data();
       cur_best_loss = pr_aff_raw.cand_loss;
     }
   }
 
-  if (use_affine || use_scalar) {
+  bool use_beta = false;
+  if (allow_beta) {
+    PairedOOFResult pr_beta_raw = eval_paired_oof_improvement(task, N, 1, eta, oof_beta.data(), y);
+    PairedOOFResult pr_beta_best = eval_paired_oof_improvement(task, N, 1, cur_best_eta, oof_beta.data(), y);
+    if (std::isfinite(pr_beta_raw.cand_loss) &&
+        pr_beta_raw.mean_d > 0.0 && pr_beta_raw.t_stat > 1.50 &&
+        pr_beta_best.mean_d > 0.0 && pr_beta_best.t_stat > 1.50) {
+      use_beta = true;
+      cur_best_loss = pr_beta_raw.cand_loss;
+    }
+  }
+
+  if (use_beta) {
+    std::vector<int> all_rows(N);
+    std::iota(all_rows.begin(), all_rows.end(), 0);
+    double ba_all = 1.0, bb_all = 1.0, bc_all = 0.0;
+    fit_beta_calibration_on_rows(N, eta, y, all_rows, ba_all, bb_all, bc_all);
+    res.accepted = true;
+    res.beta_cal_used = true;
+    res.affine_used = false;
+    res.beta_a = ba_all;
+    res.beta_b = bb_all;
+    res.beta = 0.5 * (ba_all + bb_all);
+    res.bias[0] = bc_all;
+    res.cal_cv_loss = cur_best_loss;
+  } else if (use_affine || use_scalar) {
     std::vector<int> all_rows(N);
     std::iota(all_rows.begin(), all_rows.end(), 0);
     fit_affine_calibration_on_rows(task, N, C, eta, y, all_rows, use_affine, res.beta, res.bias);

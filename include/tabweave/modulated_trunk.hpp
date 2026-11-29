@@ -1639,7 +1639,7 @@ struct SubTrunk {
 
     std::mt19937 rng(static_cast<uint32_t>(seed));
     int eff_batch = std::min(n_tr, std::max(24, cfg.batch_size));
-    if (n_tr <= 400) eff_batch = std::min(n_tr, 48);
+    if (n_tr <= 400) eff_batch = std::min(eff_batch, 48);
 
     std::vector<double> y_va(n_va);
     Eigen::MatrixXd base_va(n_va, out_dim);
@@ -2114,7 +2114,8 @@ struct SubTrunk {
 
       double chosen_alpha = 0.0;
       if (a_opt > 0.02) {
-        double cand_a = std::clamp(a_opt * 0.90, 0.0, 1.0);
+        double shrink_factor = use_film ? 0.90 : 0.96;
+        double cand_a = std::clamp(a_opt * shrink_factor, 0.0, 1.0);
         va_eta.noalias() = base_va + cand_a * va_delta;
         double beta_ref = 1.0, beta_cand = 1.0;
         if (use_ts) {

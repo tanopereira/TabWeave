@@ -29,6 +29,7 @@ struct RegimeTreeConfig {
   double learning_rate = 0.075;
   double slope_lr = 0.055;
   double lambda_level = 3.0;
+  double lambda_l1 = 0.0;
   double lambda_slope = 10.0;
   double min_child_hess = 3.0;
   double min_split_t2 = 1.25;      // scale-free split penalty
@@ -1669,14 +1670,23 @@ private:
     return ns;
   }
 
+  static inline double soft_thresh(double g, double alpha1) noexcept {
+    if (alpha1 <= 0.0) return g;
+    if (g > alpha1) return g - alpha1;
+    if (g < -alpha1) return g + alpha1;
+    return 0.0;
+  }
+
   void finalize_leaf_params(const int* rows_ptr, int n_rows,
                             const std::vector<TreeRowData>& rdata,
                             const NodeStats& st, double parent_b_hat,
                             double eff_lam_l, double eff_lam_s, double tau0,
                             double sigma2_leaf, double round_lr_scale,
                             double& out_db, double* out_du,
-                            float* out_mu, float* out_rad) const {
-    double b_hat = std::clamp((-st.G + tau0 * parent_b_hat) / (st.H + eff_lam_l + tau0), -5.0, 5.0);
+                            float* out_mu, float* out_rad,
+                            double eff_lam_l1 = 0.0) const {
+    double g_eff = soft_thresh(-st.G + tau0 * parent_b_hat, eff_lam_l1);
+    double b_hat = std::clamp(g_eff / (st.H + eff_lam_l + tau0), -5.0, 5.0);
     out_db = round_lr_scale * cfg.learning_rate * b_hat;
     for (int m = 0; m < kMaxQ; ++m) {
       if (out_du) out_du[m] = 0.0;
@@ -1921,6 +1931,7 @@ private:
 
     double eff_lam_l = cfg.lambda_level * h_bar * (1.0 + 0.15 * depth);
     double eff_lam_s = cfg.lambda_slope * h_ref * (1.0 + 0.35 * depth);
+    const double eff_lam_l1 = (cfg.lambda_l1 > 0.0) ? (cfg.lambda_l1 * std::sqrt(std::max(1e-12, sigma2 * h_bar))) : 0.0;
 
     double mu_p[kMaxQ] = {0.0};
     double mu_p2[kMaxQ] = {0.0};
@@ -1941,7 +1952,8 @@ private:
       }
     }
 
-    const double sl_P = parent.G * (parent.G / (parent.H + eff_lam_l));
+    const double p_G_st = soft_thresh(parent.G, eff_lam_l1);
+    const double sl_P = p_G_st * (p_G_st / (parent.H + eff_lam_l));
     const double gamma_pen = ((task == TaskType::Regression) ? cfg.min_split_t2 : (0.55 * cfg.min_split_t2)) * sigma2;
     const double reg_alpha = cfg.regime_alpha;
     const double dof_floor = ((task == TaskType::Regression) ? 2.0 : 1.0) * sigma2;
@@ -1954,9 +1966,11 @@ private:
       double r_H = std::max(0.0, p_H - left.H);
       double inv_Hl = 1.0 / (left.H + eff_lam_l);
       double inv_Hr = 1.0 / (r_H + eff_lam_l);
-      double dbl = left.G * inv_Hl;
-      double dbr = r_G * inv_Hr;
-      double gain_l = (left.G * dbl + r_G * dbr) - sl_P;
+      double l_G_st = soft_thresh(left.G, eff_lam_l1);
+      double r_G_st = soft_thresh(r_G, eff_lam_l1);
+      double dbl = l_G_st * inv_Hl;
+      double dbr = r_G_st * inv_Hr;
+      double gain_l = (l_G_st * dbl + r_G_st * dbr) - sl_P;
       if constexpr (!HasSlope) {
         return gain_l - gamma_pen;
       } else {
@@ -2499,13 +2513,14 @@ private:
                                : 1.0;
       double lam_l_d = eff_lam_l * (1.0 + 0.15 * lf.depth);
       double lam_s_d = eff_lam_s * (1.0 + 0.35 * lf.depth);
+      double eff_lam_l1 = (cfg.lambda_l1 > 0.0) ? (cfg.lambda_l1 * std::sqrt(std::max(1e-12, sigma2_leaf * h_bar))) : 0.0;
       double db = 0.0;
       double du[kMaxQ] = {0.0};
       float mu[kMaxQ] = {0.0f};
       float rad[kMaxQ] = {0.0f};
       finalize_leaf_params(buf[lf.buf_id].data() + lf.begin, lf.end - lf.begin, rdata, lf.stats,
                            lf.parent_b_hat, lam_l_d, lam_s_d, tau0, sigma2_leaf, round_lr_scale,
-                           db, du, mu, rad);
+                           db, du, mu, rad, eff_lam_l1);
       nd.delta_b = static_cast<float>(db);
       for (int m = 0; m < kMaxQ; ++m) {
         nd.delta_u[m] = static_cast<float>(du[m]);
