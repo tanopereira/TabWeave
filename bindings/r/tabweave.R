@@ -141,6 +141,55 @@ tabweave_set_root <- function(path) {
   candidates[1L]
 }
 
+.tabweave_symbols <- c(
+  "r_tabweave_fit_predict",
+  "r_tabweave_train",
+  "r_tabweave_predict",
+  "r_tabweave_predict_uncertainty",
+  "r_tabweave_serialize",
+  "r_tabweave_deserialize",
+  "r_tabweave_is_null_ptr",
+  "r_tabweave_destroy"
+)
+
+.tabweave_so_tag <- function(src_cpp, hdr_c) {
+  h_cpp <- substr(unname(tools::md5sum(src_cpp)), 1L, 6L)
+  h_hdr <- if (file.exists(hdr_c)) substr(unname(tools::md5sum(hdr_c)), 1L, 6L) else "000000"
+  paste0(h_cpp, "_", h_hdr)
+}
+
+.tabweave_symbols_ok <- function(pkg = NULL) {
+  for (sym in .tabweave_symbols) {
+    ok <- if (!is.null(pkg) && nzchar(pkg)) is.loaded(sym, PACKAGE = pkg) else is.loaded(sym)
+    if (!isTRUE(ok)) return(FALSE)
+  }
+  TRUE
+}
+
+.tabweave_unload_all <- function() {
+  gc(verbose = FALSE)
+  dlls <- getLoadedDLLs()
+  for (nm in names(dlls)) {
+    if (grepl("^tabweave_r", nm)) {
+      p <- dlls[[nm]][["path"]]
+      if (!is.null(p) && nzchar(p)) {
+        try(dyn.unload(p), silent = TRUE)
+      }
+    }
+  }
+  .tabweave_env$loaded <- FALSE
+  .tabweave_env$dll_name <- NULL
+  invisible(TRUE)
+}
+
+.tw_call <- function(sym, ...) {
+  pkg <- .tabweave_env$dll_name
+  if (!is.null(pkg) && nzchar(pkg)) {
+    return(do.call(.Call, c(list(sym), list(...), list(PACKAGE = pkg))))
+  }
+  do.call(.Call, c(list(sym), list(...)))
+}
+
 load_tabweave <- function(force_rebuild = FALSE, root_dir = NULL) {
   if (!is.null(root_dir)) {
     tabweave_set_root(root_dir)
@@ -149,7 +198,9 @@ load_tabweave <- function(force_rebuild = FALSE, root_dir = NULL) {
   r_dir <- file.path(root, "bindings", "r")
   src_cpp <- file.path(r_dir, "tabweave_r.cpp")
   hdr_c <- file.path(root, "include", "tabweave", "c_api.h")
-  so_path <- file.path(r_dir, paste0("tabweave_r", .Platform$dynlib.ext))
+  so_tag <- .tabweave_so_tag(src_cpp, hdr_c)
+  so_name <- paste0("tabweave_r_", so_tag)
+  so_path <- file.path(r_dir, paste0(so_name, .Platform$dynlib.ext))
   dylib_path <- .find_tabweave_lib(root)
 
   if (!file.exists(dylib_path)) {
@@ -161,14 +212,9 @@ load_tabweave <- function(force_rebuild = FALSE, root_dir = NULL) {
     )
   }
 
-  symbols_ok <- is.loaded("r_tabweave_fit_predict") &&
-    is.loaded("r_tabweave_train") &&
-    is.loaded("r_tabweave_predict") &&
-    is.loaded("r_tabweave_predict_uncertainty") &&
-    is.loaded("r_tabweave_serialize") &&
-    is.loaded("r_tabweave_deserialize") &&
-    is.loaded("r_tabweave_is_null_ptr") &&
-    is.loaded("r_tabweave_destroy")
+  pkg_cur <- .tabweave_env$dll_name
+  same_dll <- !is.null(pkg_cur) && identical(pkg_cur, so_name)
+  symbols_ok <- same_dll && .tabweave_symbols_ok(pkg_cur)
 
   need_compile <- force_rebuild || !file.exists(so_path) ||
     (file.mtime(src_cpp) > file.mtime(so_path)) ||
@@ -179,13 +225,11 @@ load_tabweave <- function(force_rebuild = FALSE, root_dir = NULL) {
     return(invisible(TRUE))
   }
 
-  if (need_compile) {
-    if (symbols_ok) {
-      gc(verbose = FALSE)
-      try(dyn.unload(so_path), silent = TRUE)
-    }
-    obj_path <- file.path(r_dir, "tabweave_r.o")
-    unlink(c(so_path, obj_path))
+  compile_wrapper <- function() {
+    .tabweave_unload_all()
+    stale_files <- list.files(r_dir, pattern = "^tabweave_r.*\\.(so|dylib|dll|o)$", full.names = TRUE)
+    if (length(stale_files) > 0L) unlink(stale_files)
+
     old_cppflags <- Sys.getenv("PKG_CPPFLAGS")
     old_libs <- Sys.getenv("PKG_LIBS")
     on.exit({
@@ -202,11 +246,33 @@ load_tabweave <- function(force_rebuild = FALSE, root_dir = NULL) {
     r_bin <- file.path(R.home("bin"), "R")
     status <- system2(r_bin, c("CMD", "SHLIB", "-o", so_path, src_cpp))
     if (status != 0) stop("Failed to compile tabweave_r wrapper.")
+  }
+
+  did_compile <- FALSE
+  if (need_compile) {
+    compile_wrapper()
+    did_compile <- TRUE
     symbols_ok <- FALSE
   }
 
   if (!symbols_ok) {
-    dyn.load(so_path)
+    .tabweave_unload_all()
+    dll <- dyn.load(so_path)
+    .tabweave_env$dll_name <- dll[["name"]]
+  }
+
+  if (!.tabweave_symbols_ok(.tabweave_env$dll_name)) {
+    if (!did_compile) {
+      compile_wrapper()
+      dll <- dyn.load(so_path)
+      .tabweave_env$dll_name <- dll[["name"]]
+    }
+    if (!.tabweave_symbols_ok(.tabweave_env$dll_name)) {
+      stop(
+        "Loaded TabWeave R wrapper is missing required C symbols.\n",
+        "Rebuild the C++ core (`cmake --build ", shQuote(file.path(root, "build")), " -j`) and restart R."
+      )
+    }
   }
   .tabweave_env$loaded <- TRUE
   invisible(TRUE)
@@ -478,15 +544,15 @@ tabweave_default_threads <- function() {
   if (is.null(model) || !is.list(model)) {
     stop("Invalid TabWeave model object.")
   }
-  if (!is.null(model$handle) && !isTRUE(.Call("r_tabweave_is_null_ptr", model$handle))) {
+  if (!is.null(model$handle) && !isTRUE(.tw_call("r_tabweave_is_null_ptr", model$handle))) {
     return(model$handle)
   }
   if (is.environment(model$.cache) && !is.null(model$.cache$handle) &&
-      !isTRUE(.Call("r_tabweave_is_null_ptr", model$.cache$handle))) {
+      !isTRUE(.tw_call("r_tabweave_is_null_ptr", model$.cache$handle))) {
     return(model$.cache$handle)
   }
   if (!is.null(model$raw_blob) && is.raw(model$raw_blob) && length(model$raw_blob) >= 16L) {
-    h_new <- .Call("r_tabweave_deserialize", model$raw_blob)
+    h_new <- .tw_call("r_tabweave_deserialize", model$raw_blob)
     if (is.environment(model$.cache)) {
       model$.cache$handle <- h_new
     }
@@ -551,11 +617,11 @@ tabweave_train <- function(X_train, y_train, X_val = NULL,
     .tabweave_opt_num(regime_alpha, -1.0)
   ))
 
-  raw <- .Call("r_tabweave_train",
-               X_tr, tgt$y_num, X_va,
-               as.integer(task_id), as.integer(stage), as.integer(nc_use),
-               as.integer(n_threads), as.integer(seed), params_vec,
-               as.integer(verbose_int), as.integer(use_ts), w_vec)
+  raw <- .tw_call("r_tabweave_train",
+                  X_tr, tgt$y_num, X_va,
+                  as.integer(task_id), as.integer(stage), as.integer(nc_use),
+                  as.integer(n_threads), as.integer(seed), params_vec,
+                  as.integer(verbose_int), as.integer(use_ts), w_vec)
 
   imp <- as.numeric(raw$importances)
   if (!is.null(fnames) && length(fnames) == length(imp)) {
@@ -566,7 +632,7 @@ tabweave_train <- function(X_train, y_train, X_val = NULL,
   oof_preds <- .tabweave_format_preds(raw$oof_predictions, task_id, tgt$levels_target)
   blend_weights <- raw$blend_weights
   temp_scale <- as.numeric(raw$temp_scale)
-  raw_blob <- if (isTRUE(serializable)) .Call("r_tabweave_serialize", raw$handle) else NULL
+  raw_blob <- if (isTRUE(serializable)) .tw_call("r_tabweave_serialize", raw$handle) else NULL
   cache_env <- new.env(parent = emptyenv())
 
   model_obj <- list(
@@ -611,10 +677,10 @@ tabweave_predict <- function(model, X_test, n_threads = NULL) {
   X_te <- .tabweave_prepare_x_matrix(X_test, feature_names = model$feature_names, cat_levels = model$cat_levels)$mat
   d_cols_use <- if (!is.null(model$d_cols)) as.integer(model$d_cols) else as.integer(ncol(X_te))
   out_dim_use <- if (!is.null(model$out_dim)) as.integer(model$out_dim) else 1L
-  preds <- .Call("r_tabweave_predict",
-                 h, X_te,
-                 d_cols_use, out_dim_use,
-                 as.integer(th))
+  preds <- .tw_call("r_tabweave_predict",
+                    h, X_te,
+                    d_cols_use, out_dim_use,
+                    as.integer(th))
   .tabweave_format_preds(preds, model$task_id, model$levels_target)
 }
 
@@ -636,10 +702,10 @@ tabweave_predict_uncertainty <- function(model, X_test, n_threads = NULL) {
   X_te <- .tabweave_prepare_x_matrix(X_test, feature_names = model$feature_names, cat_levels = model$cat_levels)$mat
   d_cols_use <- if (!is.null(model$d_cols)) as.integer(model$d_cols) else as.integer(ncol(X_te))
   out_dim_use <- if (!is.null(model$out_dim)) as.integer(model$out_dim) else 1L
-  res <- .Call("r_tabweave_predict_uncertainty",
-               h, X_te,
-               d_cols_use, out_dim_use,
-               as.integer(th))
+  res <- .tw_call("r_tabweave_predict_uncertainty",
+                  h, X_te,
+                  d_cols_use, out_dim_use,
+                  as.integer(th))
   list(
     predictions = .tabweave_format_preds(res$predictions, model$task_id, model$levels_target),
     tree_std = as.numeric(res$tree_std),
@@ -654,7 +720,7 @@ tabweave_serialize <- function(model) {
     return(model$raw_blob)
   }
   h <- .tabweave_ensure_handle(model)
-  .Call("r_tabweave_serialize", h)
+  .tw_call("r_tabweave_serialize", h)
 }
 
 tabweave_pack <- function(model) {
@@ -662,7 +728,7 @@ tabweave_pack <- function(model) {
   m <- .tabweave_extract_model(model)
   if (is.null(m$raw_blob) || !is.raw(m$raw_blob) || length(m$raw_blob) < 16L) {
     h <- .tabweave_ensure_handle(m)
-    m$raw_blob <- .Call("r_tabweave_serialize", h)
+    m$raw_blob <- .tw_call("r_tabweave_serialize", h)
   }
   if (!is.environment(m$.cache)) {
     m$.cache <- new.env(parent = emptyenv())
@@ -684,7 +750,7 @@ tabweave_deserialize <- function(raw_blob,
     stop("raw_blob must be a non-empty raw vector (>= 16 bytes).")
   }
   task_id <- .tabweave_task_id(task)
-  h <- .Call("r_tabweave_deserialize", raw_blob)
+  h <- .tw_call("r_tabweave_deserialize", raw_blob)
   d_use <- if (!is.null(d_cols)) as.integer(d_cols) else if (!is.null(feature_names)) as.integer(length(feature_names)) else NULL
   od_use <- if (!is.null(out_dim)) as.integer(out_dim) else if (task_id == 2L && !is.null(levels_target)) as.integer(length(levels_target)) else 1L
   model_obj <- list(
@@ -744,8 +810,10 @@ tabweave_fit_predict <- function(X_train, y_train, X_test,
       serializable = FALSE
     )
     on.exit({
-      if (is.list(fit) && is.list(fit$model) && !is.null(fit$model$handle) && is.loaded("r_tabweave_destroy")) {
-        try(.Call("r_tabweave_destroy", fit$model$handle), silent = TRUE)
+      pkg <- .tabweave_env$dll_name
+      has_destroy <- if (!is.null(pkg) && nzchar(pkg)) is.loaded("r_tabweave_destroy", PACKAGE = pkg) else is.loaded("r_tabweave_destroy")
+      if (is.list(fit) && is.list(fit$model) && !is.null(fit$model$handle) && isTRUE(has_destroy)) {
+        try(.tw_call("r_tabweave_destroy", fit$model$handle), silent = TRUE)
       }
     }, add = TRUE)
     return(fit$predictions)
@@ -764,10 +832,10 @@ tabweave_fit_predict <- function(X_train, y_train, X_test,
   th_int <- suppressWarnings(as.integer(n_threads[1L]))
   if (is.na(th_int) || th_int < 1L) th_int <- 1L
 
-  out <- .Call("r_tabweave_fit_predict",
-               X_tr, tgt$y_num, X_te,
-               as.integer(task_id), as.integer(stage), as.integer(nc_use),
-               th_int, as.integer(seed), as.integer(use_ts), as.integer(verbose_int))
+  out <- .tw_call("r_tabweave_fit_predict",
+                  X_tr, tgt$y_num, X_te,
+                  as.integer(task_id), as.integer(stage), as.integer(nc_use),
+                  th_int, as.integer(seed), as.integer(use_ts), as.integer(verbose_int))
   .tabweave_format_preds(out, task_id, tgt$levels_target)
 }
 
@@ -854,12 +922,14 @@ register_tabweave_evaluator <- function(name = "tabweave", stage = 5L,
 
   cleanup_fn <- function(model) {
     m <- .tabweave_extract_model(model)
-    if (is.list(m) && is.loaded("r_tabweave_destroy")) {
+    pkg <- .tabweave_env$dll_name
+    has_destroy <- if (!is.null(pkg) && nzchar(pkg)) is.loaded("r_tabweave_destroy", PACKAGE = pkg) else is.loaded("r_tabweave_destroy")
+    if (is.list(m) && isTRUE(has_destroy)) {
       if (!is.null(m$handle)) {
-        try(.Call("r_tabweave_destroy", m$handle), silent = TRUE)
+        try(.tw_call("r_tabweave_destroy", m$handle), silent = TRUE)
       }
       if (is.environment(m$.cache) && !is.null(m$.cache$handle)) {
-        try(.Call("r_tabweave_destroy", m$.cache$handle), silent = TRUE)
+        try(.tw_call("r_tabweave_destroy", m$.cache$handle), silent = TRUE)
         m$.cache$handle <- NULL
       }
     }

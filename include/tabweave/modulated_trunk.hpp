@@ -131,7 +131,7 @@ struct TrunkFitResult {
 };
 
 struct SubTrunk {
-  static constexpr int kMaxPathways = 8;
+  static constexpr int kMaxPathways = 16;
   static constexpr int kPleEmb = 3;
 
   int K = 4;
@@ -342,7 +342,7 @@ struct SubTrunk {
       W_out[k].init(H, out_dim, 0.0f);
     }
     if (K >= 2) {
-      std::normal_distribution<double> norm_out(0.0, 0.02);
+      std::normal_distribution<double> norm_out(0.0, use_film ? 0.02 : 0.35);
       std::vector<double> v(K);
       for (int r = 0; r < H; ++r) {
         for (int oc = 0; oc < out_dim; ++oc) {
@@ -1459,12 +1459,24 @@ struct SubTrunk {
     }
     const double* sw_va_ptr = sample_weight ? sw_va.data() : nullptr;
 
-    // Scale dropout conservatively by N and skip dropout at n_tr >= 80k or tiny tabular width
-    double p_in = (n_tr >= 80000) ? 0.0 : ((n_tr >= 5000) ? 0.08 : 0.10);
-    if (d_static <= 4 && d_train == 0) p_in = 0.0;
-    else if (d_in <= 12) p_in *= static_cast<double>(d_in) / 12.0;
-    double p_hid = (n_tr >= 80000) ? 0.0 : ((n_tr >= 5000) ? 0.15 : 0.22);
-    if (n_tr < 500 && H <= 32) p_hid = 0.10;
+    // Scale dropout conservatively by N when FiLM-residual; use light TabM dropout when direct
+    double p_in = 0.0;
+    double p_hid = 0.0;
+    if (use_film) {
+      p_in = (n_tr >= 80000) ? 0.0 : ((n_tr >= 5000) ? 0.08 : 0.10);
+      if (d_static <= 4 && d_train == 0) p_in = 0.0;
+      else if (d_in <= 12) p_in *= static_cast<double>(d_in) / 12.0;
+      p_hid = (n_tr >= 80000) ? 0.0 : ((n_tr >= 5000) ? 0.15 : 0.22);
+      if (n_tr < 500 && H <= 32) p_hid = 0.10;
+    } else {
+      if (n_tr < 1000) {
+        p_in = (d_in > 25) ? 0.10 : 0.05;
+        p_hid = 0.20;
+      } else {
+        p_in = 0.0;
+        p_hid = (n_tr >= 50000) ? 0.05 : ((n_tr >= 5000) ? 0.08 : 0.12);
+      }
+    }
     const uint32_t in_thresh_u24 = (p_in > 1e-4) ? static_cast<uint32_t>(std::lround(p_in * 16777216.0)) : 0u;
     const float inv_keep_in = (p_in > 1e-4) ? static_cast<float>(1.0 / (1.0 - p_in)) : 1.0f;
     const uint32_t hid_thresh_u24 = (p_hid > 1e-4) ? static_cast<uint32_t>(std::lround(p_hid * 16777216.0)) : 0u;
@@ -1522,18 +1534,20 @@ struct SubTrunk {
     };
     push_slot(&W1, [](SliceGrad& sg) { return &sg.grad_W1; }, 1.0f, 1.0f);
     push_slot(&B1, [](SliceGrad& sg) { return &sg.grad_B1; }, 1.0f, 0.0f);
-    push_slot(&R2, [](SliceGrad& sg) { return &sg.grad_R2; }, 1.0f, 0.15f);
+    push_slot(&R2, [](SliceGrad& sg) { return &sg.grad_R2; }, 1.0f, use_film ? 0.15f : 0.0f);
     push_slot(&W2, [](SliceGrad& sg) { return &sg.grad_W2; }, 1.0f, 1.0f);
     push_slot(&B2, [](SliceGrad& sg) { return &sg.grad_B2; }, 1.0f, 0.0f);
-    push_slot(&R_in, [](SliceGrad& sg) { return &sg.grad_R_in; }, 0.5f, 0.5f);
+    push_slot(&R_in, [](SliceGrad& sg) { return &sg.grad_R_in; }, use_film ? 0.5f : 1.0f, use_film ? 0.5f : 0.0f);
     if (use_film) {
       push_slot(&Gamma_film, [](SliceGrad& sg) { return &sg.grad_Gamma; }, 0.5f, 1.0f);
       push_slot(&Beta_film, [](SliceGrad& sg) { return &sg.grad_Beta; }, 0.5f, 1.0f);
     }
-    push_slot(&b_out, [](SliceGrad& sg) { return &sg.grad_b_out; }, static_cast<float>(0.40 * out_lr_scale), 0.0f);
+    push_slot(&b_out, [](SliceGrad& sg) { return &sg.grad_b_out; },
+              use_film ? static_cast<float>(0.40 * out_lr_scale) : 1.0f, 0.0f);
     for (int k = 0; k < K; ++k) {
       push_slot(&W_out[k], [k](SliceGrad& sg) { return &sg.grad_W_out[k]; },
-                static_cast<float>(0.65 * out_lr_scale), 1.5f);
+                use_film ? static_cast<float>(0.65 * out_lr_scale) : 1.0f,
+                use_film ? 1.5f : 0.5f);
     }
     if (n_ple > 0) {
       push_slot(&ple_bias, [](SliceGrad& sg) { return &sg.grad_ple_bias; }, 1.0f, 0.0f);
@@ -1543,7 +1557,8 @@ struct SubTrunk {
     }
     if (n_per > 0) {
       push_slot(&per_bias, [](SliceGrad& sg) { return &sg.grad_per_bias; }, 1.0f, 0.0f);
-      push_slot(&per_omega, [](SliceGrad& sg) { return &sg.grad_per_om; }, 0.5f, 1.0f);
+      push_slot(&per_omega, [](SliceGrad& sg) { return &sg.grad_per_om; },
+                use_film ? 0.5f : 0.75f, use_film ? 1.0f : 0.0f);
       for (int u = 0; u < n_per; ++u) {
         push_slot(&per_W[u], [u](SliceGrad& sg) { return &sg.grad_per_W[u]; }, 1.0f, 1.0f);
       }
@@ -1566,6 +1581,8 @@ struct SubTrunk {
     int global_step = 0;
     int adam_step = 0;
     int steps_per_epoch = std::max(1, (n_tr + eff_batch - 1) / eff_batch);
+    int total_steps_dir = std::max(1, cfg.max_epochs * steps_per_epoch);
+    int dir_warmup_steps = std::clamp(2 * steps_per_epoch, 1, std::max(1, total_steps_dir / 5));
     int cycle1_epochs = std::max(4, cfg.max_epochs / 2);
     int cycle2_epochs = std::max(1, cfg.max_epochs - cycle1_epochs);
     int c1_steps = cycle1_epochs * steps_per_epoch;
@@ -1576,6 +1593,15 @@ struct SubTrunk {
     const char* metric_lbl = math::loss_metric_name(task, use_ts);
 
     auto compute_lr_mult = [&](int ep, int step_idx) -> double {
+      if (!use_film) {
+        if (step_idx <= dir_warmup_steps) {
+          double w_prog = static_cast<double>(step_idx) / static_cast<double>(dir_warmup_steps);
+          return 0.10 + 0.90 * w_prog;
+        }
+        double c_prog = static_cast<double>(step_idx - dir_warmup_steps) /
+                        static_cast<double>(std::max(1, total_steps_dir - dir_warmup_steps));
+        return 0.02 + 0.98 * 0.5 * (1.0 + std::cos(math::kPi * std::min(1.0, c_prog)));
+      }
       if (ep < cycle1_epochs) {
         if (step_idx <= warmup_steps) {
           double w_prog = static_cast<double>(step_idx) / static_cast<double>(warmup_steps);
@@ -1599,6 +1625,12 @@ struct SubTrunk {
     // Active-metric damped validation helper (F3: drops redundant raw pass & uses 3 alphas at n_va >= 30k)
     auto eval_damped_va = [&](const Eigen::MatrixXd& delta_mat,
                               double& out_val_loss, double& out_alpha) {
+      if (!use_film) {
+        va_eta.noalias() = base_va + delta_mat;
+        out_val_loss = eval_val(va_eta);
+        out_alpha = 1.0;
+        return;
+      }
       const double ep_alphas_small[5] = {0.05, 0.15, 0.35, 0.65, 1.00};
       const double ep_alphas_large[3] = {0.25, 0.60, 1.00};
       const double* alphas = (n_va >= 30000) ? ep_alphas_large : ep_alphas_small;
@@ -1623,6 +1655,8 @@ struct SubTrunk {
     };
 
     int no_imp_c2 = 0;
+    int no_imp_dir = 0;
+    const int dir_min_es_epoch = std::max(4, cfg.max_epochs / 6);
     for (int ep = 0; ep < cfg.max_epochs; ++ep) {
       std::shuffle(perm.begin(), perm.end(), rng);
       if (!parallel_slices) {
@@ -1649,12 +1683,15 @@ struct SubTrunk {
           double cur_lr = cfg.lr * compute_lr_mult(ep, global_step);
           double b1c = 1.0 - std::pow(beta1, adam_step);
           double b2c = 1.0 - std::pow(beta2, global_step);
+          float cur_ema_decay = use_film ? kEmaDecay
+                                         : std::min(0.99f, static_cast<float>(global_step) /
+                                                               static_cast<float>(global_step + 10));
           for (int ti = 0; ti < n_slots; ++ti) {
             Eigen::MatrixXf& g0 = *slots[ti].s_grad[0];
             if (clip_sc < 1.0f) g0 *= clip_sc;
             slots[ti].param->update(g0, cur_lr * slots[ti].lr_mult, beta1, beta2, eps,
                                     b1c, b2c, eff_wd * slots[ti].wd_mult);
-            slots[ti].ema.noalias() = kEmaDecay * slots[ti].ema + (1.0f - kEmaDecay) * slots[ti].param->val;
+            slots[ti].ema.noalias() = cur_ema_decay * slots[ti].ema + (1.0f - cur_ema_decay) * slots[ti].param->val;
           }
         }
       } else {
@@ -1664,6 +1701,7 @@ struct SubTrunk {
         float shared_clip_sc = 1.0f;
         double shared_cur_lr = cfg.lr;
         double shared_b1c = 1.0, shared_b2c = 1.0;
+        float shared_ema_decay = kEmaDecay;
 
 #ifdef _OPENMP
 #pragma omp parallel
@@ -1728,6 +1766,9 @@ struct SubTrunk {
               shared_cur_lr = cfg.lr * compute_lr_mult(ep, g_s);
               shared_b1c = 1.0 - std::pow(beta1, a_s);
               shared_b2c = 1.0 - std::pow(beta2, g_s);
+              shared_ema_decay = use_film ? kEmaDecay
+                                          : std::min(0.99f, static_cast<float>(g_s) /
+                                                                static_cast<float>(g_s + 10));
             }
 #ifdef _OPENMP
 #pragma omp for schedule(dynamic, 1)
@@ -1737,7 +1778,7 @@ struct SubTrunk {
               if (shared_clip_sc < 1.0f) g0 *= shared_clip_sc;
               slots[ti].param->update(g0, shared_cur_lr * slots[ti].lr_mult, beta1, beta2, eps,
                                       shared_b1c, shared_b2c, eff_wd * slots[ti].wd_mult);
-              slots[ti].ema.noalias() = kEmaDecay * slots[ti].ema + (1.0f - kEmaDecay) * slots[ti].param->val;
+              slots[ti].ema.noalias() = shared_ema_decay * slots[ti].ema + (1.0f - shared_ema_decay) * slots[ti].param->val;
             }
           }
         }
@@ -1745,23 +1786,32 @@ struct SubTrunk {
         adam_step += n_batches;
       }
 
-      // Strictly held-out damped fold evaluation on active metric (live + EMA from ep >= 2)
-      eval_rows(X_st_rm, ple_m_rm, ple_f_rm, X_per_rm, C_ctx_rm, ple_mean, ple_mult,
-                va_rows, va_delta, nullptr, nullptr, nullptr, nullptr);
-      double val_loss = 0.0, ep_alpha = 1.0;
-      eval_damped_va(va_delta, val_loss, ep_alpha);
+      // Strictly held-out damped fold evaluation on active metric
+      const bool dir_small_val = (!use_film && n_va < 200);
+      double val_loss = best_val_loss, ep_alpha = 1.0;
       bool improved = false;
-      double eps_eval = std::max(1e-12, 1e-6 * std::abs(best_val_loss));
-      if (std::isfinite(val_loss) && (val_loss < best_val_loss - eps_eval)) {
-        best_val_loss = val_loss;
-        best_epoch = ep + 1;
-        best_snap.capture(*this);
-        best_va_delta = va_delta;
-        improved = true;
+      bool checked_val = false;
+      if (!dir_small_val) {
+        eval_rows(X_st_rm, ple_m_rm, ple_f_rm, X_per_rm, C_ctx_rm, ple_mean, ple_mult,
+                  va_rows, va_delta, nullptr, nullptr, nullptr, nullptr);
+        eval_damped_va(va_delta, val_loss, ep_alpha);
+        checked_val = true;
+        double eps_eval = std::max(1e-12, 1e-6 * std::abs(best_val_loss));
+        if (std::isfinite(val_loss) && (val_loss < best_val_loss - eps_eval)) {
+          best_val_loss = val_loss;
+          best_epoch = ep + 1;
+          best_snap.capture(*this);
+          best_va_delta = va_delta;
+          improved = true;
+        }
       }
-      const bool try_ema = (ep >= 2) &&
-                           (n_va < 30000 || (ep % 2 == 1) ||
-                            (ep == cycle1_epochs - 1) || (ep == cfg.max_epochs - 1));
+      const bool try_ema = dir_small_val
+                               ? ((ep >= 3 && (ep % 2 == 1)) || (ep == cfg.max_epochs - 1))
+                               : (!use_film
+                                      ? ((ep >= 4 && (ep % 2 == 1)) || (ep == cfg.max_epochs - 1))
+                                      : ((ep >= 2) &&
+                                         (n_va < 30000 || (ep % 2 == 1) ||
+                                          (ep == cycle1_epochs - 1) || (ep == cfg.max_epochs - 1))));
       if (try_ema) {
         live_snap.capture(*this);
         apply_ema_to_model();
@@ -1769,6 +1819,11 @@ struct SubTrunk {
                   va_rows, va_delta, nullptr, nullptr, nullptr, nullptr);
         double vl_ema = 0.0, al_ema = 1.0;
         eval_damped_va(va_delta, vl_ema, al_ema);
+        checked_val = true;
+        if (dir_small_val) {
+          val_loss = vl_ema;
+          ep_alpha = al_ema;
+        }
         double eps_ema = std::max(1e-12, 1e-6 * std::abs(best_val_loss));
         if (std::isfinite(vl_ema) && (vl_ema < best_val_loss - eps_ema)) {
           best_val_loss = vl_ema;
@@ -1782,12 +1837,18 @@ struct SubTrunk {
         live_snap.restore(*this);
       }
 
-      if (ep >= cycle1_epochs) {
+      if (!use_film) {
+        if (checked_val) {
+          if (improved) no_imp_dir = 0;
+          else if (ep >= dir_min_es_epoch) no_imp_dir += (dir_small_val ? 2 : 1);
+        }
+      } else if (ep >= cycle1_epochs) {
         if (improved) no_imp_c2 = 0;
         else no_imp_c2++;
       }
 
-      if (cfg.verbose >= 3 && (ep == 0 || (ep + 1) % 8 == 0 || ep + 1 == cycle1_epochs || ep + 1 == cfg.max_epochs || improved)) {
+      if (cfg.verbose >= 3 && checked_val &&
+          (ep == 0 || (ep + 1) % 8 == 0 || (use_film && ep + 1 == cycle1_epochs) || ep + 1 == cfg.max_epochs || improved)) {
         double v_disp = (task == TaskType::Regression) ? (std::sqrt(std::max(0.0, 2.0 * val_loss)) * y_scale) : val_loss;
         double b_disp = (task == TaskType::Regression) ? (std::sqrt(std::max(0.0, 2.0 * best_val_loss)) * y_scale) : best_val_loss;
         char lbuf[256];
@@ -1799,31 +1860,35 @@ struct SubTrunk {
         epoch_logs.emplace_back(lbuf);
       }
 
-      if (ep < cycle1_epochs - 1 && ep >= 3 && best_epoch == 0 &&
-          (!std::isfinite(val_loss) || val_loss > base_val_loss * 1.05)) {
-        break;
-      }
-      if (ep == cycle1_epochs - 1) {
-        if (best_epoch > 0) {
-          c1_snap = best_snap;
-          c1_best_epoch = best_epoch;
-          best_snap.restore(*this);
-          reset_first_moments();
-          adam_step = 0;
-        } else {
-          double raw_val_loss = use_ts ? eval_raw_val(base_va + ep_alpha * va_delta) : val_loss;
-          if (!std::isfinite(raw_val_loss) || raw_val_loss > raw_base_val_loss * 1.015) break;
-          reset_first_moments();
-          adam_step = 0;
+      if (!use_film) {
+        if (no_imp_dir >= std::max(4, cfg.patience)) break;
+      } else {
+        if (ep < cycle1_epochs - 1 && ep >= 3 && best_epoch == 0 &&
+            (!std::isfinite(val_loss) || val_loss > base_val_loss * 1.05)) {
+          break;
         }
-        no_imp_c2 = 0;
-      } else if (ep >= cycle1_epochs && no_imp_c2 >= std::max(2, cfg.patience)) {
-        break;
+        if (ep == cycle1_epochs - 1) {
+          if (best_epoch > 0) {
+            c1_snap = best_snap;
+            c1_best_epoch = best_epoch;
+            best_snap.restore(*this);
+            reset_first_moments();
+            adam_step = 0;
+          } else {
+            double raw_val_loss = use_ts ? eval_raw_val(base_va + ep_alpha * va_delta) : val_loss;
+            if (!std::isfinite(raw_val_loss) || raw_val_loss > raw_base_val_loss * 1.015) break;
+            reset_first_moments();
+            adam_step = 0;
+          }
+          no_imp_c2 = 0;
+        } else if (ep >= cycle1_epochs && no_imp_c2 >= std::max(2, cfg.patience)) {
+          break;
+        }
       }
     }
 
-    // Weight-Space Snapshot Averaging (SWA-2) across Cycle 1 & Cycle 2 best checkpoints
-    if (best_epoch > cycle1_epochs && c1_best_epoch > 0) {
+    // Weight-Space Snapshot Averaging (SWA-2) across Cycle 1 & Cycle 2 best checkpoints (ResidualMLP only)
+    if (use_film && best_epoch > cycle1_epochs && c1_best_epoch > 0) {
       Snapshot c2_snap = best_snap;
       const float swa_lambdas[2] = {0.5f, 0.7f};
       for (float lam_b : swa_lambdas) {
@@ -1844,87 +1909,30 @@ struct SubTrunk {
     best_snap.restore(*this);
     fold_best_val_loss = best_val_loss;
 
-    // Continuous Stein-shrunk held-out alpha_f + unified paired-t fold acceptance (F3)
+    // Post-fit calibration & unified paired-t fold acceptance
     if (best_epoch > 0) {
       va_delta = best_va_delta;
-      double a_opt = 0.0;
       double eff_va_n = sw_va_ptr ? std::max(1.0, sum_sw_va) : static_cast<double>(n_va);
-      if (task == TaskType::Regression) {
-        double ss_d = 0.0, dot_rd = 0.0, ss_r = 0.0;
-        for (int i = 0; i < n_va; ++i) {
-          double wi = sw_va_ptr ? sw_va_ptr[i] : 1.0;
-          double r_i = y_va[i] - base_va(i, 0);
-          double d_i = va_delta(i, 0);
-          ss_r += wi * r_i * r_i;
-          ss_d += wi * d_i * d_i;
-          dot_rd += wi * r_i * d_i;
-        }
-        double reg_a = 2.0 * std::max(1e-8, ss_r / std::max(10.0, eff_va_n));
-        a_opt = (ss_d > 1e-12) ? std::clamp(dot_rd / (ss_d + reg_a), 0.0, 1.0) : 0.0;
-      } else if (task == TaskType::Binary) {
-        double reg_a = 1.5 / std::max(10.0, eff_va_n);
-        double a_cur = 0.5;
-        for (int it = 0; it < 6; ++it) {
-          double g_a = reg_a * a_cur, h_a = reg_a + 1e-6;
-          for (int i = 0; i < n_va; ++i) {
-            double wi = sw_va_ptr ? sw_va_ptr[i] : 1.0;
-            double d = va_delta(i, 0);
-            double e = std::clamp(base_va(i, 0) + a_cur * d, -30.0, 30.0);
-            double p = 1.0 / (1.0 + std::exp(-e));
-            g_a += wi * (p - y_va[i]) * d / eff_va_n;
-            h_a += wi * p * (1.0 - p) * d * d / eff_va_n;
-          }
-          double st_a = std::clamp(g_a / h_a, -0.5, 0.5);
-          a_cur = std::clamp(a_cur - st_a, 0.0, 1.0);
-          if (std::abs(st_a) < 1e-4) break;
-        }
-        a_opt = a_cur;
-      } else {
-        double reg_a = 1.5 / std::max(10.0, eff_va_n);
-        double a_cur = 0.5;
-        std::vector<double> rp(out_dim);
-        for (int it = 0; it < 6; ++it) {
-          double g_a = reg_a * a_cur, h_a = reg_a + 1e-6;
-          for (int i = 0; i < n_va; ++i) {
-            double wi = sw_va_ptr ? sw_va_ptr[i] : 1.0;
-            int cls = std::clamp(static_cast<int>(std::llround(y_va[i])), 0, out_dim - 1);
-            double max_e = -std::numeric_limits<double>::infinity();
-            for (int oc = 0; oc < out_dim; ++oc) {
-              double ev = base_va(i, oc) + a_cur * va_delta(i, oc);
-              rp[oc] = ev;
-              if (ev > max_e) max_e = ev;
-            }
-            double se = 0.0;
-            for (int oc = 0; oc < out_dim; ++oc) {
-              rp[oc] = std::exp(std::clamp(rp[oc] - max_e, -60.0, 0.0));
-              se += rp[oc];
-            }
-            double inv_se = (se > 0.0) ? (1.0 / se) : (1.0 / out_dim);
-            double mean_d = 0.0;
-            for (int oc = 0; oc < out_dim; ++oc) {
-              rp[oc] *= inv_se;
-              double d = va_delta(i, oc);
-              g_a += wi * (rp[oc] - ((oc == cls) ? 1.0 : 0.0)) * d / eff_va_n;
-              mean_d += rp[oc] * d;
-            }
-            double q_var = 0.0;
-            for (int oc = 0; oc < out_dim; ++oc) {
-              double dd = va_delta(i, oc) - mean_d;
-              q_var += rp[oc] * dd * dd;
-            }
-            h_a += wi * q_var / eff_va_n;
-          }
-          double st_a = std::clamp(g_a / h_a, -0.5, 0.5);
-          a_cur = std::clamp(a_cur - st_a, 0.0, 1.0);
-          if (std::abs(st_a) < 1e-4) break;
-        }
-        a_opt = a_cur;
-      }
-
       double chosen_alpha = 0.0;
-      if (a_opt > 0.02) {
-        double shrink_factor = use_film ? 0.90 : 0.96;
-        double cand_a = std::clamp(a_opt * shrink_factor, 0.0, 1.0);
+      if (!use_film) {
+        double cand_a = 1.0;
+        if (task == TaskType::Regression) {
+          double ss_d = 0.0, dot_rd = 0.0, ss_res = 0.0;
+          for (int i = 0; i < n_va; ++i) {
+            double wi = sw_va_ptr ? sw_va_ptr[i] : 1.0;
+            double r_i = y_va[i] - base_va(i, 0);
+            double d_i = va_delta(i, 0);
+            double res_i = r_i - d_i;
+            ss_d += wi * d_i * d_i;
+            dot_rd += wi * r_i * d_i;
+            ss_res += wi * res_i * res_i;
+          }
+          double reg_1 = 4.0 * std::max(1e-8, ss_res / std::max(10.0, eff_va_n));
+          double a_cal = (ss_d > 1e-12) ? std::clamp((dot_rd + reg_1) / (ss_d + reg_1), 0.75, 1.15) : 1.0;
+          double l1 = eval_val(base_va + va_delta);
+          double lcal = eval_val(base_va + a_cal * va_delta);
+          if (std::isfinite(lcal) && lcal < l1 - 1e-9) cand_a = a_cal;
+        }
         va_eta.noalias() = base_va + cand_a * va_delta;
         double beta_ref = 1.0, beta_cand = 1.0;
         if (use_ts) {
@@ -1935,6 +1943,94 @@ struct SubTrunk {
             task, n_va, out_dim, base_va.data(), va_eta.data(), y_va.data(), beta_ref, beta_cand, sw_va_ptr);
         if (std::isfinite(pr.cand_loss) && pr.mean_d > 0.0 && pr.t_stat > 0.75) {
           chosen_alpha = cand_a;
+        }
+      } else {
+        double a_opt = 0.0;
+        if (task == TaskType::Regression) {
+          double ss_d = 0.0, dot_rd = 0.0, ss_r = 0.0;
+          for (int i = 0; i < n_va; ++i) {
+            double wi = sw_va_ptr ? sw_va_ptr[i] : 1.0;
+            double r_i = y_va[i] - base_va(i, 0);
+            double d_i = va_delta(i, 0);
+            ss_r += wi * r_i * r_i;
+            ss_d += wi * d_i * d_i;
+            dot_rd += wi * r_i * d_i;
+          }
+          double reg_a = 2.0 * std::max(1e-8, ss_r / std::max(10.0, eff_va_n));
+          a_opt = (ss_d > 1e-12) ? std::clamp(dot_rd / (ss_d + reg_a), 0.0, 1.0) : 0.0;
+        } else if (task == TaskType::Binary) {
+          double reg_a = 1.5 / std::max(10.0, eff_va_n);
+          double a_cur = 0.5;
+          for (int it = 0; it < 6; ++it) {
+            double g_a = reg_a * a_cur, h_a = reg_a + 1e-6;
+            for (int i = 0; i < n_va; ++i) {
+              double wi = sw_va_ptr ? sw_va_ptr[i] : 1.0;
+              double d = va_delta(i, 0);
+              double e = std::clamp(base_va(i, 0) + a_cur * d, -30.0, 30.0);
+              double p = 1.0 / (1.0 + std::exp(-e));
+              g_a += wi * (p - y_va[i]) * d / eff_va_n;
+              h_a += wi * p * (1.0 - p) * d * d / eff_va_n;
+            }
+            double st_a = std::clamp(g_a / h_a, -0.5, 0.5);
+            a_cur = std::clamp(a_cur - st_a, 0.0, 1.0);
+            if (std::abs(st_a) < 1e-4) break;
+          }
+          a_opt = a_cur;
+        } else {
+          double reg_a = 1.5 / std::max(10.0, eff_va_n);
+          double a_cur = 0.5;
+          std::vector<double> rp(out_dim);
+          for (int it = 0; it < 6; ++it) {
+            double g_a = reg_a * a_cur, h_a = reg_a + 1e-6;
+            for (int i = 0; i < n_va; ++i) {
+              double wi = sw_va_ptr ? sw_va_ptr[i] : 1.0;
+              int cls = std::clamp(static_cast<int>(std::llround(y_va[i])), 0, out_dim - 1);
+              double max_e = -std::numeric_limits<double>::infinity();
+              for (int oc = 0; oc < out_dim; ++oc) {
+                double ev = base_va(i, oc) + a_cur * va_delta(i, oc);
+                rp[oc] = ev;
+                if (ev > max_e) max_e = ev;
+              }
+              double se = 0.0;
+              for (int oc = 0; oc < out_dim; ++oc) {
+                rp[oc] = std::exp(std::clamp(rp[oc] - max_e, -60.0, 0.0));
+                se += rp[oc];
+              }
+              double inv_se = (se > 0.0) ? (1.0 / se) : (1.0 / out_dim);
+              double mean_d = 0.0;
+              for (int oc = 0; oc < out_dim; ++oc) {
+                rp[oc] *= inv_se;
+                double d = va_delta(i, oc);
+                g_a += wi * (rp[oc] - ((oc == cls) ? 1.0 : 0.0)) * d / eff_va_n;
+                mean_d += rp[oc] * d;
+              }
+              double q_var = 0.0;
+              for (int oc = 0; oc < out_dim; ++oc) {
+                double dd = va_delta(i, oc) - mean_d;
+                q_var += rp[oc] * dd * dd;
+              }
+              h_a += wi * q_var / eff_va_n;
+            }
+            double st_a = std::clamp(g_a / h_a, -0.5, 0.5);
+            a_cur = std::clamp(a_cur - st_a, 0.0, 1.0);
+            if (std::abs(st_a) < 1e-4) break;
+          }
+          a_opt = a_cur;
+        }
+
+        if (a_opt > 0.02) {
+          double cand_a = std::clamp(a_opt * 0.90, 0.0, 1.0);
+          va_eta.noalias() = base_va + cand_a * va_delta;
+          double beta_ref = 1.0, beta_cand = 1.0;
+          if (use_ts) {
+            math::compute_ts_refinement(task, n_va, out_dim, base_va.data(), y_va.data(), 1.0, &beta_ref, nullptr, nullptr, nullptr, sw_va_ptr);
+            math::compute_ts_refinement(task, n_va, out_dim, va_eta.data(), y_va.data(), 1.0, &beta_cand, nullptr, nullptr, nullptr, sw_va_ptr);
+          }
+          math::PairedOOFResult pr = math::eval_paired_oof_improvement(
+              task, n_va, out_dim, base_va.data(), va_eta.data(), y_va.data(), beta_ref, beta_cand, sw_va_ptr);
+          if (std::isfinite(pr.cand_loss) && pr.mean_d > 0.0 && pr.t_stat > 0.75) {
+            chosen_alpha = cand_a;
+          }
         }
       }
 
@@ -2174,7 +2270,8 @@ public:
     RowMatXf X_per_rm;
 
     static InputBundle build(const DualFeatureGrid& feature_grid, const EncodedGrid& grid,
-                             const SpectralAnchor& anchor, const TrunkConfig& cfg) {
+                             const SpectralAnchor& anchor, const TrunkConfig& cfg,
+                             bool is_direct = false) {
       InputBundle b;
       const int N = grid.n_rows;
       b.N = N;
@@ -2183,10 +2280,14 @@ public:
       if (N < 10 || b.n_cols <= 0) return b;
 
       int k_folds = std::clamp(cfg.k_folds, 2, std::max(2, std::min(5, N / 8)));
-      // Raise eb_gate floor to 0.30 and rank PLE/periodic features using combined Step 1 + Step 2 importance (F4)
       b.eb_gate = anchor.eb_gate;
       if (b.eb_gate.size() != b.n_cols) b.eb_gate = Eigen::VectorXd::Ones(b.n_cols);
-      for (int j = 0; j < b.n_cols; ++j) b.eb_gate(j) = std::max(0.30, b.eb_gate(j));
+      if (is_direct) {
+        double gate_floor = (N < 1000) ? 0.45 : ((N >= 10 * b.n_cols) ? 1.0 : 0.55);
+        for (int j = 0; j < b.n_cols; ++j) b.eb_gate(j) = std::max(gate_floor, b.eb_gate(j));
+      } else {
+        for (int j = 0; j < b.n_cols; ++j) b.eb_gate(j) = std::max(0.30, b.eb_gate(j));
+      }
 
       b.disc_te = anchor.disc_te;
       b.n_te_cols = b.disc_te.n_te_cols;
@@ -2219,7 +2320,7 @@ public:
       });
 
       int n_tr_est = N - N / k_folds;
-      int embed_cap = std::max(16, n_tr_est / 6);
+      int embed_cap = (is_direct && N >= 1000) ? std::max(32, n_tr_est / 3) : std::max(16, n_tr_est / 6);
       int knot_cap = std::max(0, std::min({cfg.max_tree_knots, std::max(4, N / 30), embed_cap / 4}));
       b.knots = feature_grid.top_knots(knot_cap);
       int rem_cap = std::max(0, embed_cap - 2 * static_cast<int>(b.knots.size()));
@@ -2451,7 +2552,10 @@ public:
       for (int i = 0; i < N; ++i) st.y_work[i] = y_raw[i];
     }
 
-    if (task == TaskType::Regression) {
+    if (!use_film_cfg) {
+      st.huber_delta = 8.0;
+      st.out_lr_scale = 1.0;
+    } else if (task == TaskType::Regression) {
       double r_ss = 0.0;
       for (int i = 0; i < N; ++i) {
         double wi = sample_weight ? sample_weight[i] : 1.0;
@@ -2533,9 +2637,14 @@ public:
       }
     }
 
-    st.eff_wd = (cfg.weight_decay >= 0.0)
-                    ? cfg.weight_decay
-                    : std::clamp(0.15 * std::sqrt(static_cast<double>(d_in) / std::max(100.0, 0.75 * N)), 0.04, 0.40);
+    if (cfg.weight_decay >= 0.0) {
+      st.eff_wd = cfg.weight_decay;
+    } else if (!use_film_cfg) {
+      double ratio_dn = static_cast<double>(d_in) / std::max(80.0, 0.75 * N);
+      st.eff_wd = std::clamp(0.015 * std::sqrt(ratio_dn) + 0.08 * ratio_dn, 0.001, 0.14);
+    } else {
+      st.eff_wd = std::clamp(0.15 * std::sqrt(static_cast<double>(d_in) / std::max(100.0, 0.75 * N)), 0.04, 0.40);
+    }
 
     fold_trunks.resize(k_folds);
     for (int f = 0; f < k_folds; ++f) {
@@ -2722,24 +2831,26 @@ public:
       return;
     }
 
-    InputBundle bundle = InputBundle::build(feature_grid, grid, anchor, res_cfg);
-    FitState st_res = res_trunk.prepare_fit(bundle, y_raw, res_base_oob, u_oob, tree_delta_oob,
+    InputBundle bundle_res = InputBundle::build(feature_grid, grid, anchor, res_cfg, false);
+    FitState st_res = res_trunk.prepare_fit(bundle_res, y_raw, res_base_oob, u_oob, tree_delta_oob,
                                             tree_std, task_type, num_classes, res_cfg, res_seed, sample_weight);
     const bool has_dir = (dir_trunk != nullptr && dir_cfg != nullptr && dir_base_oob != nullptr && out_dir != nullptr);
+    InputBundle bundle_dir;
     FitState st_dir;
     if (has_dir) {
+      bundle_dir = InputBundle::build(feature_grid, grid, anchor, *dir_cfg, true);
       Eigen::MatrixXd empty_m;
       Eigen::VectorXd empty_v;
-      st_dir = dir_trunk->prepare_fit(bundle, y_raw, *dir_base_oob, empty_m, empty_m,
+      st_dir = dir_trunk->prepare_fit(bundle_dir, y_raw, *dir_base_oob, empty_m, empty_m,
                                       empty_v, task_type, num_classes, *dir_cfg, dir_seed, sample_weight);
     }
 
     const bool parallel_within_fold = (N >= 100000);
     if (parallel_within_fold) {
-      auto run_seq = [&](ModulatedTrunk& tr, const FitState& st) {
+      auto run_seq = [&](ModulatedTrunk& tr, const InputBundle& bnd, const FitState& st) {
         int n_act_so_far = 0;
         for (int f = 0; f < tr.k_folds; ++f) {
-          tr.fold_trunks[f].train_fold(bundle.X_st_rm, bundle.ple_m_rm, bundle.ple_f_rm, bundle.X_per_rm, st.C_ctx_rm,
+          tr.fold_trunks[f].train_fold(bnd.X_st_rm, bnd.ple_m_rm, bnd.ple_f_rm, bnd.X_per_rm, st.C_ctx_rm,
                                        tr.ple_mean, tr.ple_mult, st.y_work, st.base_work,
                                        st.tr_rows[f], st.va_rows[f], tr.task, st.cfg, st.eff_wd, st.huber_delta,
                                        st.out_lr_scale, st.seed + 1777 + f * 313, f, tr.y_std, true, st.sample_weight);
@@ -2748,19 +2859,20 @@ public:
           if (max_possible * 2 < tr.k_folds) break;
         }
       };
-      run_seq(res_trunk, st_res);
-      if (has_dir) run_seq(*dir_trunk, st_dir);
+      run_seq(res_trunk, bundle_res, st_res);
+      if (has_dir) run_seq(*dir_trunk, bundle_dir, st_dir);
     } else {
       struct FoldTask {
         ModulatedTrunk* trunk = nullptr;
+        const InputBundle* bnd = nullptr;
         const FitState* st = nullptr;
         int f = 0;
       };
       std::vector<FoldTask> tasks;
       tasks.reserve(res_trunk.k_folds + (has_dir ? dir_trunk->k_folds : 0));
-      for (int f = 0; f < res_trunk.k_folds; ++f) tasks.push_back({&res_trunk, &st_res, f});
+      for (int f = 0; f < res_trunk.k_folds; ++f) tasks.push_back({&res_trunk, &bundle_res, &st_res, f});
       if (has_dir) {
-        for (int f = 0; f < dir_trunk->k_folds; ++f) tasks.push_back({dir_trunk, &st_dir, f});
+        for (int f = 0; f < dir_trunk->k_folds; ++f) tasks.push_back({dir_trunk, &bundle_dir, &st_dir, f});
       }
       const int n_tasks = static_cast<int>(tasks.size());
 #ifdef _OPENMP
@@ -2782,9 +2894,10 @@ public:
 #endif
         for (int ti = 0; ti < n_tasks; ++ti) {
           ModulatedTrunk* tr = tasks[ti].trunk;
+          const InputBundle* bnd = tasks[ti].bnd;
           const FitState* st = tasks[ti].st;
           int f = tasks[ti].f;
-          tr->fold_trunks[f].train_fold(bundle.X_st_rm, bundle.ple_m_rm, bundle.ple_f_rm, bundle.X_per_rm, st->C_ctx_rm,
+          tr->fold_trunks[f].train_fold(bnd->X_st_rm, bnd->ple_m_rm, bnd->ple_f_rm, bnd->X_per_rm, st->C_ctx_rm,
                                         tr->ple_mean, tr->ple_mult, st->y_work, st->base_work,
                                         st->tr_rows[f], st->va_rows[f], tr->task, st->cfg, st->eff_wd, st->huber_delta,
                                         st->out_lr_scale, st->seed + 1777 + f * 313, f, tr->y_std, false, st->sample_weight);
@@ -2792,9 +2905,9 @@ public:
       }
     }
 
-    out_res = res_trunk.finalize_fit(bundle, st_res, parallel_within_fold, psi0_anchor);
+    out_res = res_trunk.finalize_fit(bundle_res, st_res, parallel_within_fold, psi0_anchor);
     if (has_dir) {
-      *out_dir = dir_trunk->finalize_fit(bundle, st_dir, parallel_within_fold, psi0_anchor);
+      *out_dir = dir_trunk->finalize_fit(bundle_dir, st_dir, parallel_within_fold, psi0_anchor);
     }
   }
 

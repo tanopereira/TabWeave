@@ -148,9 +148,9 @@ Evaluated against `XGBoost`, `LightGBM`, `Ranger`, `RealMLP`, and `TabM` across 
 
 | Model | Avg Rank (All 16, Lower = Better) | Secondary Rank (R² / AUC / Acc) | First-Place Wins | Large-Tier Rank (`N >= 4,500`) |
 |---|---:|---:|---:|---:|
-| **TabWeave (`v0.5`)** | **1.25** | **1.50** | **12** | **1.38** |
+| **TabWeave (`v0.5`)** | **1.25** | **1.44** | **12** | **1.38** |
 | XGBoost | 3.31 | 3.81 | 1 | 2.88 |
-| LightGBM | 3.31 | 3.19 | 1 | 2.62 |
+| LightGBM | 3.31 | 3.25 | 1 | 2.62 |
 | TabM | 3.50 | 3.81 | 2 | 3.62 |
 | RealMLP | 4.69 | 4.50 | 0 | 5.00 |
 | Ranger | 4.94 | 4.19 | 0 | 5.50 |

@@ -489,28 +489,76 @@ public:
     TrunkConfig dt_cfg = t_cfg;
     dt_cfg.use_film = false;
     dt_cfg.log_label = "DirectTabM";
+    dt_cfg.max_ple_cols = (n_train >= 1000) ? 24 : 16;
+    dt_cfg.ple_bins = (n_train >= 1000) ? 16 : 12;
+    dt_cfg.max_periodic_cols = (n_train >= 1000) ? 24 : 16;
     if (n_train >= 250000) {
-      dt_cfg.hidden_dim = 40;
-      dt_cfg.max_epochs = 4;
-      dt_cfg.batch_size = 4096;
-      dt_cfg.patience = 2;
-      if (!has_user_trunk_lr) dt_cfg.lr = 1.2e-2;
-    } else if (n_train >= 100000) {
-      dt_cfg.hidden_dim = 64;
-      dt_cfg.max_epochs = 8;
+      dt_cfg.k_folds = 3;
+      dt_cfg.k_pathways = 4;
+      dt_cfg.hidden_dim = 80;
+      dt_cfg.max_epochs = 10;
+      dt_cfg.batch_size = 2048;
       dt_cfg.patience = 3;
-      if (!has_user_trunk_lr) dt_cfg.lr = 8.5e-3;
-    } else if (n_train < 1500) {
-      if (cfg.hidden_dim <= 0) {
-        dt_cfg.hidden_dim = std::clamp(std::max(64, d_cols), 64, 128);
-      }
-      dt_cfg.max_epochs = (n_train < 600) ? 48 : 36;
-      dt_cfg.batch_size = (n_train < 600) ? 32 : 64;
-      dt_cfg.patience = (n_train < 600) ? 10 : 8;
-      if (!has_user_trunk_lr) dt_cfg.lr = (n_train < 600) ? 7.5e-3 : 8.5e-3;
+      dt_cfg.lr = 1.4e-2;
+    } else if (n_train >= 100000) {
+      dt_cfg.k_folds = 3;
+      dt_cfg.k_pathways = 4;
+      dt_cfg.hidden_dim = 96;
+      dt_cfg.max_epochs = 16;
+      dt_cfg.batch_size = 1024;
+      dt_cfg.patience = 4;
+      dt_cfg.lr = 1.4e-2;
+    } else if (n_train >= 30000) {
+      dt_cfg.k_folds = 3;
+      dt_cfg.k_pathways = 6;
+      dt_cfg.hidden_dim = 112;
+      dt_cfg.max_epochs = 28;
+      dt_cfg.batch_size = 512;
+      dt_cfg.patience = 6;
+      dt_cfg.lr = 1.5e-2;
+    } else if (n_train >= 12000) {
+      dt_cfg.k_folds = 3;
+      dt_cfg.k_pathways = 8;
+      dt_cfg.hidden_dim = 112;
+      dt_cfg.max_epochs = 36;
+      dt_cfg.batch_size = 256;
+      dt_cfg.patience = 7;
+      dt_cfg.lr = 1.6e-2;
+    } else if (n_train >= 4000) {
+      dt_cfg.k_folds = 5;
+      dt_cfg.k_pathways = 8;
+      dt_cfg.hidden_dim = 112;
+      dt_cfg.max_epochs = 42;
+      dt_cfg.batch_size = 160;
+      dt_cfg.patience = 8;
+      dt_cfg.lr = 1.6e-2;
+    } else if (n_train >= 1500) {
+      dt_cfg.k_folds = 5;
+      dt_cfg.k_pathways = 8;
+      dt_cfg.hidden_dim = 112;
+      dt_cfg.max_epochs = 48;
+      dt_cfg.batch_size = 96;
+      dt_cfg.patience = 9;
+      dt_cfg.lr = 1.6e-2;
+    } else if (n_train >= 600) {
+      dt_cfg.k_folds = 5;
+      dt_cfg.k_pathways = 8;
+      dt_cfg.hidden_dim = 96;
+      dt_cfg.max_epochs = 48;
+      dt_cfg.batch_size = 48;
+      dt_cfg.patience = 9;
+      dt_cfg.lr = 1.2e-2;
     } else {
-      if (!has_user_trunk_lr) dt_cfg.lr = 8.5e-3;
+      dt_cfg.k_folds = 5;
+      dt_cfg.k_pathways = 8;
+      dt_cfg.hidden_dim = std::clamp(std::max(64, d_cols), 64, 96);
+      dt_cfg.max_epochs = 44;
+      dt_cfg.batch_size = 32;
+      dt_cfg.patience = 9;
+      dt_cfg.lr = 9.0e-3;
     }
+    if (cfg.hidden_dim > 0) dt_cfg.hidden_dim = std::clamp(cfg.hidden_dim, 16, 256);
+    if (has_user_trunk_lr) dt_cfg.lr = std::clamp(cfg.trunk_lr, 1e-5, 0.2);
 
     double s2_raw_loss = math::compute_task_loss_from_eta(cfg.task, n_train, out_dim, w1_aligned_oob.data(), y_train, w_ptr);
     bool s2_saturated = false;
@@ -587,17 +635,18 @@ public:
                        tname, total_steps, mname, s4_m, t_trunk);
       } else {
         math::log_line(cfg.log_fn,
-                       "    [TabWeave C++ %s] Step 3/%d (TabM-Dual) | res=%d/%d(ep=%d), dir=%d/%d(ep=%d, w_dir=%.2f), d_in=%d, H=%d | OOB %s: %.4f (%.3fs)\n",
+                       "    [TabWeave C++ %s] Step 3/%d (TabM-Dual) | res=%d/%d(ep=%d), dir=%d/%d(ep=%d, w_dir=%.2f), d_in=%d, H=%d/%d | OOB %s: %.4f (%.3fs)\n",
                        tname, total_steps,
                        tr_res.active_folds, trunk.k_folds, tr_res.avg_best_epoch,
                        dir_res.active_folds, direct_trunk.k_folds, dir_res.avg_best_epoch,
-                       s3_dir_blend, trunk.d_in, trunk.H, mname, s4_m, t_trunk);
+                       s3_dir_blend, trunk.d_in, trunk.H, direct_trunk.H, mname, s4_m, t_trunk);
       }
     }
     if (cfg.verbose >= 2 && dir_res.active_folds > 0) {
+      double dir_m = math::compute_eval_metric(cfg.task, n_train, out_dim, dir_res.train_oob_eta.data(), y_train, use_ts, w_ptr);
       math::log_line(cfg.log_fn,
-                     "      [TabM-Dual] DirectTabM paired-t OOF blend gate: w_dir=%.2f (%s)\n",
-                     s3_dir_blend, (s3_dir_blend > 1e-9) ? "accepted" : "rejected");
+                     "      [TabM-Dual] DirectTabM standalone OOB %s: %.4f | paired-t blend gate: w_dir=%.2f (%s)\n",
+                     mname, dir_m, s3_dir_blend, (s3_dir_blend > 1e-9) ? "accepted" : "rejected");
     }
     if (cfg.stage == AblationStage::Stage4_ResidualMLP) {
       cons_w[0] = 1.0; cons_w[1] = 1.0;
