@@ -137,6 +137,20 @@ int tabweave_set_categorical_cols(tabweave_handle handle,
   }
 }
 
+int tabweave_set_runtime_options(tabweave_handle handle,
+                                 int preset, int k_folds,
+                                 double time_limit_sec,
+                                 int surrogate_mode) {
+  if (!handle || !std::isfinite(time_limit_sec)) return -1;
+  auto* w = static_cast<TabWeaveWrapper*>(handle);
+  if (preset >= 0) w->cfg.preset = std::clamp(preset, 0, 2);
+  if (k_folds > 0) w->cfg.k_folds = std::clamp(k_folds, 2, 10);
+  else if (k_folds == 0) w->cfg.k_folds = -1;
+  if (time_limit_sec >= 0.0) w->cfg.time_limit_sec = time_limit_sec;
+  if (surrogate_mode >= 0) w->cfg.surrogate_mode = (surrogate_mode != 0);
+  return 0;
+}
+
 int tabweave_set_metric(tabweave_handle handle, int use_ts_refinement) {
   if (!handle) return -1;
   auto* w = static_cast<TabWeaveWrapper*>(handle);
@@ -224,6 +238,32 @@ int tabweave_predict_uncertainty(tabweave_handle handle, const double* X_test_co
     }
     if (nn_std_out && nstd.size() == n_test) {
       std::memcpy(nn_std_out, nstd.data(), static_cast<size_t>(n_test) * sizeof(double));
+    }
+    return 0;
+  } catch (const std::invalid_argument&) {
+    return -1;
+  } catch (...) {
+    return -2;
+  }
+}
+
+int tabweave_predict_se(tabweave_handle handle, const double* X_test_col_major,
+                        int n_test, int d_cols, double* preds_out_col_major,
+                        double* se_out) {
+  if (!handle || !X_test_col_major || !preds_out_col_major || !se_out || n_test < 0 || d_cols <= 0) {
+    return -1;
+  }
+  auto* w = static_cast<TabWeaveWrapper*>(handle);
+  if (!w->is_fitted || d_cols != w->model.n_features) return -1;
+  if (n_test == 0) return 0;
+  try {
+    Eigen::MatrixXd preds;
+    Eigen::VectorXd se;
+    w->model.predict_with_se(X_test_col_major, n_test, d_cols, preds, se);
+    std::memcpy(preds_out_col_major, preds.data(),
+                static_cast<size_t>(preds.size()) * sizeof(double));
+    if (se.size() == n_test) {
+      std::memcpy(se_out, se.data(), static_cast<size_t>(n_test) * sizeof(double));
     }
     return 0;
   } catch (const std::invalid_argument&) {

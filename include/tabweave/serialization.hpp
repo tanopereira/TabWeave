@@ -6,6 +6,7 @@
 #include "quantized_grid.hpp"
 #include "regime_trees.hpp"
 #include "spectral_anchor.hpp"
+#include "uncertainty_head.hpp"
 #include <Eigen/Dense>
 #include <array>
 #include <cstdint>
@@ -19,7 +20,7 @@ class TabWeaveModel;
 
 namespace detail {
 
-constexpr uint32_t kSerializationVersion = 2u;
+constexpr uint32_t kSerializationVersion = 3u;
 constexpr uint8_t kSerializationMagic[4] = {'T', 'W', 'V', '1'};
 
 inline uint64_t fnv1a_64(const uint8_t* data, size_t len) noexcept {
@@ -944,6 +945,43 @@ inline void read_modulated_trunk(BinReader& r, ModulatedTrunk& mt, uint32_t ver)
   mt.use_film_cfg = r.read_bool();
 }
 
+inline void write_uncertainty_head(BinWriter& w, const CalibratedUncertaintyHead& uh) {
+  w.write_bool(uh.active);
+  w.write_f64(uh.y_std);
+  w.write_f64(uh.inv_bw);
+  w.write_f64(uh.tau_nugget);
+  w.write_f64(uh.c0);
+  w.write_f64(uh.c_gp);
+  w.write_f64(uh.c_ens);
+  w.write_f64(uh.min_se);
+  w.write_pod_vec(uh.cont_cols);
+  w.write_pod_vec(uh.cat_cols);
+  w.write_vec_xd(uh.cont_weights);
+  w.write_vec_xd(uh.cat_weights);
+  w.write_mat_xd(uh.lm_cont);
+  w.write_pod_vec(uh.lm_cat);
+  w.write_mat_xd(uh.L_chol);
+}
+
+inline void read_uncertainty_head(BinReader& r, CalibratedUncertaintyHead& uh) {
+  uh.reset();
+  uh.active = r.read_bool();
+  uh.y_std = r.read_f64();
+  uh.inv_bw = r.read_f64();
+  uh.tau_nugget = r.read_f64();
+  uh.c0 = r.read_f64();
+  uh.c_gp = r.read_f64();
+  uh.c_ens = r.read_f64();
+  uh.min_se = r.read_f64();
+  r.read_pod_vec(uh.cont_cols);
+  r.read_pod_vec(uh.cat_cols);
+  r.read_vec_xd(uh.cont_weights);
+  r.read_vec_xd(uh.cat_weights);
+  r.read_mat_xd(uh.lm_cont);
+  r.read_pod_vec(uh.lm_cat);
+  r.read_mat_xd(uh.L_chol);
+}
+
 } // namespace detail
 
 template <typename ModelT>
@@ -988,6 +1026,10 @@ inline std::vector<uint8_t> serialize_model(const ModelT& m) {
   w.write_i32(m.cfg.obv_depth);
   w.write_i32(m.cfg.obv_rounds);
   w.write_pod_vec(m.cfg.cat_cols);
+  w.write_i32(m.cfg.preset);
+  w.write_i32(m.cfg.k_folds);
+  w.write_f64(m.cfg.time_limit_sec);
+  w.write_bool(m.cfg.surrogate_mode);
 
   w.write_i32(m.n_features);
   w.write_i32(m.out_dim);
@@ -1032,6 +1074,8 @@ inline std::vector<uint8_t> serialize_model(const ModelT& m) {
   w.write_i32(m.trunk_best_epoch);
   w.write_i32(m.direct_trunk_best_epoch);
   w.write_i32(m.wave2_rounds);
+  w.write_bool(m.stopped_early_by_time_limit);
+  detail::write_uncertainty_head(w, m.uncertainty_head);
 
   uint64_t crc = detail::fnv1a_64(w.buf.data(), w.buf.size());
   w.write_u64(crc);
@@ -1058,7 +1102,7 @@ inline ModelT deserialize_model(const uint8_t* data, size_t len) {
   uint8_t magic_skip[4];
   r.read_bytes(magic_skip, 4);
   uint32_t ver = r.read_u32();
-  if (ver != 1u && ver != detail::kSerializationVersion) {
+  if (ver < 1u || ver > detail::kSerializationVersion) {
     throw std::runtime_error("TabWeave deserialization error: unsupported format version");
   }
 
@@ -1097,6 +1141,12 @@ inline ModelT deserialize_model(const uint8_t* data, size_t len) {
     m.cfg.obv_depth = r.read_i32();
     m.cfg.obv_rounds = r.read_i32();
     r.read_pod_vec(m.cfg.cat_cols);
+  }
+  if (ver >= 3u) {
+    m.cfg.preset = r.read_i32();
+    m.cfg.k_folds = r.read_i32();
+    m.cfg.time_limit_sec = r.read_f64();
+    m.cfg.surrogate_mode = r.read_bool();
   }
 
   m.n_features = r.read_i32();
@@ -1142,6 +1192,13 @@ inline ModelT deserialize_model(const uint8_t* data, size_t len) {
   m.trunk_best_epoch = r.read_i32();
   m.direct_trunk_best_epoch = r.read_i32();
   m.wave2_rounds = r.read_i32();
+  if (ver >= 3u) {
+    m.stopped_early_by_time_limit = r.read_bool();
+    detail::read_uncertainty_head(r, m.uncertainty_head);
+  } else {
+    m.stopped_early_by_time_limit = false;
+    m.uncertainty_head.reset();
+  }
 
   if (r.pos() != r.end()) {
     throw std::runtime_error("TabWeave deserialization error: trailing bytes after payload");

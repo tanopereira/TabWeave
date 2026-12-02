@@ -125,3 +125,8 @@ add_test(NAME tabweave_unit_tests COMMAND test_tabweave)
 add_executable(bench_runner benchmarks/bench_runner.cpp)
 target_compile_options(bench_runner PRIVATE ${TABWEAVE_CXX_FLAGS})
 target_link_libraries(bench_runner PRIVATE tabweave ${TABWEAVE_LIBS})
+
+install(TARGETS tabweave
+  LIBRARY DESTINATION tabweave
+  RUNTIME DESTINATION tabweave
+)

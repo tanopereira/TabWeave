@@ -113,9 +113,33 @@ res <- evolve_features(
 
 Use `"tabweave_mbo"` (compact 10D continuous/log multi-pillar space) or `"tabweave_tabarena"` (17D structural-diversity portfolio space) as `evaluator` (or `tune_final`) for Bayesian / TabArena-style hyperparameter tuning.
 
-### Python
+### R (`mlr3` & `mlr3mbo`)
 
-Works with NumPy arrays, Pandas `DataFrame`s (automatically handling `category`/`object`/`string` categorical columns), or plain Python nested lists (`bindings/python/tabweave.py`), including optional `scikit-learn` estimator parity (`get_params`/`set_params`/`score`), decoupled HPO parameters, `sample_weight`, `pickle` / `copy.deepcopy` / `save` / `load`, `oof_predictions_`, `blend_weights_`, and `predict_with_uncertainty`:
+Source `bindings/r/tabweave_mlr3.R` to register `lrn("regr.tabweave")` (supporting `predict_type = "response"` and `"se"`) and `lrn("classif.tabweave")` (`"response"` and `"prob"`):
+
+```r
+library(mlr3); library(mlr3tuning); library(mlr3mbo)
+source("path/to/TabWeave/bindings/r/tabweave_mlr3.R")
+register_tabweave_mlr3()
+
+# 1. Tune TabWeave with mlr3mbo
+inst <- ti(
+  task = tsk("mtcars"),
+  learner = lrn("regr.tabweave", preset = "fast", n_threads = 4L),
+  resampling = rsmp("cv", folds = 5L),
+  measure = msr("regr.rmse"),
+  search_space = tabweave_mlr3_search_space("mbo"), # or "tabarena"
+  terminator = trm("evals", n_evals = 50L)
+)
+tnr("mbo")$optimize(inst)
+
+# 2. Use TabWeave itself as the mlr3mbo surrogate on mixed continuous + categorical domains
+surrogate <- tabweave_mlr3mbo_surrogate(stage = 3L, preset = "fast", n_threads = 2L)
+```
+
+### Python (Standalone, `sklearn`, & TabArena)
+
+Install via [pyproject.toml](pyproject.toml) (`pip install .`) or use [bindings/python/tabweave.py](bindings/python/tabweave.py) and [bindings/python/tabweave_tabarena.py](bindings/python/tabweave_tabarena.py) directly. Works with NumPy arrays, Pandas `DataFrame`s (auto-handling `category`/`object`/`string` columns), or Python nested lists:
 
 ```python
 import pickle
@@ -125,11 +149,13 @@ from bindings.python.tabweave import (
     tabweave_mbo_search_space,
     tabweave_tabarena_search_space,
 )
+from bindings.python.tabweave_tabarena import TabWeaveTabArenaModel, get_tabarena_portfolio_configs
 
 reg = TabWeaveRegressor(
-    n_threads=4, seed=42, categorical_features=["region"],
-    colsample_bynode=0.8, direct_hidden_dim=96,
+    n_threads=4, seed=42, preset="fast", time_limit_sec=30.0,
+    categorical_features=["region"], colsample_bynode=0.8, direct_hidden_dim=96,
 ).fit(X_train, y_train, sample_weight=w_train)
+y_hat, se = reg.predict_with_se(X_test)                  # calibrated GP + ensemble SE
 y_hat, tree_std, nn_std = reg.predict_with_uncertainty(X_test)
 oof_reg = reg.oof_predictions_
 weights = reg.blend_weights_
@@ -138,22 +164,24 @@ clf = TabWeaveClassifier(n_threads=4, seed=42, use_ts_refinement=True).fit(X_tra
 probs = clf.predict_proba(X_test)
 clf_restored = pickle.loads(pickle.dumps(clf))
 
-# Python HPO space definitions matching R's evoFE tuners
+# TabArena portfolio + AutoGluon AbstractModel adapter
+portfolio = get_tabarena_portfolio_configs(n_configs=25, seed=42)
 mbo_space = tabweave_mbo_search_space()          # 10D continuous/log space
 tabarena_space = tabweave_tabarena_search_space() # 17D structural-diversity space
 ```
 
 ### C / C++
 
-Include [include/tabweave/c_api.h](include/tabweave/c_api.h) and link against `libtabweave` (`tabweave_create`, `tabweave_set_params`, `tabweave_set_tree_options`, `tabweave_set_hpo_options`, `tabweave_set_categorical_cols`, `tabweave_fit`, `tabweave_fit_weighted`, `tabweave_predict`, `tabweave_predict_uncertainty`, `tabweave_get_oof`, `tabweave_blend_weights`, `tabweave_serialize`, `tabweave_deserialize`, `tabweave_destroy`), or include [include/tabweave/tabweave_model.hpp](include/tabweave/tabweave_model.hpp) (Eigen3 header paths required) directly for header-only C++20 usage.
+Include [include/tabweave/c_api.h](include/tabweave/c_api.h) and link against `libtabweave` (`tabweave_create`, `tabweave_set_params`, `tabweave_set_tree_options`, `tabweave_set_hpo_options`, `tabweave_set_categorical_cols`, `tabweave_set_runtime_options`, `tabweave_fit`, `tabweave_fit_weighted`, `tabweave_predict`, `tabweave_predict_uncertainty`, `tabweave_predict_se`, `tabweave_get_oof`, `tabweave_blend_weights`, `tabweave_serialize`, `tabweave_deserialize`, `tabweave_destroy`), or include [include/tabweave/tabweave_model.hpp](include/tabweave/tabweave_model.hpp) (Eigen3 header paths required) directly for header-only C++20 usage.
 
 ## Production Capabilities
 
-- **Versioned Binary Serialization (`"TWV1"` v2, backward-compatible with v1)**: Compact little-endian snapshot of fitted inference weights, categorical schemas, and embeddings across all stages with 64-bit FNV-1a integrity verification (`serialize()` / `deserialize()`, C ABI `tabweave_serialize`, transparent R `saveRDS`/`readRDS`, and Python `pickle`/`copy`).
+- **Versioned Binary Serialization (`"TWV1"` v3, backward-compatible with v1/v2)**: Compact little-endian snapshot of fitted inference weights, categorical schemas, embeddings, and calibrated GP uncertainty heads across all stages with 64-bit FNV-1a integrity verification (`serialize()` / `deserialize()`, C ABI `tabweave_serialize`, transparent R `saveRDS`/`readRDS`, and Python `pickle`/`copy`).
+- **Runtime Presets, `k_folds`, & `time_limit_sec`**: Speed/accuracy tradeoffs (`"fast"`, `"balanced"`, `"best"`), tunable internal CV folds (`2..10`), and deadline-aware graceful early stopping across boosting rounds, MLP epochs, and pipeline stages.
+- **Distance-Aware Calibrated Uncertainty (`predict_with_se`) & MBO Surrogate Mode**: Mixed Matérn-3/2 continuous + categorical Hamming GP LOO variance fused with ensemble spread via OOF Gaussian NLL simplex calibration, plus tiny-$N$ (`N >= 8`) MBO surrogate support.
 - **Explicit & Auto-Detected Nominal Categoricals**: Native categorical handling (`cat_cols` / `categorical_features`, R `factor`/`character`, Pandas `category`/`object`/`string`) routing nominal columns into OOF target encoding, Fisher subset splits, and trainable neural embeddings (`cat_E`).
-- **Decoupled Multi-Pillar HPO**: Expose regularization, node subsampling (`colsample_bynode`), Nyström bandwidth (`nystrom_bw_mult`), decoupled `ResidualMLP`/`DirectTabM` width/pathways/dropout/weight-decay, and `ObliviousTable` depth/rounds (`obv_depth`/`obv_rounds`) across C ABI, R (`tabweave_mbo` 10D, `tabweave_tabarena` 17D), and Python.
-- **Per-Row Sample Weights**: Weighted empirical risk minimization across `SmoothBase`, `SlopeTrees` / `ObliviousTable` / `RefineTrees`, `ResidualMLP` / `DirectTabM`, box-QP blending, paired-$t$ gating, and calibration (with an exact unweighted/uniform fast-path).
-- **OOF Export, Blend Attribution & Uncertainty**: `oof_predictions` / `oof_predictions_` export, 8-entry `blend_weights`, and epistemic uncertainty decomposition (`tree_std`, `nn_std`) via `predict_with_uncertainty()`.
+- **Decoupled Multi-Pillar HPO**: Expose regularization, node subsampling (`colsample_bynode`), Nyström bandwidth (`nystrom_bw_mult`), decoupled `ResidualMLP`/`DirectTabM` width/pathways/dropout/weight-decay, and `ObliviousTable` depth/rounds (`obv_depth`/`obv_rounds`) across C ABI, R (`mlr3` / `evoFE`), and Python (`TabArena`).
+- **Per-Row Sample Weights & OOF Export**: Weighted empirical risk minimization across all pillars (with an exact unweighted/uniform fast-path), `oof_predictions` / `oof_predictions_` export, and 8-entry `blend_weights`.
 
 ---
 

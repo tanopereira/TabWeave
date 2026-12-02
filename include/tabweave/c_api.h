@@ -41,6 +41,11 @@ TABWEAVE_API int tabweave_set_hpo_options(tabweave_handle handle,
                                           int obv_depth, int obv_rounds);
 TABWEAVE_API int tabweave_set_categorical_cols(tabweave_handle handle,
                                                const int* cat_cols, int n_cat_cols);
+/* preset: 0 = balanced, 1 = fast, 2 = best (< 0 keeps default); surrogate_mode: < 0 keep, 0 off, 1 on */
+TABWEAVE_API int tabweave_set_runtime_options(tabweave_handle handle,
+                                              int preset, int k_folds,
+                                              double time_limit_sec,
+                                              int surrogate_mode);
 TABWEAVE_API int tabweave_set_metric(tabweave_handle handle, int use_ts_refinement);
 TABWEAVE_API int tabweave_set_verbose(tabweave_handle handle, int verbose, tabweave_log_fn log_fn);
 TABWEAVE_API int tabweave_set_threads(tabweave_handle handle, int n_threads);
@@ -58,6 +63,9 @@ TABWEAVE_API int tabweave_predict(tabweave_handle handle, const double* X_test_c
 TABWEAVE_API int tabweave_predict_uncertainty(tabweave_handle handle, const double* X_test_col_major,
                                               int n_test, int d_cols, double* preds_out_col_major,
                                               double* tree_std_out, double* nn_std_out);
+TABWEAVE_API int tabweave_predict_se(tabweave_handle handle, const double* X_test_col_major,
+                                     int n_test, int d_cols, double* preds_out_col_major,
+                                     double* se_out);
 
 TABWEAVE_API int tabweave_out_dim(tabweave_handle handle);
 TABWEAVE_API int tabweave_n_train(tabweave_handle handle);

@@ -1760,6 +1760,205 @@ void run_test14_wave6b_explicit_categoricals_and_qnorm() {
   check_cond(max_diff_ser == 0.0, "Test14 TWV2 serialization round-trip is exact (0.0)");
 }
 
+// Test 15: Wave 6C Runtime Presets, Time Limit, Calibrated Distance-Aware SE & Tiny-N MBO Surrogate Mode
+void run_test15_wave6c_runtime_se_and_surrogate() {
+  std::printf("\n[Test 15] Wave 6C Presets, Time Limit, Calibrated Distance-Aware SE & Surrogate Mode...\n");
+
+  // 15a. Presets ("fast" / "balanced" / "best") + k_folds=3 + 1T vs 8T determinism on preds & se
+  {
+    std::mt19937 rng(15001);
+    std::normal_distribution<double> norm(0.0, 1.0);
+    const int N_tr = 500, N_te = 120, D = 8;
+    std::vector<double> X_tr(static_cast<size_t>(N_tr) * D), y_tr(N_tr);
+    std::vector<double> X_te(static_cast<size_t>(N_te) * D), y_te(N_te);
+    auto gen = [&](int N, std::vector<double>& X, std::vector<double>& y) {
+      for (int i = 0; i < N; ++i) {
+        for (int j = 0; j < D; ++j) X[static_cast<size_t>(j) * N + i] = norm(rng);
+        y[i] = 1.8 * X[0 * N + i] * ((X[1 * N + i] > 0.0) ? 1.0 : -1.0) +
+               0.9 * std::sin(1.4 * X[2 * N + i]) + 0.2 * norm(rng);
+      }
+    };
+    gen(N_tr, X_tr, y_tr);
+    gen(N_te, X_te, y_te);
+
+    tabweave::ModelConfig cfg_fast;
+    cfg_fast.task = tabweave::TaskType::Regression;
+    cfg_fast.stage = tabweave::AblationStage::Stage5_FullBlend;
+    cfg_fast.preset = 1;
+    cfg_fast.k_folds = 3;
+    cfg_fast.seed = 15002;
+    cfg_fast.n_threads = 1;
+
+    auto t0_f = std::chrono::steady_clock::now();
+    tabweave::TabWeaveModel m_fast1;
+    m_fast1.fit(X_tr.data(), y_tr.data(), N_tr, D, cfg_fast);
+    double el_fast = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0_f).count();
+
+    cfg_fast.n_threads = 8;
+    tabweave::TabWeaveModel m_fast8;
+    m_fast8.fit(X_tr.data(), y_tr.data(), N_tr, D, cfg_fast);
+
+    Eigen::MatrixXd pf1, pf8;
+    Eigen::VectorXd sef1, sef8;
+    m_fast1.predict_with_se(X_te.data(), N_te, D, pf1, sef1);
+    m_fast8.predict_with_se(X_te.data(), N_te, D, pf8, sef8);
+
+    double rmse_fast = 0.0;
+    for (int i = 0; i < N_te; ++i) rmse_fast += (y_te[i] - pf8(i, 0)) * (y_te[i] - pf8(i, 0));
+    rmse_fast = std::sqrt(rmse_fast / static_cast<double>(N_te));
+    double thr_p = (pf1 - pf8).cwiseAbs().maxCoeff();
+    double thr_s = (sef1 - sef8).cwiseAbs().maxCoeff();
+
+    tabweave::ModelConfig cfg_bal = cfg_fast;
+    cfg_bal.preset = 0;
+    cfg_bal.k_folds = -1;
+    cfg_bal.n_threads = 1;
+    auto t0_b = std::chrono::steady_clock::now();
+    tabweave::TabWeaveModel m_bal;
+    m_bal.fit(X_tr.data(), y_tr.data(), N_tr, D, cfg_bal);
+    double el_bal = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0_b).count();
+
+    std::printf("  Test15a (fast vs balanced) -> rmse_fast=%.4f, t_fast=%.3fs vs t_bal=%.3fs, |t1-t8|=(%.3e, %.3e)\n",
+                rmse_fast, el_fast, el_bal, thr_p, thr_s);
+    check_cond(rmse_fast < 0.75, "Fast preset achieves strong test RMSE (< 0.75)");
+    check_cond(el_fast < el_bal, "Fast preset runs faster than balanced preset");
+    check_cond(m_fast8.trunk.k_folds == 3, "Custom k_folds=3 is honored by neural trunk");
+    check_cond(thr_p == 0.0 && thr_s == 0.0, "Fast preset predictions and SE are bitwise identical 1T vs 8T");
+  }
+
+  // 15b. Graceful time_limit_sec early termination + exact TWV3 serialization round-trip
+  {
+    std::mt19937 rng(15010);
+    std::normal_distribution<double> norm(0.0, 1.0);
+    const int N_tr = 1200, N_te = 80, D = 20;
+    std::vector<double> X_tr(static_cast<size_t>(N_tr) * D), y_tr(N_tr);
+    std::vector<double> X_te(static_cast<size_t>(N_te) * D);
+    for (int i = 0; i < N_tr; ++i) {
+      for (int j = 0; j < D; ++j) X_tr[static_cast<size_t>(j) * N_tr + i] = norm(rng);
+      y_tr[i] = 1.5 * X_tr[0 * N_tr + i] + 0.5 * X_tr[1 * N_tr + i] * X_tr[2 * N_tr + i] + 0.2 * norm(rng);
+    }
+    for (int i = 0; i < N_te; ++i) {
+      for (int j = 0; j < D; ++j) X_te[static_cast<size_t>(j) * N_te + i] = norm(rng);
+    }
+
+    tabweave::ModelConfig cfg_tl;
+    cfg_tl.task = tabweave::TaskType::Regression;
+    cfg_tl.stage = tabweave::AblationStage::Stage5_FullBlend;
+    cfg_tl.time_limit_sec = 0.002;
+    cfg_tl.n_threads = 2;
+    cfg_tl.seed = 15011;
+
+    tabweave::TabWeaveModel m_tl;
+    m_tl.fit(X_tr.data(), y_tr.data(), N_tr, D, cfg_tl);
+    check_cond(m_tl.is_fitted && m_tl.stopped_early_by_time_limit,
+               "Tight time_limit_sec=0.002 stops early while leaving a valid fitted model");
+
+    Eigen::MatrixXd p_tl, p_tl_des;
+    Eigen::VectorXd se_tl, se_tl_des;
+    m_tl.predict_with_se(X_te.data(), N_te, D, p_tl, se_tl);
+    auto blob = m_tl.serialize();
+    auto m_tl_des = tabweave::TabWeaveModel::deserialize(blob.data(), blob.size());
+    m_tl_des.predict_with_se(X_te.data(), N_te, D, p_tl_des, se_tl_des);
+    double dp = (p_tl - p_tl_des).cwiseAbs().maxCoeff();
+    double ds = (se_tl - se_tl_des).cwiseAbs().maxCoeff();
+    check_cond(p_tl.allFinite() && se_tl.allFinite() && (se_tl.array() > 0.0).all(),
+               "Early-stopped model outputs finite predictions and positive SE");
+    check_cond(dp == 0.0 && ds == 0.0 && m_tl_des.stopped_early_by_time_limit,
+               "Early-stopped model TWV3 serialization round-trip is exact (0.0)");
+    std::printf("  Test15b (time_limit_sec=0.002) -> early=%d, mean_se=%.4f, |ser|=(%.3e, %.3e)\n",
+                m_tl.stopped_early_by_time_limit ? 1 : 0, se_tl.mean(), dp, ds);
+  }
+
+  // 15c. Tiny-N surrogate_mode (N=8 and N=24) mixed continuous + categorical: distance-aware SE + C ABI + TWV3
+  for (int N_sur : {8, 24}) {
+    const int D = 3; // x0, x1 in [-1, 1], cat2 in {0, 1, 2}
+    std::vector<double> X_tr(static_cast<size_t>(N_sur) * D), y_tr(N_sur);
+    std::mt19937 rng(15020 + N_sur);
+    std::uniform_real_distribution<double> u(-1.0, 1.0);
+    for (int i = 0; i < N_sur; ++i) {
+      double x0 = (i == 0) ? -1.0 : ((i == 1) ? 1.0 : u(rng));
+      double x1 = u(rng);
+      int c2 = i % 3;
+      X_tr[0 * N_sur + i] = x0;
+      X_tr[1 * N_sur + i] = x1;
+      X_tr[2 * N_sur + i] = static_cast<double>(c2);
+      y_tr[i] = (x0 - 0.2) * (x0 - 0.2) + 0.5 * x1 * x1 + ((c2 == 1) ? 0.8 : -0.3);
+    }
+
+    const int N_far = 6;
+    std::vector<double> X_far(static_cast<size_t>(N_far) * D);
+    for (int i = 0; i < N_far; ++i) {
+      X_far[0 * N_far + i] = 8.0 + i;
+      X_far[1 * N_far + i] = -7.0 - i;
+      X_far[2 * N_far + i] = 15.0; // unseen category
+    }
+
+    tabweave::ModelConfig cfg_s;
+    cfg_s.task = tabweave::TaskType::Regression;
+    cfg_s.stage = tabweave::AblationStage::Stage3_SlopeTrees;
+    cfg_s.surrogate_mode = true;
+    cfg_s.cat_cols = {2};
+    cfg_s.seed = 15030 + N_sur;
+    cfg_s.n_threads = 1;
+
+    tabweave::TabWeaveModel ms1;
+    ms1.fit(X_tr.data(), y_tr.data(), N_sur, D, cfg_s);
+
+    cfg_s.n_threads = 8;
+    tabweave::TabWeaveModel ms8;
+    ms8.fit(X_tr.data(), y_tr.data(), N_sur, D, cfg_s);
+
+    Eigen::MatrixXd p_in1, p_in8, p_far1, p_far8, p_far_des;
+    Eigen::VectorXd se_in1, se_in8, se_far1, se_far8, se_far_des;
+    ms1.predict_with_se(X_tr.data(), N_sur, D, p_in1, se_in1);
+    ms8.predict_with_se(X_tr.data(), N_sur, D, p_in8, se_in8);
+    ms1.predict_with_se(X_far.data(), N_far, D, p_far1, se_far1);
+    ms8.predict_with_se(X_far.data(), N_far, D, p_far8, se_far8);
+
+    auto blob = ms8.serialize();
+    auto ms_des = tabweave::TabWeaveModel::deserialize(blob.data(), blob.size());
+    ms_des.predict_with_se(X_far.data(), N_far, D, p_far_des, se_far_des);
+
+    // Check C ABI tabweave_set_runtime_options + tabweave_predict_se parity
+    tabweave_handle ch = tabweave_create(0, static_cast<int>(cfg_s.stage), 1, 8, cfg_s.seed);
+    int c_cat = 2;
+    check_cond(tabweave_set_categorical_cols(ch, &c_cat, 1) == 0, "Test15c C ABI set_categorical_cols");
+    check_cond(tabweave_set_runtime_options(ch, 0, -1, 0.0, 1) == 0, "Test15c C ABI set_runtime_options");
+    check_cond(tabweave_fit(ch, X_tr.data(), y_tr.data(), N_sur, D) == 0, "Test15c C ABI fit");
+    std::vector<double> pc(N_far), sec(N_far);
+    check_cond(tabweave_predict_se(ch, X_far.data(), N_far, D, pc.data(), sec.data()) == 0,
+               "Test15c C ABI predict_se");
+    double c_dp = 0.0, c_ds = 0.0;
+    for (int i = 0; i < N_far; ++i) {
+      c_dp = std::max(c_dp, std::abs(pc[i] - p_far8(i, 0)));
+      c_ds = std::max(c_ds, std::abs(sec[i] - se_far8(i)));
+    }
+    tabweave_destroy(ch);
+
+    double mean_se_in = se_in8.mean();
+    double mean_se_far = se_far8.mean();
+    double thr_p = std::max((p_in1 - p_in8).cwiseAbs().maxCoeff(), (p_far1 - p_far8).cwiseAbs().maxCoeff());
+    double thr_s = std::max((se_in1 - se_in8).cwiseAbs().maxCoeff(), (se_far1 - se_far8).cwiseAbs().maxCoeff());
+    double ser_p = (p_far8 - p_far_des).cwiseAbs().maxCoeff();
+    double ser_s = (se_far8 - se_far_des).cwiseAbs().maxCoeff();
+
+    std::printf("  Test15c (Surrogate N=%d) -> se_in=%.4f, se_far=%.4f (ratio=%.2fx), |t1-t8|=(%.3e,%.3e), |ser|=(%.3e,%.3e), |C|=(%.3e,%.3e)\n",
+                N_sur, mean_se_in, mean_se_far, mean_se_far / std::max(1e-12, mean_se_in),
+                thr_p, thr_s, ser_p, ser_s, c_dp, c_ds);
+    check_cond(ms8.uncertainty_head.active, "CalibratedUncertaintyHead is active in surrogate_mode");
+    check_cond(mean_se_in > 0.0 && std::isfinite(mean_se_in) && std::isfinite(mean_se_far),
+               "Surrogate SE values are finite and strictly positive");
+    check_cond(mean_se_far > 1.5 * mean_se_in,
+               "Calibrated GP uncertainty expands significantly away from observed points (>1.5x)");
+    check_cond(thr_p == 0.0 && thr_s == 0.0,
+               "Surrogate predictions and SE are bitwise identical 1T vs 8T");
+    check_cond(ser_p == 0.0 && ser_s == 0.0,
+               "Surrogate TWV3 serialization round-trip is exact (0.0)");
+    check_cond(c_dp == 0.0 && c_ds == 0.0,
+               "C ABI tabweave_predict_se matches C++ predict_with_se (0.0)");
+  }
+}
+
 } // namespace
 
 int main() {
@@ -1778,6 +1977,7 @@ int main() {
   run_test12_wave5c_production();
   run_test13_wave6a_hpo_and_cooldown();
   run_test14_wave6b_explicit_categoricals_and_qnorm();
+  run_test15_wave6c_runtime_se_and_surrogate();
   std::printf("=== ALL TESTS PASSED ===\n");
   return 0;
 }

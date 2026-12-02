@@ -376,7 +376,7 @@ public:
   void fit(const DualFeatureGrid& feature_grid, const EncodedGrid& grid,
            const double* y_train, TaskType task_type, int num_classes, int seed = 42,
            bool use_ts_refinement = true, const double* sample_weight = nullptr,
-           double nystrom_bw_mult = 1.0) {
+           double nystrom_bw_mult = 1.0, bool force_kernel = false) {
     task = task_type;
     n_cols = grid.n_cols;
     n_miss_cols = grid.n_miss_cols;
@@ -537,7 +537,10 @@ public:
       double kern_oob = math::compute_eval_metric(task, N, out_dim, train_loo_eta.data(), y_train, use_ts_refinement, sample_weight);
 
       double req_rel = (N < 1500) ? 0.04 : 0.025;
-      if (!(std::isfinite(kern_oob) && kern_oob < lean_oob * (1.0 - req_rel))) {
+      bool keep_kernel = force_kernel
+                             ? (std::isfinite(kern_oob) && kern_oob <= lean_oob * 1.02)
+                             : (std::isfinite(kern_oob) && kern_oob < lean_oob * (1.0 - req_rel));
+      if (!keep_kernel) {
         nystrom_blocks.clear();
         n_kernel_cols = 0;
         p_total = saved_pt - saved_nk;
@@ -604,7 +607,44 @@ private:
     eb_gate = Eigen::VectorXd::Ones(n_cols);
     pairs.clear();
 
-    if (n_cols <= 0 || N < 12) return;
+    if (n_cols <= 0 || N < 12) {
+      if (n_cols > 0 && N >= 2) {
+        for (int j = 0; j < n_cols; ++j) {
+          const float* zc = grid.z_soft.col(j).data();
+          double mu_x = 0.0;
+          for (int i = 0; i < N; ++i) mu_x += static_cast<double>(zc[i]);
+          mu_x /= static_cast<double>(N);
+          double ss_x = 0.0;
+          for (int i = 0; i < N; ++i) {
+            double d = static_cast<double>(zc[i]) - mu_x;
+            ss_x += d * d;
+          }
+          double sd_x = std::sqrt(ss_x / static_cast<double>(N));
+          z_col_sd[j] = (sd_x > 1e-12 && std::isfinite(sd_x)) ? std::max(1e-4, sd_x) : 1.0;
+        }
+        std::vector<double> dists;
+        for (int a = 0; a < N; ++a) {
+          for (int b = a + 1; b < N; ++b) {
+            double d2 = 0.0;
+            for (int j = 0; j < n_cols; ++j) {
+              bool nom = j < static_cast<int>(feature_grid.cols.size()) &&
+                         feature_grid.cols[j].is_categorical && feature_grid.cols[j].n_unique >= 3;
+              if (nom) continue;
+              double diff = (static_cast<double>(grid.z_soft(a, j)) - static_cast<double>(grid.z_soft(b, j))) / z_col_sd[j];
+              d2 += diff * diff;
+            }
+            if (d2 > 1e-10) dists.push_back(std::sqrt(d2));
+          }
+        }
+        if (!dists.empty()) {
+          std::nth_element(dists.begin(), dists.begin() + dists.size() / 2, dists.end());
+          sigma_bw = std::clamp(dists[dists.size() / 2], 0.5, 25.0);
+        } else {
+          sigma_bw = std::sqrt(static_cast<double>(std::max(1, n_cols)));
+        }
+      }
+      return;
+    }
 
     int N_s = std::min(N, 32768);
     double inv_Ns = 1.0 / static_cast<double>(N_s);

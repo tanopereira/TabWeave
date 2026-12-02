@@ -24,6 +24,19 @@ _BLEND_WEIGHT_NAMES = (
     "Bias",
 )
 
+_PRESET_MAP = {"balanced": 0, "fast": 1, "best": 2}
+
+
+def _parse_preset(preset: Any) -> int:
+    if isinstance(preset, int):
+        return max(0, min(2, int(preset))) if preset >= 0 else 0
+    key = str(preset).strip().lower()
+    if key not in _PRESET_MAP:
+        raise ValueError(
+            f"Unsupported preset {preset!r}; expected 'balanced', 'fast', or 'best'."
+        )
+    return _PRESET_MAP[key]
+
 try:
     import numpy as np  # type: ignore
 
@@ -69,7 +82,7 @@ def _find_library() -> str:
         names = ["tabweave.dll", "libtabweave.dll"]
     else:
         names = ["libtabweave.so", "libtabweave.dylib"]
-    candidates = [bdir / n for n in names]
+    candidates = [here.parent / n for n in names] + [bdir / n for n in names]
     if sys.platform.startswith("win"):
         candidates.append(bdir / "Release" / "tabweave.dll")
     for p in candidates:
@@ -142,6 +155,15 @@ class _TabWeaveLib:
         ]
         self.lib.tabweave_set_categorical_cols.restype = ctypes.c_int
 
+        self.lib.tabweave_set_runtime_options.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_double,
+            ctypes.c_int,
+        ]
+        self.lib.tabweave_set_runtime_options.restype = ctypes.c_int
+
         self.lib.tabweave_set_metric.argtypes = [ctypes.c_void_p, ctypes.c_int]
         self.lib.tabweave_set_metric.restype = ctypes.c_int
 
@@ -196,6 +218,16 @@ class _TabWeaveLib:
             c_double_p,
         ]
         self.lib.tabweave_predict_uncertainty.restype = ctypes.c_int
+
+        self.lib.tabweave_predict_se.argtypes = [
+            ctypes.c_void_p,
+            c_double_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            c_double_p,
+            c_double_p,
+        ]
+        self.lib.tabweave_predict_se.restype = ctypes.c_int
 
         self.lib.tabweave_out_dim.argtypes = [ctypes.c_void_p]
         self.lib.tabweave_out_dim.restype = ctypes.c_int
@@ -377,6 +409,10 @@ class _BaseTabWeave(_SkBaseEstimator):
         nn_dropout_mult: float = -1.0,
         obv_depth: int = -1,
         obv_rounds: int = -1,
+        preset: str = "balanced",
+        k_folds: int = -1,
+        time_limit_sec: float = 0.0,
+        surrogate_mode: bool = False,
         categorical_features: Optional[Any] = None,
     ) -> None:
         self.task_type = int(task_type)
@@ -408,6 +444,10 @@ class _BaseTabWeave(_SkBaseEstimator):
         self.nn_dropout_mult = nn_dropout_mult
         self.obv_depth = obv_depth
         self.obv_rounds = obv_rounds
+        self.preset = preset
+        self.k_folds = k_folds
+        self.time_limit_sec = time_limit_sec
+        self.surrogate_mode = surrogate_mode
         self.categorical_features = categorical_features
         self._lib = _get_lib().lib
         self._handle: Optional[int] = None
@@ -747,6 +787,13 @@ class _BaseTabWeave(_SkBaseEstimator):
                 int(self.obv_depth),
                 int(self.obv_rounds),
             )
+            self._lib.tabweave_set_runtime_options(
+                handle,
+                _parse_preset(self.preset),
+                int(self.k_folds),
+                float(self.time_limit_sec),
+                1 if self.surrogate_mode else 0,
+            )
             if self.cat_col_indices_:
                 cc_arr = (ctypes.c_int * len(self.cat_col_indices_))(*self.cat_col_indices_)
                 self._lib.tabweave_set_categorical_cols(handle, cc_arr, len(self.cat_col_indices_))
@@ -895,6 +942,45 @@ class _BaseTabWeave(_SkBaseEstimator):
         nstd_l = [float(n_buf[i]) for i in range(n_rows)]
         return preds, tstd_l, nstd_l
 
+    def _predict_with_se_raw(self, X):
+        if not self._handle:
+            raise RuntimeError("Model is not fitted yet")
+        x_ptr, n_rows, n_cols, _x_keep = self._prepare_X(X, fit=False)
+        if n_cols != self.n_features_:
+            raise ValueError(f"Expected {self.n_features_} features, got {n_cols}")
+        if _HAS_NUMPY:
+            out = np.empty((n_rows, self.out_dim_), dtype=np.float64, order="F")
+            se = np.empty(n_rows, dtype=np.float64)
+            rc = self._lib.tabweave_predict_se(
+                self._handle,
+                x_ptr,
+                n_rows,
+                n_cols,
+                out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                se.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            )
+            if rc != 0:
+                raise RuntimeError(f"tabweave_predict_se failed with code {rc}")
+            preds = out.ravel() if self.out_dim_ == 1 else np.ascontiguousarray(out)
+            return preds, se
+
+        buf = (ctypes.c_double * (n_rows * self.out_dim_))()
+        se_buf = (ctypes.c_double * n_rows)()
+        rc = self._lib.tabweave_predict_se(
+            self._handle, x_ptr, n_rows, n_cols, buf, se_buf
+        )
+        if rc != 0:
+            raise RuntimeError(f"tabweave_predict_se failed with code {rc}")
+        if self.out_dim_ == 1:
+            preds = [float(buf[i]) for i in range(n_rows)]
+        else:
+            preds = [
+                [float(buf[c * n_rows + i]) for c in range(self.out_dim_)]
+                for i in range(n_rows)
+            ]
+        se_l = [float(se_buf[i]) for i in range(n_rows)]
+        return preds, se_l
+
 
 class TabWeaveRegressor(_SkRegressorMixin, _BaseTabWeave):
     _estimator_type = "regressor"
@@ -928,6 +1014,10 @@ class TabWeaveRegressor(_SkRegressorMixin, _BaseTabWeave):
         nn_dropout_mult: float = -1.0,
         obv_depth: int = -1,
         obv_rounds: int = -1,
+        preset: str = "balanced",
+        k_folds: int = -1,
+        time_limit_sec: float = 0.0,
+        surrogate_mode: bool = False,
         categorical_features: Optional[Any] = None,
     ) -> None:
         super().__init__(
@@ -960,6 +1050,10 @@ class TabWeaveRegressor(_SkRegressorMixin, _BaseTabWeave):
             nn_dropout_mult=nn_dropout_mult,
             obv_depth=obv_depth,
             obv_rounds=obv_rounds,
+            preset=preset,
+            k_folds=k_folds,
+            time_limit_sec=time_limit_sec,
+            surrogate_mode=surrogate_mode,
             categorical_features=categorical_features,
         )
 
@@ -972,6 +1066,9 @@ class TabWeaveRegressor(_SkRegressorMixin, _BaseTabWeave):
 
     def predict_with_uncertainty(self, X):
         return self._predict_with_uncertainty_raw(X)
+
+    def predict_with_se(self, X):
+        return self._predict_with_se_raw(X)
 
     def score(self, X, y, sample_weight=None) -> float:
         preds = self.predict(X)
@@ -1025,6 +1122,10 @@ class TabWeaveClassifier(_SkClassifierMixin, _BaseTabWeave):
         nn_dropout_mult: float = -1.0,
         obv_depth: int = -1,
         obv_rounds: int = -1,
+        preset: str = "balanced",
+        k_folds: int = -1,
+        time_limit_sec: float = 0.0,
+        surrogate_mode: bool = False,
         categorical_features: Optional[Any] = None,
     ) -> None:
         super().__init__(
@@ -1057,6 +1158,10 @@ class TabWeaveClassifier(_SkClassifierMixin, _BaseTabWeave):
             nn_dropout_mult=nn_dropout_mult,
             obv_depth=obv_depth,
             obv_rounds=obv_rounds,
+            preset=preset,
+            k_folds=k_folds,
+            time_limit_sec=time_limit_sec,
+            surrogate_mode=surrogate_mode,
             categorical_features=categorical_features,
         )
         self.classes_: List[Any] = []
@@ -1105,6 +1210,10 @@ class TabWeaveClassifier(_SkClassifierMixin, _BaseTabWeave):
     def predict_with_uncertainty(self, X):
         raw, tstd, nstd = self._predict_with_uncertainty_raw(X)
         return self._raw_to_proba(raw), tstd, nstd
+
+    def predict_with_se(self, X):
+        raw, se = self._predict_with_se_raw(X)
+        return self._raw_to_proba(raw), se
 
     def predict(self, X):
         probs = self.predict_proba(X)
@@ -1328,10 +1437,50 @@ def _smoke_test() -> None:
     except ImportError:
         pass
 
+    # Wave 6C checks: preset="fast", k_folds=3, time_limit_sec, surrogate_mode + predict_with_se
+    fast_m = TabWeaveRegressor(
+        stage=5, n_threads=2, seed=42, preset="fast", k_folds=3
+    ).fit(X_tr, y_tr)
+    p_fast, se_fast = fast_m.predict_with_se(X_te)
+    assert len(p_fast) == len(X_te) and len(se_fast) == len(X_te)
+    assert all(math.isfinite(float(v)) and float(v) > 0.0 for v in se_fast)
+    assert fast_m.score(X_te, y_te) > 0.70
+
+    tl_m = TabWeaveRegressor(
+        stage=5, n_threads=2, seed=42, time_limit_sec=0.002
+    ).fit(X_tr, y_tr)
+    p_tl, se_tl = tl_m.predict_with_se(X_te)
+    assert len(p_tl) == len(X_te) and all(math.isfinite(float(v)) for v in p_tl)
+    assert all(math.isfinite(float(v)) and float(v) > 0.0 for v in se_tl)
+
+    X_sur = [
+        [-1.0 + 2.0 * (i / 15.0), math.sin(i * 0.7), float(i % 3)]
+        for i in range(16)
+    ]
+    y_sur = [
+        (r[0] - 0.3) ** 2 + 0.5 * r[1] + (0.6 if r[2] == 1.0 else -0.4)
+        for r in X_sur
+    ]
+    X_near = [X_sur[3], X_sur[10]]
+    X_far = [[6.0, 5.0, 9.0], [-7.0, -4.0, 8.0]]
+    sur_m = TabWeaveRegressor(
+        stage=3, n_threads=2, seed=42, surrogate_mode=True, categorical_features=[2]
+    ).fit(X_sur, y_sur)
+    pn, sn = sur_m.predict_with_se(X_near)
+    pf, sf = sur_m.predict_with_se(X_far)
+    assert sum(sf) / len(sf) > sum(sn) / len(sn)
+    sur_pkl = pickle.loads(pickle.dumps(sur_m))
+    pf_pkl, sf_pkl = sur_pkl.predict_with_se(X_far)
+    assert _max_abs_diff(pf, pf_pkl) == 0.0 and _max_abs_diff(sf, sf_pkl) == 0.0
+    sur_pkl.close()
+    sur_m.close()
+    fast_m.close()
+    tl_m.close()
+
     print(
         f"[Python Smoke Test] RMSE={rmse:.4f}, BinAcc={acc:.4f} (T_scale={clf.temp_scale_:.3f}), "
         f"McAcc={mc_acc:.4f} (T_scale={mc.temp_scale_:.3f}), imp_len={len(clf.feature_importances_)}, "
-        f"Wave5C+6A/6B(pickle/copy/weights/oof/unc/hpo/cat)=OK"
+        f"Wave5C+6A/6B+6C(preset/tl/surrogate/se)=OK"
     )
 
 

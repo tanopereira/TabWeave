@@ -146,11 +146,29 @@ tabweave_set_root <- function(path) {
   "r_tabweave_train",
   "r_tabweave_predict",
   "r_tabweave_predict_uncertainty",
+  "r_tabweave_predict_se",
   "r_tabweave_serialize",
   "r_tabweave_deserialize",
   "r_tabweave_is_null_ptr",
   "r_tabweave_destroy"
 )
+
+.tabweave_parse_preset <- function(preset = "balanced") {
+  if (is.null(preset) || length(preset) == 0L || is.na(preset[1L])) return(0L)
+  if (is.numeric(preset)) {
+    v <- suppressWarnings(as.integer(preset[1L]))
+    if (is.na(v) || v < 0L) return(-1L)
+    return(min(2L, max(0L, v)))
+  }
+  p <- tolower(trimws(as.character(preset[1L])))
+  switch(
+    p,
+    balanced = 0L,
+    fast = 1L,
+    best = 2L,
+    stop(sprintf("Unsupported TabWeave preset '%s'. Expected 'balanced', 'fast', or 'best'.", p))
+  )
+}
 
 .tabweave_so_tag <- function(src_cpp, hdr_c) {
   h_cpp <- substr(unname(tools::md5sum(src_cpp)), 1L, 6L)
@@ -611,6 +629,8 @@ tabweave_train <- function(X_train, y_train, X_val = NULL,
                            direct_hidden_dim = -1L, k_pathways = -1L,
                            nn_wd_mult = -1.0, nn_dropout_mult = -1.0,
                            obv_depth = -1L, obv_rounds = -1L,
+                           preset = "balanced", k_folds = -1L,
+                           time_limit_sec = 0.0, surrogate_mode = FALSE,
                            cat_cols = NULL, weights = NULL, serializable = TRUE) {
   load_tabweave()
   task_id <- .tabweave_task_id(task)
@@ -665,7 +685,11 @@ tabweave_train <- function(X_train, y_train, X_val = NULL,
     .tabweave_opt_num(nn_wd_mult, -1.0),
     .tabweave_opt_num(nn_dropout_mult, -1.0),
     .tabweave_opt_num(obv_depth, -1.0),
-    .tabweave_opt_num(obv_rounds, -1.0)
+    .tabweave_opt_num(obv_rounds, -1.0),
+    as.double(.tabweave_parse_preset(preset)),
+    .tabweave_opt_num(k_folds, -1.0),
+    .tabweave_opt_num(time_limit_sec, 0.0),
+    if (isTRUE(surrogate_mode)) 1.0 else 0.0
   ))
 
   cat_arg <- if (length(cat_cols_0) > 0L) as.integer(cat_cols_0) else NULL
@@ -766,6 +790,30 @@ tabweave_predict_uncertainty <- function(model, X_test, n_threads = NULL) {
   )
 }
 
+tabweave_predict_se <- function(model, X_test, n_threads = NULL) {
+  load_tabweave()
+  model <- .tabweave_extract_model(model)
+  h <- .tabweave_ensure_handle(model)
+  th <- if (!is.null(n_threads) && length(n_threads) == 1L && is.finite(n_threads)) {
+    max(1L, as.integer(n_threads))
+  } else if (!is.null(model$n_threads) && length(model$n_threads) == 1L && is.finite(model$n_threads)) {
+    max(1L, as.integer(model$n_threads))
+  } else {
+    tabweave_default_threads()
+  }
+  X_te <- .tabweave_prepare_x_matrix(X_test, feature_names = model$feature_names, cat_levels = model$cat_levels)$mat
+  d_cols_use <- if (!is.null(model$d_cols)) as.integer(model$d_cols) else as.integer(ncol(X_te))
+  out_dim_use <- if (!is.null(model$out_dim)) as.integer(model$out_dim) else 1L
+  res <- .tw_call("r_tabweave_predict_se",
+                  h, X_te,
+                  d_cols_use, out_dim_use,
+                  as.integer(th))
+  list(
+    predictions = .tabweave_format_preds(res$predictions, model$task_id, model$levels_target),
+    se = as.numeric(res$se)
+  )
+}
+
 tabweave_serialize <- function(model) {
   load_tabweave()
   model <- .tabweave_extract_model(model)
@@ -844,9 +892,16 @@ tabweave_fit_predict <- function(X_train, y_train, X_test,
                                  stage = 5L, num_classes = 1L,
                                  n_threads = tabweave_default_threads(), seed = 42L,
                                  verbose = 0L, metric = "auto", use_ts_refinement = NULL,
+                                 preset = "balanced", k_folds = -1L,
+                                 time_limit_sec = 0.0, surrogate_mode = FALSE,
                                  cat_cols = NULL, weights = NULL) {
   load_tabweave()
-  if (!is.null(weights)) {
+  preset_id <- .tabweave_parse_preset(preset)
+  k_folds_int <- suppressWarnings(as.integer(k_folds[1L]))
+  if (is.na(k_folds_int)) k_folds_int <- -1L
+  tl <- suppressWarnings(as.double(time_limit_sec[1L]))
+  if (!is.finite(tl) || tl < 0.0) tl <- 0.0
+  if (!is.null(weights) || preset_id != 0L || k_folds_int > 0L || tl > 0.0 || isTRUE(surrogate_mode)) {
     fit <- tabweave_train(
       X_train = X_train,
       y_train = y_train,
@@ -859,6 +914,10 @@ tabweave_fit_predict <- function(X_train, y_train, X_test,
       verbose = verbose,
       metric = metric,
       use_ts_refinement = use_ts_refinement,
+      preset = preset_id,
+      k_folds = k_folds_int,
+      time_limit_sec = tl,
+      surrogate_mode = isTRUE(surrogate_mode),
       cat_cols = cat_cols,
       weights = weights,
       serializable = FALSE
@@ -967,6 +1026,10 @@ register_tabweave_evaluator <- function(name = "tabweave", stage = 5L,
         nn_dropout_mult = .tabweave_opt_num(extra$nn_dropout_mult, -1.0),
         obv_depth = .tabweave_opt_num(extra$obv_depth, -1.0),
         obv_rounds = .tabweave_opt_num(extra$obv_rounds, -1.0),
+        preset = if (!is.null(extra$preset)) extra$preset else "balanced",
+        k_folds = .tabweave_opt_num(extra$k_folds, -1.0),
+        time_limit_sec = .tabweave_opt_num(extra$time_limit_sec, 0.0),
+        surrogate_mode = isTRUE(extra$surrogate_mode),
         cat_cols = extra$cat_cols,
         weights = w_val,
         serializable = ser_flag

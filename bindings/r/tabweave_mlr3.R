@@ -1,0 +1,308 @@
+# Native mlr3 & mlr3mbo integration for TabWeave
+# Source this file (or source bindings/r/tabweave.R first) to register:
+#   - lrn("regr.tabweave", predict_type = "response" | "se")
+#   - lrn("classif.tabweave", predict_type = "response" | "prob")
+#   - tabweave_mlr3_search_space("mbo" | "tabarena")
+#   - tabweave_mlr3mbo_surrogate(...)
+
+if (!exists("tabweave_train", mode = "function")) {
+  .tw_mlr3_this_dir <- function() {
+    frames <- sys.frames()
+    for (i in rev(seq_along(frames))) {
+      ofile <- frames[[i]]$ofile
+      if (!is.null(ofile) && is.character(ofile) && length(ofile) == 1L && nzchar(ofile)) {
+        d <- dirname(normalizePath(ofile, mustWork = FALSE))
+        if (file.exists(file.path(d, "tabweave.R"))) return(d)
+      }
+    }
+    for (cand in c(
+      file.path(getwd(), "bindings", "r"),
+      getwd(),
+      Sys.getenv("TABWEAVE_ROOT", unset = "")
+    )) {
+      if (nzchar(cand) && file.exists(file.path(cand, "tabweave.R"))) return(cand)
+      if (nzchar(cand) && file.exists(file.path(cand, "bindings", "r", "tabweave.R"))) {
+        return(file.path(cand, "bindings", "r"))
+      }
+    }
+    stop("Cannot locate bindings/r/tabweave.R relative to tabweave_mlr3.R.")
+  }
+  source(file.path(.tw_mlr3_this_dir(), "tabweave.R"))
+}
+
+.tabweave_mlr3_param_set <- function(is_classif = FALSE) {
+  if (!requireNamespace("paradox", quietly = TRUE)) {
+    stop("Package 'paradox' is required for TabWeave mlr3 integration.")
+  }
+  args <- list(
+    stage = paradox::p_int(lower = 1L, upper = 5L, default = 5L, tags = "train"),
+    preset = paradox::p_fct(levels = c("balanced", "fast", "best"), default = "balanced", tags = "train"),
+    k_folds = paradox::p_int(lower = -1L, upper = 10L, default = -1L, tags = "train"),
+    time_limit_sec = paradox::p_dbl(lower = 0.0, default = 0.0, tags = "train"),
+    surrogate_mode = paradox::p_lgl(default = FALSE, tags = "train"),
+    n_threads = paradox::p_int(lower = 1L, default = tabweave_default_threads(), tags = c("train", "predict", "threads")),
+    seed = paradox::p_int(default = 42L, tags = "train"),
+    verbose = paradox::p_int(lower = 0L, upper = 3L, default = 0L, tags = "train"),
+    max_depth = paradox::p_int(lower = -1L, upper = 12L, default = -1L, tags = "train"),
+    max_leaves = paradox::p_int(lower = -1L, upper = 256L, default = -1L, tags = "train"),
+    n_rounds = paradox::p_int(lower = -1L, upper = 2000L, default = -1L, tags = "train"),
+    tree_lr = paradox::p_dbl(lower = -1.0, upper = 1.0, default = -1.0, tags = "train"),
+    lambda_level = paradox::p_dbl(lower = -1.0, upper = 1e4, default = -1.0, tags = "train"),
+    subsample = paradox::p_dbl(lower = -1.0, upper = 1.0, default = -1.0, tags = "train"),
+    colsample = paradox::p_dbl(lower = -1.0, upper = 1.0, default = -1.0, tags = "train"),
+    hidden_dim = paradox::p_int(lower = -1L, upper = 256L, default = -1L, tags = "train"),
+    trunk_lr = paradox::p_dbl(lower = -1.0, upper = 0.2, default = -1.0, tags = "train"),
+    weight_decay = paradox::p_dbl(lower = -1.0, upper = 1.0, default = -1.0, tags = "train"),
+    min_child_cnt = paradox::p_int(lower = -1L, upper = 5000L, default = -1L, tags = "train"),
+    enable_regime_gain = paradox::p_int(lower = -1L, upper = 1L, default = -1L, tags = "train"),
+    regime_alpha = paradox::p_dbl(lower = -1.0, upper = 2.0, default = -1.0, tags = "train"),
+    lambda_l1 = paradox::p_dbl(lower = -1.0, upper = 20.0, default = -1.0, tags = "train"),
+    min_split_t2 = paradox::p_dbl(lower = -1.0, upper = 10.0, default = -1.0, tags = "train"),
+    colsample_bynode = paradox::p_dbl(lower = -1.0, upper = 1.0, default = -1.0, tags = "train"),
+    nystrom_bw_mult = paradox::p_dbl(lower = -1.0, upper = 4.0, default = -1.0, tags = "train"),
+    direct_hidden_dim = paradox::p_int(lower = -1L, upper = 256L, default = -1L, tags = "train"),
+    k_pathways = paradox::p_int(lower = -1L, upper = 16L, default = -1L, tags = "train"),
+    nn_wd_mult = paradox::p_dbl(lower = -1.0, upper = 10.0, default = -1.0, tags = "train"),
+    nn_dropout_mult = paradox::p_dbl(lower = -1.0, upper = 3.0, default = -1.0, tags = "train"),
+    obv_depth = paradox::p_int(lower = -1L, upper = 8L, default = -1L, tags = "train"),
+    obv_rounds = paradox::p_int(lower = -1L, upper = 400L, default = -1L, tags = "train"),
+    cat_cols = paradox::p_uty(default = NULL, tags = "train")
+  )
+  if (isTRUE(is_classif)) {
+    args$use_ts_refinement <- paradox::p_lgl(default = TRUE, tags = "train")
+  }
+  do.call(paradox::ps, args)
+}
+
+if (requireNamespace("mlr3", quietly = TRUE) && requireNamespace("R6", quietly = TRUE)) {
+  LearnerRegrTabWeave <- R6::R6Class(
+    "LearnerRegrTabWeave",
+    inherit = mlr3::LearnerRegr,
+    public = list(
+      initialize = function() {
+        param_set <- .tabweave_mlr3_param_set(is_classif = FALSE)
+        super$initialize(
+          id = "regr.tabweave",
+          packages = character(),
+          feature_types = c("logical", "integer", "numeric", "factor", "character", "ordered"),
+          predict_types = c("response", "se"),
+          param_set = param_set,
+          properties = c("missings", "importance", "weights"),
+          label = "TabWeave Hybrid Tabular Regression"
+        )
+      },
+      importance = function() {
+        if (is.null(self$model)) {
+          stop("Learner 'regr.tabweave' has not been trained yet.")
+        }
+        imp <- self$model$importances
+        if (is.null(imp)) {
+          fnames <- self$state$feature_names
+          imp <- stats::setNames(numeric(length(fnames)), fnames)
+        }
+        sort(imp, decreasing = TRUE)
+      }
+    ),
+    private = list(
+      .train = function(task) {
+        pv <- self$param_set$get_values(tags = "train")
+        x_df <- as.data.frame(task$data(cols = task$feature_names))
+        y_num <- as.numeric(task$truth())
+        w_vec <- if ("weights_learner" %in% task$properties && !is.null(task$weights_learner)) {
+          as.numeric(task$weights_learner$weight)
+        } else {
+          NULL
+        }
+        do.call(tabweave_train, c(
+          list(
+            X_train = x_df,
+            y_train = y_num,
+            task = "regression",
+            weights = w_vec,
+            serializable = TRUE
+          ),
+          pv
+        ))
+      },
+      .predict = function(task) {
+        pv <- self$param_set$get_values(tags = "predict")
+        th <- pv$n_threads %||% self$model$model$n_threads %||% tabweave_default_threads()
+        fcols <- self$state$feature_names
+        if (is.null(fcols) || length(fcols) == 0L) fcols <- self$model$model$feature_names
+        newdata <- as.data.frame(task$data(cols = fcols))
+        if (self$predict_type == "se") {
+          res <- tabweave_predict_se(self$model$model, newdata, n_threads = th)
+          return(list(response = as.numeric(res$predictions), se = as.numeric(res$se)))
+        }
+        preds <- tabweave_predict(self$model$model, newdata, n_threads = th)
+        list(response = as.numeric(preds))
+      }
+    )
+  )
+
+  LearnerClassifTabWeave <- R6::R6Class(
+    "LearnerClassifTabWeave",
+    inherit = mlr3::LearnerClassif,
+    public = list(
+      initialize = function() {
+        param_set <- .tabweave_mlr3_param_set(is_classif = TRUE)
+        super$initialize(
+          id = "classif.tabweave",
+          packages = character(),
+          feature_types = c("logical", "integer", "numeric", "factor", "character", "ordered"),
+          predict_types = c("response", "prob"),
+          param_set = param_set,
+          properties = c("twoclass", "multiclass", "missings", "importance", "weights"),
+          label = "TabWeave Hybrid Tabular Classification"
+        )
+      },
+      importance = function() {
+        if (is.null(self$model)) {
+          stop("Learner 'classif.tabweave' has not been trained yet.")
+        }
+        imp <- self$model$importances
+        if (is.null(imp)) {
+          fnames <- self$state$feature_names
+          imp <- stats::setNames(numeric(length(fnames)), fnames)
+        }
+        sort(imp, decreasing = TRUE)
+      }
+    ),
+    private = list(
+      .train = function(task) {
+        pv <- self$param_set$get_values(tags = "train")
+        x_df <- as.data.frame(task$data(cols = task$feature_names))
+        cnames <- task$class_names
+        is_binary <- (length(cnames) == 2L)
+        y_use <- if (is_binary) {
+          as.numeric(task$truth() == task$positive)
+        } else {
+          factor(task$truth(), levels = cnames)
+        }
+        w_vec <- if ("weights_learner" %in% task$properties && !is.null(task$weights_learner)) {
+          as.numeric(task$weights_learner$weight)
+        } else {
+          NULL
+        }
+        fit <- do.call(tabweave_train, c(
+          list(
+            X_train = x_df,
+            y_train = y_use,
+            task = if (is_binary) "binary" else "multiclass",
+            num_classes = if (is_binary) 1L else length(cnames),
+            weights = w_vec,
+            serializable = TRUE
+          ),
+          pv
+        ))
+        fit$.class_names <- cnames
+        fit$.positive <- if (is_binary) task$positive else NULL
+        fit$.negative <- if (is_binary) task$negative else NULL
+        fit
+      },
+      .predict = function(task) {
+        pv <- self$param_set$get_values(tags = "predict")
+        th <- pv$n_threads %||% self$model$model$n_threads %||% tabweave_default_threads()
+        fcols <- self$state$feature_names
+        if (is.null(fcols) || length(fcols) == 0L) fcols <- self$model$model$feature_names
+        newdata <- as.data.frame(task$data(cols = fcols))
+        cnames <- self$model$.class_names
+        preds <- tabweave_predict(self$model$model, newdata, n_threads = th)
+
+        if (!is.null(self$model$.positive)) {
+          p1 <- pmin(1.0, pmax(0.0, as.numeric(preds)))
+          pos <- self$model$.positive
+          neg <- self$model$.negative
+          if (self$predict_type == "prob") {
+            prob <- cbind(p1, 1.0 - p1)
+            colnames(prob) <- c(pos, neg)
+            prob <- prob[, cnames, drop = FALSE]
+            return(list(prob = prob))
+          }
+          resp <- factor(ifelse(p1 >= 0.5, pos, neg), levels = cnames)
+          return(list(response = resp))
+        }
+
+        prob <- as.matrix(preds)
+        if (is.null(colnames(prob)) || ncol(prob) != length(cnames)) {
+          colnames(prob) <- cnames
+        }
+        prob <- prob[, cnames, drop = FALSE]
+        if (self$predict_type == "prob") {
+          return(list(prob = prob))
+        }
+        resp <- factor(cnames[max.col(prob, ties.method = "first")], levels = cnames)
+        list(response = resp)
+      }
+    )
+  )
+}
+
+register_tabweave_mlr3 <- function() {
+  if (!requireNamespace("mlr3", quietly = TRUE)) {
+    stop("Package 'mlr3' must be installed to register TabWeave learners.")
+  }
+  load_tabweave()
+  mlr3::mlr_learners$add("regr.tabweave", LearnerRegrTabWeave)
+  mlr3::mlr_learners$add("classif.tabweave", LearnerClassifTabWeave)
+  invisible(c("regr.tabweave", "classif.tabweave"))
+}
+
+tabweave_mlr3_search_space <- function(space = c("mbo", "tabarena")) {
+  if (!requireNamespace("paradox", quietly = TRUE)) {
+    stop("Package 'paradox' must be installed to construct TabWeave search spaces.")
+  }
+  space <- match.arg(space)
+  if (space == "mbo") {
+    return(paradox::ps(
+      tree_lr          = paradox::p_dbl(lower = 0.02, upper = 0.14, logscale = TRUE),
+      max_depth        = paradox::p_int(lower = 4L, upper = 10L),
+      max_leaves       = paradox::p_int(lower = 16L, upper = 128L),
+      lambda_level     = paradox::p_dbl(lower = 0.5, upper = 12.0, logscale = TRUE),
+      lambda_l1        = paradox::p_dbl(lower = 0.0, upper = 1.5),
+      min_split_t2     = paradox::p_dbl(lower = 0.6, upper = 2.5, logscale = TRUE),
+      colsample_bynode = paradox::p_dbl(lower = 0.45, upper = 1.0),
+      regime_alpha     = paradox::p_dbl(lower = 0.0, upper = 1.0),
+      trunk_lr         = paradox::p_dbl(lower = 3e-3, upper = 2.5e-2, logscale = TRUE),
+      nn_wd_mult       = paradox::p_dbl(lower = 0.25, upper = 4.0, logscale = TRUE)
+    ))
+  }
+  paradox::ps(
+    tree_lr            = paradox::p_dbl(lower = 0.015, upper = 0.15, logscale = TRUE),
+    max_depth          = paradox::p_int(lower = 3L, upper = 10L),
+    max_leaves         = paradox::p_int(lower = 12L, upper = 128L),
+    lambda_level       = paradox::p_dbl(lower = 0.5, upper = 12.0, logscale = TRUE),
+    lambda_l1          = paradox::p_dbl(lower = 0.0, upper = 2.0),
+    min_split_t2       = paradox::p_dbl(lower = 0.5, upper = 3.0, logscale = TRUE),
+    subsample          = paradox::p_dbl(lower = 0.55, upper = 1.0),
+    colsample_bynode   = paradox::p_dbl(lower = 0.35, upper = 1.0),
+    enable_regime_gain = paradox::p_int(lower = 0L, upper = 1L),
+    regime_alpha       = paradox::p_dbl(lower = 0.0, upper = 1.0),
+    nystrom_bw_mult    = paradox::p_dbl(lower = 0.5, upper = 2.0, logscale = TRUE),
+    direct_hidden_dim  = paradox::p_fct(levels = c("64", "96", "128", "160"),
+                                        trafo = function(x) as.integer(x)),
+    k_pathways         = paradox::p_fct(levels = c("4", "8", "12", "16"),
+                                        trafo = function(x) as.integer(x)),
+    trunk_lr           = paradox::p_dbl(lower = 2e-3, upper = 2.5e-2, logscale = TRUE),
+    nn_wd_mult         = paradox::p_dbl(lower = 0.25, upper = 4.0, logscale = TRUE),
+    nn_dropout_mult    = paradox::p_dbl(lower = 0.0, upper = 2.0),
+    obv_depth          = paradox::p_int(lower = 4L, upper = 7L)
+  )
+}
+
+tabweave_mlr3mbo_surrogate <- function(stage = 3L, preset = "fast", n_threads = 1L, ...) {
+  if (!requireNamespace("mlr3mbo", quietly = TRUE)) {
+    stop("Package 'mlr3mbo' must be installed to construct a TabWeave MBO surrogate.")
+  }
+  register_tabweave_mlr3()
+  learner <- mlr3::lrn(
+    "regr.tabweave",
+    predict_type = "se",
+    surrogate_mode = TRUE,
+    stage = as.integer(stage),
+    preset = preset,
+    n_threads = as.integer(n_threads),
+    ...
+  )
+  mlr3mbo::srlrn(learner)
+}

@@ -8,6 +8,7 @@
 #include <Eigen/Eigenvalues>
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -121,6 +122,8 @@ struct TrunkConfig {
   const char* log_label = "ResidualMLP";
   int verbose = 0;
   math::LogFn log_fn = nullptr;
+  bool has_deadline = false;
+  std::chrono::steady_clock::time_point deadline{};
 };
 
 struct TrunkFitResult {
@@ -1770,6 +1773,7 @@ struct SubTrunk {
     int no_imp_dir = 0;
     const int dir_min_es_epoch = std::max(4, cfg.max_epochs / 6);
     for (int ep = 0; ep < cfg.max_epochs; ++ep) {
+      if (cfg.has_deadline && ep > 0 && std::chrono::steady_clock::now() >= cfg.deadline) break;
       std::shuffle(perm.begin(), perm.end(), rng);
       if (!parallel_slices) {
         const int n_batches = (n_tr + eff_batch - 1) / eff_batch;
@@ -2452,7 +2456,7 @@ public:
       b.n_miss_cols = grid.n_miss_cols;
       if (N < 10 || b.n_cols <= 0) return b;
 
-      int k_folds = std::clamp(cfg.k_folds, 2, std::max(2, std::min(5, N / 8)));
+      int k_folds = std::clamp(cfg.k_folds, 2, std::max(2, std::min(10, N / 8)));
       b.eb_gate = anchor.eb_gate;
       if (b.eb_gate.size() != b.n_cols) b.eb_gate = Eigen::VectorXd::Ones(b.n_cols);
       if (is_direct) {
@@ -2772,7 +2776,7 @@ public:
     active_model = false;
     fold_trunks.clear();
 
-    k_folds = std::clamp(cfg.k_folds, 2, std::max(2, std::min(5, N / 8)));
+    k_folds = std::clamp(cfg.k_folds, 2, std::max(2, std::min(10, N / 8)));
     K = std::clamp(cfg.k_pathways, 2, SubTrunk::kMaxPathways);
     H = std::max(8, cfg.hidden_dim);
 
@@ -3141,6 +3145,7 @@ public:
       auto run_seq = [&](ModulatedTrunk& tr, const InputBundle& bnd, const FitState& st) {
         int n_act_so_far = 0;
         for (int f = 0; f < tr.k_folds; ++f) {
+          if (st.cfg.has_deadline && f > 0 && std::chrono::steady_clock::now() >= st.cfg.deadline) break;
           tr.fold_trunks[f].train_fold(bnd.X_st_rm, bnd.ple_m_rm, bnd.ple_f_rm, bnd.X_per_rm, bnd.cat_b_rm, st.C_ctx_rm,
                                        tr.ple_mean, tr.ple_mult, st.y_work, st.base_work,
                                        st.tr_rows[f], st.va_rows[f], tr.task, st.cfg, st.eff_wd, st.huber_delta,
@@ -3151,7 +3156,9 @@ public:
         }
       };
       run_seq(res_trunk, bundle_res, st_res);
-      if (has_dir) run_seq(*dir_trunk, bundle_dir, st_dir);
+      if (has_dir && !(dir_cfg->has_deadline && std::chrono::steady_clock::now() >= dir_cfg->deadline)) {
+        run_seq(*dir_trunk, bundle_dir, st_dir);
+      }
     } else {
       struct FoldTask {
         ModulatedTrunk* trunk = nullptr;
@@ -3188,6 +3195,7 @@ public:
           const InputBundle* bnd = tasks[ti].bnd;
           const FitState* st = tasks[ti].st;
           int f = tasks[ti].f;
+          if (st->cfg.has_deadline && f > 0 && std::chrono::steady_clock::now() >= st->cfg.deadline) continue;
           tr->fold_trunks[f].train_fold(bnd->X_st_rm, bnd->ple_m_rm, bnd->ple_f_rm, bnd->X_per_rm, bnd->cat_b_rm, st->C_ctx_rm,
                                         tr->ple_mean, tr->ple_mult, st->y_work, st->base_work,
                                         st->tr_rows[f], st->va_rows[f], tr->task, st->cfg, st->eff_wd, st->huber_delta,

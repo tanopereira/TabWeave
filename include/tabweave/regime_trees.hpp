@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -53,6 +54,8 @@ struct RegimeTreeConfig {
   int verbose = 0;
   math::LogFn log_fn = nullptr;
   const char* log_label = "SlopeTrees";
+  bool has_deadline = false;
+  std::chrono::steady_clock::time_point deadline{};
 };
 
 struct RegimeNode {
@@ -227,7 +230,8 @@ public:
                 : 0;
     int N = grid.n_rows;
     int D = grid.n_cols;
-    k_folds = std::clamp(cfg.k_oob_folds, 2, std::max(2, std::min(5, N / 4)));
+    int max_k = (N >= 12) ? std::min(10, std::max(2, N / 4)) : std::max(2, N / 2);
+    k_folds = std::clamp(cfg.k_oob_folds, 2, max_k);
     y_mean = 0.0;
     y_std = 1.0;
     prior_logits.assign(out_dim, 0.0);
@@ -243,7 +247,7 @@ public:
     res.train_oob_eta = base_eta_raw;
     res.train_u_oob = Eigen::MatrixXd::Zero(N, std::max(1, q_dim));
     res.train_tree_std = Eigen::VectorXd::Zero(N);
-    if (N < 12 || D <= 0 || cfg.n_rounds <= 0) return res;
+    if (N < 8 || D <= 0 || cfg.n_rounds <= 0) return res;
 
     // Normalize regression target and build prior baseline
     std::vector<double> y_work(N, 0.0);
@@ -867,6 +871,7 @@ private:
                                  : 0;
     const int total_max_rnd = cfg.n_rounds + cooldown_cap;
     for (int rnd = 0; rnd < total_max_rnd; ++rnd) {
+      if (cfg.has_deadline && rnd > 0 && std::chrono::steady_clock::now() >= cfg.deadline) break;
       double round_lr_scale = 1.0;
       if (cfg.lr_decay_floor < 0.999 && cfg.n_rounds > 1) {
         if (rnd >= cfg.n_rounds) {

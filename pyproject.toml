@@ -1,0 +1,23 @@
+[build-system]
+requires = ["scikit-build-core>=0.9"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "tabweave"
+version = "0.6.0"
+description = "TabWeave hybrid C++20 tabular machine learning library with sklearn, Pandas, and TabArena bindings"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.optional-dependencies]
+numpy = ["numpy>=1.22"]
+pandas = ["numpy>=1.22", "pandas>=1.5"]
+sklearn = ["numpy>=1.22", "scikit-learn>=1.2"]
+tabarena = ["numpy>=1.22", "pandas>=1.5", "scikit-learn>=1.2", "autogluon.core>=1.1"]
+
+[tool.scikit-build]
+cmake.build-type = "Release"
+cmake.targets = ["tabweave"]
+wheel.install-dir = "."
+wheel.packages = { tabweave = "bindings/python" }

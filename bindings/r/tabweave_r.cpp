@@ -143,6 +143,8 @@ SEXP r_tabweave_train(SEXP s_x_train, SEXP s_y_train, SEXP s_x_val,
   double p_lambda_l1 = -1.0, p_min_split_t2 = -1.0, p_colsample_bynode = -1.0, p_nystrom_bw_mult = -1.0;
   int p_direct_hidden_dim = -1, p_k_pathways = -1, p_obv_depth = -1, p_obv_rounds = -1;
   double p_nn_wd_mult = -1.0, p_nn_dropout_mult = -1.0;
+  int p_preset = -1, p_k_folds = -1, p_surrogate_mode = -1;
+  double p_time_limit_sec = -1.0;
   if (s_params != R_NilValue) {
     SEXP s_p = PROTECT(coerceVector(s_params, REALSXP));
     if (LENGTH(s_p) >= 10) {
@@ -178,6 +180,12 @@ SEXP r_tabweave_train(SEXP s_x_train, SEXP s_y_train, SEXP s_x_val,
         p_obv_depth = safe_int_param(pv[21]);
         p_obv_rounds = safe_int_param(pv[22]);
       }
+      if (LENGTH(s_p) >= 27) {
+        p_preset = safe_int_param(pv[23]);
+        p_k_folds = safe_int_param(pv[24]);
+        p_time_limit_sec = std::isfinite(pv[25]) ? pv[25] : -1.0;
+        p_surrogate_mode = safe_int_param(pv[26]);
+      }
     }
     UNPROTECT(1);
   }
@@ -206,6 +214,7 @@ SEXP r_tabweave_train(SEXP s_x_train, SEXP s_y_train, SEXP s_x_val,
     tabweave_set_hpo_options(h, p_lambda_l1, p_min_split_t2, p_colsample_bynode, p_nystrom_bw_mult,
                              p_direct_hidden_dim, p_k_pathways, p_nn_wd_mult, p_nn_dropout_mult,
                              p_obv_depth, p_obv_rounds);
+    tabweave_set_runtime_options(h, p_preset, p_k_folds, p_time_limit_sec, p_surrogate_mode);
   }
   if (s_cat_cols != R_NilValue) {
     SEXP s_cc = PROTECT(coerceVector(s_cat_cols, INTSXP));
@@ -383,6 +392,57 @@ SEXP r_tabweave_predict_uncertainty(SEXP s_handle, SEXP s_x_test, SEXP s_d_cols,
   SET_VECTOR_ELT(s_res, 2, s_nstd);
 
   UNPROTECT(5);
+  return s_res;
+}
+
+SEXP r_tabweave_predict_se(SEXP s_handle, SEXP s_x_test, SEXP s_d_cols,
+                           SEXP s_out_dim, SEXP s_n_threads) {
+  (void)s_out_dim;
+  if (TYPEOF(s_handle) != EXTPTRSXP || R_ExternalPtrTag(s_handle) != install("tabweave_handle")) {
+    error("Invalid TabWeave handle (expected tabweave_handle external pointer).");
+  }
+  tabweave_handle h = R_ExternalPtrAddr(s_handle);
+  if (!h) {
+    error("TabWeave model handle has already been freed or is NULL.");
+  }
+  if (!isMatrix(s_x_test) || TYPEOF(s_x_test) != REALSXP) {
+    error("X_test must be a numeric double matrix.");
+  }
+
+  int d_cols = asInteger(s_d_cols);
+  int out_dim = tabweave_out_dim(h);
+  if (out_dim <= 0) {
+    error("TabWeave model handle is not fitted or has invalid output dimension.");
+  }
+  int n_threads = (s_n_threads != R_NilValue) ? asInteger(s_n_threads) : 0;
+  if (ncols(s_x_test) != d_cols) {
+    error("X_test column count (%d) does not match model (%d).", ncols(s_x_test), d_cols);
+  }
+  if (n_threads > 0) {
+    tabweave_set_threads(h, n_threads);
+  }
+
+  int n_rows = nrows(s_x_test);
+  SEXP s_preds = PROTECT((out_dim == 1) ? allocVector(REALSXP, n_rows) : allocMatrix(REALSXP, n_rows, out_dim));
+  SEXP s_se = PROTECT(allocVector(REALSXP, n_rows));
+
+  int rc = tabweave_predict_se(h, REAL(s_x_test), n_rows, d_cols,
+                               REAL(s_preds), REAL(s_se));
+  if (rc != 0) {
+    UNPROTECT(2);
+    error("tabweave_predict_se failed with error code %d.", rc);
+  }
+
+  SEXP s_res = PROTECT(allocVector(VECSXP, 2));
+  SEXP s_names = PROTECT(allocVector(STRSXP, 2));
+  SET_STRING_ELT(s_names, 0, mkChar("predictions"));
+  SET_STRING_ELT(s_names, 1, mkChar("se"));
+  setAttrib(s_res, R_NamesSymbol, s_names);
+
+  SET_VECTOR_ELT(s_res, 0, s_preds);
+  SET_VECTOR_ELT(s_res, 1, s_se);
+
+  UNPROTECT(4);
   return s_res;
 }
 
