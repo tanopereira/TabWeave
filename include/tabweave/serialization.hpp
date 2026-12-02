@@ -19,7 +19,7 @@ class TabWeaveModel;
 
 namespace detail {
 
-constexpr uint32_t kSerializationVersion = 1u;
+constexpr uint32_t kSerializationVersion = 2u;
 constexpr uint8_t kSerializationMagic[4] = {'T', 'W', 'V', '1'};
 
 inline uint64_t fnv1a_64(const uint8_t* data, size_t len) noexcept {
@@ -257,6 +257,7 @@ inline void write_column_summary(BinWriter& w, const ColumnSummary& cs) {
   w.write_i32(cs.n_bins);
   w.write_i32(cs.n_unique);
   w.write_bool(cs.is_discrete);
+  w.write_bool(cs.is_categorical);
   w.write_bool(cs.is_hi_card_int);
   w.write_i32(cs.hi_card_idx);
   w.write_pod_vec(cs.hi_card_keys);
@@ -266,7 +267,7 @@ inline void write_column_summary(BinWriter& w, const ColumnSummary& cs) {
   w.write_f64(cs.warp_inv_scale);
 }
 
-inline void read_column_summary(BinReader& r, ColumnSummary& cs) {
+inline void read_column_summary(BinReader& r, ColumnSummary& cs, uint32_t ver) {
   cs.finite_mean = r.read_f64();
   cs.finite_sd = r.read_f64();
   cs.median = r.read_f64();
@@ -279,6 +280,7 @@ inline void read_column_summary(BinReader& r, ColumnSummary& cs) {
   cs.n_bins = r.read_i32();
   cs.n_unique = r.read_i32();
   cs.is_discrete = r.read_bool();
+  cs.is_categorical = (ver >= 2u) ? r.read_bool() : false;
   cs.is_hi_card_int = r.read_bool();
   cs.hi_card_idx = r.read_i32();
   r.read_pod_vec(cs.hi_card_keys);
@@ -312,20 +314,26 @@ inline void write_dual_grid(BinWriter& w, const DualFeatureGrid& g) {
   for (const auto& cs : g.cols) write_column_summary(w, cs);
   w.write_pod_vec(g.missing_cols);
   w.write_pod_vec(g.hi_card_cols);
+  w.write_pod_vec(g.explicit_cat_mask);
   w.write_u64(static_cast<uint64_t>(g.discovered_knots.size()));
   for (const auto& kn : g.discovered_knots) write_split_knot(w, kn);
   w.write_pod_vec(g.feat_gain_totals);
 }
 
-inline void read_dual_grid(BinReader& r, DualFeatureGrid& g) {
+inline void read_dual_grid(BinReader& r, DualFeatureGrid& g, uint32_t ver) {
   g.n_cols = r.read_i32();
   g.max_bins = r.read_i32();
   g.soft_clip_bound = r.read_f64();
   size_t nc = r.read_checked_count(sizeof(int32_t) * 2);
   g.cols.resize(nc);
-  for (size_t i = 0; i < nc; ++i) read_column_summary(r, g.cols[i]);
+  for (size_t i = 0; i < nc; ++i) read_column_summary(r, g.cols[i], ver);
   r.read_pod_vec(g.missing_cols);
   r.read_pod_vec(g.hi_card_cols);
+  if (ver >= 2u) {
+    r.read_pod_vec(g.explicit_cat_mask);
+  } else {
+    g.explicit_cat_mask.clear();
+  }
   size_t nk = r.read_checked_count(sizeof(int32_t));
   g.discovered_knots.resize(nk);
   for (size_t i = 0; i < nk; ++i) read_split_knot(r, g.discovered_knots[i]);
@@ -694,6 +702,10 @@ inline void write_sub_trunk(BinWriter& w, const SubTrunk& st) {
   w.write_i32(st.n_per);
   w.write_i32(st.k_freq);
   w.write_i32(st.d_proj);
+  w.write_i32(st.n_cat);
+  w.write_i32(st.d_cat_emb);
+  w.write_pod_vec(st.cat_card);
+  w.write_pod_vec(st.cat_dims);
   w.write_bool(st.use_film);
   w.write_bool(st.active);
   w.write_i32(st.best_epoch);
@@ -709,6 +721,9 @@ inline void write_sub_trunk(BinWriter& w, const SubTrunk& st) {
   w.write_u64(static_cast<uint64_t>(st.per_W.size()));
   for (const auto& p : st.per_W) w.write_mat_xf(p.val);
   w.write_mat_xf(st.per_bias.val);
+
+  w.write_u64(static_cast<uint64_t>(st.cat_E.size()));
+  for (const auto& p : st.cat_E) w.write_mat_xf(p.val);
 
   w.write_mat_xf(st.R_in.val);
   w.write_mat_xf(st.W1.val);
@@ -729,7 +744,7 @@ inline void read_adam_val_only(BinReader& r, math::AdamParam& p) {
   p.v.resize(0, 0);
 }
 
-inline void read_sub_trunk(BinReader& r, SubTrunk& st) {
+inline void read_sub_trunk(BinReader& r, SubTrunk& st, uint32_t ver) {
   st.K = r.read_i32();
   st.H = r.read_i32();
   st.d_static = r.read_i32();
@@ -742,6 +757,17 @@ inline void read_sub_trunk(BinReader& r, SubTrunk& st) {
   st.n_per = r.read_i32();
   st.k_freq = r.read_i32();
   st.d_proj = r.read_i32();
+  if (ver >= 2u) {
+    st.n_cat = r.read_i32();
+    st.d_cat_emb = r.read_i32();
+    r.read_pod_vec(st.cat_card);
+    r.read_pod_vec(st.cat_dims);
+  } else {
+    st.n_cat = 0;
+    st.d_cat_emb = 0;
+    st.cat_card.clear();
+    st.cat_dims.clear();
+  }
   st.use_film = r.read_bool();
   st.active = r.read_bool();
   st.best_epoch = r.read_i32();
@@ -760,6 +786,14 @@ inline void read_sub_trunk(BinReader& r, SubTrunk& st) {
   st.per_W.resize(n_per_w);
   for (size_t i = 0; i < n_per_w; ++i) read_adam_val_only(r, st.per_W[i]);
   read_adam_val_only(r, st.per_bias);
+
+  if (ver >= 2u) {
+    size_t n_ce = r.read_checked_count(sizeof(int64_t) * 2);
+    st.cat_E.resize(n_ce);
+    for (size_t i = 0; i < n_ce; ++i) read_adam_val_only(r, st.cat_E[i]);
+  } else {
+    st.cat_E.clear();
+  }
 
   read_adam_val_only(r, st.R_in);
   read_adam_val_only(r, st.W1);
@@ -811,6 +845,14 @@ inline void write_modulated_trunk(BinWriter& w, const ModulatedTrunk& mt) {
   w.write_i32(mt.k_freq);
   w.write_i32(mt.d_proj);
 
+  w.write_pod_vec(mt.cat_cols);
+  w.write_pod_vec(mt.cat_card);
+  w.write_pod_vec(mt.cat_dims);
+  w.write_i32(mt.d_cat_emb);
+  w.write_pod_vec(mt.qnorm_col_nbins);
+  w.write_vec_xd(mt.qnorm_mean);
+  w.write_vec_xd(mt.qnorm_inv_std);
+
   w.write_vec_xd(mt.ctx_mean);
   w.write_vec_xd(mt.ctx_inv_std);
 
@@ -828,7 +870,7 @@ inline void write_modulated_trunk(BinWriter& w, const ModulatedTrunk& mt) {
   w.write_bool(mt.use_film_cfg);
 }
 
-inline void read_modulated_trunk(BinReader& r, ModulatedTrunk& mt) {
+inline void read_modulated_trunk(BinReader& r, ModulatedTrunk& mt, uint32_t ver) {
   mt.task = read_task(r);
   mt.n_cols = r.read_i32();
   mt.n_miss_cols = r.read_i32();
@@ -864,12 +906,30 @@ inline void read_modulated_trunk(BinReader& r, ModulatedTrunk& mt) {
   mt.k_freq = r.read_i32();
   mt.d_proj = r.read_i32();
 
+  if (ver >= 2u) {
+    r.read_pod_vec(mt.cat_cols);
+    r.read_pod_vec(mt.cat_card);
+    r.read_pod_vec(mt.cat_dims);
+    mt.d_cat_emb = r.read_i32();
+    r.read_pod_vec(mt.qnorm_col_nbins);
+    r.read_vec_xd(mt.qnorm_mean);
+    r.read_vec_xd(mt.qnorm_inv_std);
+  } else {
+    mt.cat_cols.clear();
+    mt.cat_card.clear();
+    mt.cat_dims.clear();
+    mt.d_cat_emb = 0;
+    mt.qnorm_col_nbins.clear();
+    mt.qnorm_mean.resize(0);
+    mt.qnorm_inv_std.resize(0);
+  }
+
   r.read_vec_xd(mt.ctx_mean);
   r.read_vec_xd(mt.ctx_inv_std);
 
   size_t nf = r.read_checked_count(sizeof(int32_t) * 12);
   mt.fold_trunks.resize(nf);
-  for (size_t i = 0; i < nf; ++i) read_sub_trunk(r, mt.fold_trunks[i]);
+  for (size_t i = 0; i < nf; ++i) read_sub_trunk(r, mt.fold_trunks[i], ver);
 
   size_t np = r.read_checked_count(sizeof(int64_t) * 2);
   mt.fold_P_nn.resize(np);
@@ -916,6 +976,18 @@ inline std::vector<uint8_t> serialize_model(const ModelT& m) {
   w.write_i32(m.cfg.min_child_cnt);
   w.write_i32(m.cfg.enable_regime_gain);
   w.write_f64(m.cfg.regime_alpha);
+
+  w.write_f64(m.cfg.lambda_l1);
+  w.write_f64(m.cfg.min_split_t2);
+  w.write_f64(m.cfg.colsample_bynode);
+  w.write_f64(m.cfg.nystrom_bw_mult);
+  w.write_i32(m.cfg.direct_hidden_dim);
+  w.write_i32(m.cfg.k_pathways);
+  w.write_f64(m.cfg.nn_wd_mult);
+  w.write_f64(m.cfg.nn_dropout_mult);
+  w.write_i32(m.cfg.obv_depth);
+  w.write_i32(m.cfg.obv_rounds);
+  w.write_pod_vec(m.cfg.cat_cols);
 
   w.write_i32(m.n_features);
   w.write_i32(m.out_dim);
@@ -986,7 +1058,7 @@ inline ModelT deserialize_model(const uint8_t* data, size_t len) {
   uint8_t magic_skip[4];
   r.read_bytes(magic_skip, 4);
   uint32_t ver = r.read_u32();
-  if (ver != detail::kSerializationVersion) {
+  if (ver != 1u && ver != detail::kSerializationVersion) {
     throw std::runtime_error("TabWeave deserialization error: unsupported format version");
   }
 
@@ -1013,17 +1085,31 @@ inline ModelT deserialize_model(const uint8_t* data, size_t len) {
   m.cfg.enable_regime_gain = r.read_i32();
   m.cfg.regime_alpha = r.read_f64();
 
+  if (ver >= 2u) {
+    m.cfg.lambda_l1 = r.read_f64();
+    m.cfg.min_split_t2 = r.read_f64();
+    m.cfg.colsample_bynode = r.read_f64();
+    m.cfg.nystrom_bw_mult = r.read_f64();
+    m.cfg.direct_hidden_dim = r.read_i32();
+    m.cfg.k_pathways = r.read_i32();
+    m.cfg.nn_wd_mult = r.read_f64();
+    m.cfg.nn_dropout_mult = r.read_f64();
+    m.cfg.obv_depth = r.read_i32();
+    m.cfg.obv_rounds = r.read_i32();
+    r.read_pod_vec(m.cfg.cat_cols);
+  }
+
   m.n_features = r.read_i32();
   m.out_dim = r.read_i32();
 
-  detail::read_dual_grid(r, m.grid_spec);
+  detail::read_dual_grid(r, m.grid_spec, ver);
   detail::read_spectral_anchor(r, m.anchor);
   detail::read_regime_forest(r, m.wave1_obv);
   detail::read_regime_forest(r, m.wave1_leaf);
-  detail::read_modulated_trunk(r, m.trunk);
-  detail::read_modulated_trunk(r, m.direct_trunk);
-  detail::read_dual_grid(r, m.refine_grid_spec);
-  detail::read_dual_grid(r, m.refine_lat_spec);
+  detail::read_modulated_trunk(r, m.trunk, ver);
+  detail::read_modulated_trunk(r, m.direct_trunk, ver);
+  detail::read_dual_grid(r, m.refine_grid_spec, ver);
+  detail::read_dual_grid(r, m.refine_lat_spec, ver);
 
   r.read_pod_vec(m.refine_raw_cols);
   m.refine_n_cols = r.read_i32();

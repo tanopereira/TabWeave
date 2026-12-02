@@ -1576,6 +1576,190 @@ void run_test12_wave5c_production() {
   }
 }
 
+// Test 13: Wave 6A Multi-Pillar HPO Options, Cooldown with n_rounds > 0, colsample_bynode & TWV2 Serialization
+void run_test13_wave6a_hpo_and_cooldown() {
+  std::printf("\n[Test 13] Wave 6A Multi-Pillar HPO Options & Cooldown Preservation...\n");
+
+  std::mt19937 rng(13001);
+  std::normal_distribution<double> norm(0.0, 1.0);
+  const int N_tr = 500, N_te = 160, D = 14;
+  std::vector<double> X_tr(static_cast<size_t>(N_tr) * D), y_tr(N_tr);
+  std::vector<double> X_te(static_cast<size_t>(N_te) * D), y_te(N_te);
+  auto gen = [&](int N, std::vector<double>& X, std::vector<double>& y) {
+    for (int i = 0; i < N; ++i) {
+      for (int j = 0; j < D; ++j) X[static_cast<size_t>(j) * N + i] = norm(rng);
+      double x0 = X[0 * N + i], x1 = X[1 * N + i], x2 = X[2 * N + i], x3 = X[3 * N + i];
+      y[i] = 2.0 * x0 * (x1 > 0.0 ? 1.0 : -1.0) + std::sin(1.8 * x2) + 0.7 * x3 * x3 + 0.15 * norm(rng);
+    }
+  };
+  gen(N_tr, X_tr, y_tr);
+  gen(N_te, X_te, y_te);
+
+  // Cooldown stays enabled even with explicit n_rounds > 0; obv_rounds=0 skips ObliviousTable; colsample_bynode + decoupled NNs
+  tabweave::ModelConfig cfg;
+  cfg.task = tabweave::TaskType::Regression;
+  cfg.stage = tabweave::AblationStage::Stage5_FullBlend;
+  cfg.seed = 13002;
+  cfg.n_rounds = 30;
+  cfg.lambda_l1 = 0.35;
+  cfg.min_split_t2 = 1.1;
+  cfg.colsample_bynode = 0.65;
+  cfg.nystrom_bw_mult = 1.25;
+  cfg.hidden_dim = 40;
+  cfg.direct_hidden_dim = 80;
+  cfg.k_pathways = 6;
+  cfg.nn_wd_mult = 0.75;
+  cfg.nn_dropout_mult = 0.80;
+  cfg.obv_rounds = 0;
+  cfg.n_threads = 1;
+
+  tabweave::TabWeaveModel m1;
+  m1.fit(X_tr.data(), y_tr.data(), N_tr, D, cfg);
+  Eigen::MatrixXd p1 = m1.predict(X_te.data(), N_te, D);
+
+  cfg.n_threads = 8;
+  tabweave::TabWeaveModel m8;
+  m8.fit(X_tr.data(), y_tr.data(), N_tr, D, cfg);
+  Eigen::MatrixXd p8 = m8.predict(X_te.data(), N_te, D);
+
+  std::vector<uint8_t> blob = m8.serialize();
+  tabweave::TabWeaveModel m_des = tabweave::TabWeaveModel::deserialize(blob.data(), blob.size());
+  Eigen::MatrixXd p_des = m_des.predict(X_te.data(), N_te, D);
+
+  double rmse = 0.0;
+  for (int i = 0; i < N_te; ++i) rmse += (y_te[i] - p8(i, 0)) * (y_te[i] - p8(i, 0));
+  rmse = std::sqrt(rmse / static_cast<double>(N_te));
+
+  double max_diff_thr = (p1 - p8).cwiseAbs().maxCoeff();
+  double max_diff_ser = (p8 - p_des).cwiseAbs().maxCoeff();
+
+  // Check C ABI tabweave_set_hpo_options produces exact same predictions as C++ ModelConfig
+  tabweave_handle ch = tabweave_create(0, 5, 1, 4, cfg.seed);
+  check_cond(tabweave_set_params(ch, -1, -1, cfg.n_rounds, -1.0, -1.0, -1.0, -1.0,
+                                 cfg.hidden_dim, -1.0, -1.0) == 0,
+             "Test13 tabweave_set_params");
+  check_cond(tabweave_set_hpo_options(ch, cfg.lambda_l1, cfg.min_split_t2, cfg.colsample_bynode,
+                                      cfg.nystrom_bw_mult, cfg.direct_hidden_dim, cfg.k_pathways,
+                                      cfg.nn_wd_mult, cfg.nn_dropout_mult, -1, cfg.obv_rounds) == 0,
+             "Test13 tabweave_set_hpo_options");
+  check_cond(tabweave_fit(ch, X_tr.data(), y_tr.data(), N_tr, D) == 0, "Test13 C ABI fit");
+  std::vector<double> pc(N_te);
+  check_cond(tabweave_predict(ch, X_te.data(), N_te, D, pc.data()) == 0, "Test13 C ABI predict");
+  double max_diff_c = 0.0;
+  for (int i = 0; i < N_te; ++i) max_diff_c = std::max(max_diff_c, std::abs(pc[i] - p8(i, 0)));
+  tabweave_destroy(ch);
+
+  std::printf("  Test13 -> w1_rnd=%d (>30 means cooldown ran), obv_rnd=%d, RMSE=%.4f, |t1-t8|=%.3e, |ser|=%.3e, |C|=%.3e\n",
+              m8.wave1_leaf_rounds, m8.wave1_obv_rounds, rmse, max_diff_thr, max_diff_ser, max_diff_c);
+  check_cond(m8.wave1_obv_rounds == 0, "obv_rounds=0 skips ObliviousTable cleanly");
+  check_cond(!m8.direct_trunk.active_model || m8.direct_trunk.H == 80, "Decoupled direct_hidden_dim=80 honored");
+  check_cond(rmse < 0.70, "Wave 6A HPO regression model achieves strong RMSE (<0.70)");
+  check_cond(max_diff_thr == 0.0, "Test13 HPO config is bitwise identical 1T vs 8T");
+  check_cond(max_diff_ser == 0.0, "Test13 TWV2 serialization round-trip is exact (0.0)");
+  check_cond(max_diff_c == 0.0, "Test13 C ABI HPO options match C++ ModelConfig (0.0)");
+}
+
+// Test 14: Wave 6B Explicit Nominal Categoricals, Learned Embeddings cat_E & Quantile-Normal DirectTabM
+void run_test14_wave6b_explicit_categoricals_and_qnorm() {
+  std::printf("\n[Test 14] Wave 6B Explicit Nominal Categoricals, NN Embeddings & QNorm DirectTabM...\n");
+
+  std::mt19937 rng(14001);
+  std::uniform_int_distribution<int> cat8(0, 7);
+  std::normal_distribution<double> norm(0.0, 1.0);
+  const int N_tr = 900, N_te = 200, D = 6;
+  std::vector<double> X_tr(static_cast<size_t>(N_tr) * D), y_tr(N_tr);
+  std::vector<double> X_te(static_cast<size_t>(N_te) * D), y_te(N_te);
+
+  // Arbitrarily permuted non-monotonic nominal target mapping for column 0 & column 1
+  const double lut0[8] = {2.4, -2.1, 1.7, -2.5, 2.2, -1.6, 1.9, -2.0};
+  const double lut1[6] = {-1.8, 2.2, -1.4, 2.0, -2.3, 1.5};
+  auto gen = [&](int N, std::vector<double>& X, std::vector<double>& y, bool with_unseen) {
+    for (int i = 0; i < N; ++i) {
+      int c0 = cat8(rng);
+      int c1 = (i % 6);
+      // Shuffled non-contiguous numeric IDs 100..107 to verify zero ordinal bleed
+      X[0 * N + i] = (with_unseen && i == N - 1) ? 999.0 : static_cast<double>(100 + c0);
+      X[1 * N + i] = static_cast<double>(c1);
+      X[2 * N + i] = norm(rng);
+      X[3 * N + i] = std::exp(0.8 * norm(rng)); // strongly right-skewed numeric
+      X[4 * N + i] = norm(rng);
+      X[5 * N + i] = norm(rng);
+      double sig = lut0[c0] + lut1[c1] * ((X[2 * N + i] > 0.0) ? 1.0 : -1.0) +
+                   0.8 * std::log1p(X[3 * N + i]) + 0.5 * X[4 * N + i] * X[5 * N + i];
+      y[i] = (with_unseen && i == N - 1) ? 0.0 : (sig + 0.25 * norm(rng));
+    }
+  };
+  gen(N_tr, X_tr, y_tr, false);
+  gen(N_te, X_te, y_te, true);
+
+  tabweave::ModelConfig cfg;
+  cfg.task = tabweave::TaskType::Regression;
+  cfg.stage = tabweave::AblationStage::Stage5_FullBlend;
+  cfg.seed = 14002;
+  cfg.cat_cols = {0, 1};
+  cfg.n_threads = 1;
+
+  tabweave::TabWeaveModel m1;
+  m1.fit(X_tr.data(), y_tr.data(), N_tr, D, cfg);
+  Eigen::MatrixXd p1 = m1.predict(X_te.data(), N_te, D);
+
+  cfg.n_threads = 8;
+  tabweave::TabWeaveModel m8;
+  m8.fit(X_tr.data(), y_tr.data(), N_tr, D, cfg);
+  Eigen::MatrixXd p8 = m8.predict(X_te.data(), N_te, D);
+
+  std::vector<uint8_t> blob = m8.serialize();
+  tabweave::TabWeaveModel m_des = tabweave::TabWeaveModel::deserialize(blob.data(), blob.size());
+  Eigen::MatrixXd p_des = m_des.predict(X_te.data(), N_te, D);
+
+  // Verify explicit nominal handling and NN categorical embeddings + DirectTabM qnorm
+  check_cond(m8.grid_spec.cols[0].is_categorical && m8.grid_spec.cols[1].is_categorical &&
+                 !m8.grid_spec.cols[2].is_categorical,
+             "DualFeatureGrid records explicit categorical mask cleanly");
+  check_cond(m8.trunk.cat_cols.size() == 2 && m8.trunk.d_cat_emb >= 4,
+             "ModulatedTrunk allocates learned categorical embeddings (cat_E)");
+  check_cond(static_cast<int>(m8.direct_trunk.qnorm_col_nbins.size()) == D &&
+                 m8.direct_trunk.qnorm_col_nbins[0] == 0 &&
+                 m8.direct_trunk.qnorm_col_nbins[2] == 0,
+             "DirectTabM disables qnorm by default to preserve linear numeric scales");
+  tabweave::EncodedGrid enc_tr = m8.grid_spec.encode(X_tr.data(), N_tr, D);
+  tabweave::TrunkConfig qcfg;
+  qcfg.use_qnorm = true;
+  auto qbundle = tabweave::ModulatedTrunk::InputBundle::build(m8.grid_spec, enc_tr, m8.anchor, qcfg, true);
+  check_cond(static_cast<int>(qbundle.qnorm_col_nbins.size()) == D &&
+                 qbundle.qnorm_col_nbins[0] == 0 &&
+                 qbundle.qnorm_col_nbins[1] == 0 &&
+                 qbundle.qnorm_col_nbins[2] > 0 &&
+                 qbundle.qnorm_inv_std(2) > 0.0,
+             "Opt-in quantile-normal encoding applies strictly to numeric continuous columns");
+
+  // Compute R2 on standard test rows [0 .. N_te - 2] and verify unseen row is finite
+  double sse = 0.0, sst = 0.0, ym = 0.0;
+  int n_eval = N_te - 1;
+  for (int i = 0; i < n_eval; ++i) ym += y_te[i];
+  ym /= static_cast<double>(n_eval);
+  for (int i = 0; i < n_eval; ++i) {
+    sse += (y_te[i] - p8(i, 0)) * (y_te[i] - p8(i, 0));
+    sst += (y_te[i] - ym) * (y_te[i] - ym);
+  }
+  double r2 = 1.0 - sse / std::max(1e-12, sst);
+  double max_diff_thr = (p1 - p8).cwiseAbs().maxCoeff();
+  double max_diff_ser = (p8 - p_des).cwiseAbs().maxCoeff();
+
+  // Check norm_inv_cdf accuracy
+  double q84 = tabweave::math::norm_inv_cdf(0.8413447460685429);
+  double q50 = tabweave::math::norm_inv_cdf(0.5);
+  check_cond(std::abs(q50) < 1e-12 && std::abs(q84 - 1.0) < 1e-8,
+             "norm_inv_cdf matches standard normal quantiles to < 1e-8");
+
+  std::printf("  Test14 -> d_cat_emb=%d, test_R2=%.4f, unseen_pred=%.3f, |t1-t8|=%.3e, |ser|=%.3e\n",
+              m8.trunk.d_cat_emb, r2, p8(N_te - 1, 0), max_diff_thr, max_diff_ser);
+  check_cond(std::isfinite(p8(N_te - 1, 0)), "Unseen test category predicts cleanly without NaN");
+  check_cond(r2 > 0.85, "Wave 6B achieves strong test R2 (>0.85) on non-monotonic nominal + continuous interaction");
+  check_cond(max_diff_thr == 0.0, "Test14 explicit categoricals + NN cat_E is bitwise identical 1T vs 8T");
+  check_cond(max_diff_ser == 0.0, "Test14 TWV2 serialization round-trip is exact (0.0)");
+}
+
 } // namespace
 
 int main() {
@@ -1592,6 +1776,8 @@ int main() {
   run_test10_wave4_direct_tabm_obv_and_multiclass();
   run_test11_wave5b_fitness_upgrades();
   run_test12_wave5c_production();
+  run_test13_wave6a_hpo_and_cooldown();
+  run_test14_wave6b_explicit_categoricals_and_qnorm();
   std::printf("=== ALL TESTS PASSED ===\n");
   return 0;
 }

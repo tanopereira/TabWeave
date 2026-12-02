@@ -41,6 +41,19 @@ struct ModelConfig {
   int min_child_cnt = -1;
   int enable_regime_gain = -1;
   double regime_alpha = -1.0;
+
+  // Wave 6A/6B multi-pillar HPO & categorical overrides
+  double lambda_l1 = -1.0;
+  double min_split_t2 = -1.0;
+  double colsample_bynode = -1.0;
+  double nystrom_bw_mult = -1.0;
+  int direct_hidden_dim = -1;
+  int k_pathways = -1;
+  double nn_wd_mult = -1.0;
+  double nn_dropout_mult = -1.0;
+  int obv_depth = -1;
+  int obv_rounds = -1;
+  std::vector<int> cat_cols;
 };
 
 class TabWeaveModel {
@@ -223,13 +236,17 @@ public:
 
     // 0. Shared Quantized Feature Grid (254 quantile bins + missingness bucket 255)
     auto t_g0 = Clock::now();
-    grid_spec.fit(X_train_col_major, n_train, d_cols, 254);
+    grid_spec.fit(X_train_col_major, n_train, d_cols, 254, 0,
+                  cfg.cat_cols.empty() ? nullptr : &cfg.cat_cols);
     EncodedGrid train_grid = grid_spec.encode(X_train_col_major, n_train, d_cols);
     auto t_g1 = Clock::now();
     double t_grid = elapsed_s(t_g0, t_g1);
 
     // 1. Step 1: Smooth Baseline (SmoothBase)
-    anchor.fit(grid_spec, train_grid, y_train, cfg.task, out_dim, cfg.seed, use_ts, w_ptr);
+    const double nys_bw = (std::isfinite(cfg.nystrom_bw_mult) && cfg.nystrom_bw_mult > 0.0)
+                              ? cfg.nystrom_bw_mult
+                              : 1.0;
+    anchor.fit(grid_spec, train_grid, y_train, cfg.task, out_dim, cfg.seed, use_ts, w_ptr, nys_bw);
     auto t_s1 = Clock::now();
     double t_anchor = elapsed_s(t_g1, t_s1);
     if (cfg.verbose >= 1) {
@@ -269,7 +286,9 @@ public:
     leaf_cfg.log_fn = cfg.log_fn;
     leaf_cfg.log_label = "SlopeTrees";
     leaf_cfg.use_ts_refinement = use_ts;
-    leaf_cfg.lambda_l1 = (d_cols >= 24) ? 0.20 : 0.0;
+    leaf_cfg.lambda_l1 = (std::isfinite(cfg.lambda_l1) && cfg.lambda_l1 >= 0.0)
+                             ? std::clamp(cfg.lambda_l1, 0.0, 20.0)
+                             : ((d_cols >= 24) ? 0.20 : 0.0);
     if (n_train >= 250000) {
       leaf_cfg.k_oob_folds = 3;
       leaf_cfg.n_rounds = 190;
@@ -344,7 +363,13 @@ public:
     leaf_cfg.lambda_slope = (n_train < 500) ? 14.0 : 9.0;
     leaf_cfg.min_child_hess = (n_train < 500) ? 4.0 : 3.0;
     leaf_cfg.colsample = (d_cols > 20) ? 0.75 : 0.90;
-    leaf_cfg.enable_cooldown = (cfg.n_rounds <= 0);
+    leaf_cfg.colsample_bynode = (std::isfinite(cfg.colsample_bynode) && cfg.colsample_bynode > 0.0)
+                                    ? std::clamp(cfg.colsample_bynode, 0.15, 1.0)
+                                    : ((d_cols >= 32) ? 0.80 : 1.0);
+    if (std::isfinite(cfg.min_split_t2) && cfg.min_split_t2 > 0.0) {
+      leaf_cfg.min_split_t2 = std::clamp(cfg.min_split_t2, 0.1, 10.0);
+    }
+    leaf_cfg.enable_cooldown = true;
     leaf_cfg.allow_dual_stream = true;
 
     if (cfg.max_depth > 0) leaf_cfg.max_depth = std::clamp(cfg.max_depth, 2, 12);
@@ -440,6 +465,7 @@ public:
     t_cfg.use_ts_refinement = use_ts;
     t_cfg.k_pathways = (n_train <= 30000) ? 8 : 4;
     t_cfg.use_film = true;
+    t_cfg.use_qnorm = false;
     t_cfg.log_label = "ResidualMLP";
     if (n_train >= 250000) {
       t_cfg.k_folds = 3;
@@ -488,6 +514,7 @@ public:
     Eigen::MatrixXd eta_prior = build_prior_eta_mat(n_train);
     TrunkConfig dt_cfg = t_cfg;
     dt_cfg.use_film = false;
+    dt_cfg.use_qnorm = false;
     dt_cfg.log_label = "DirectTabM";
     dt_cfg.max_ple_cols = (n_train >= 1000) ? 24 : 16;
     dt_cfg.ple_bins = (n_train >= 1000) ? 16 : 12;
@@ -557,8 +584,27 @@ public:
       dt_cfg.patience = 9;
       dt_cfg.lr = 9.0e-3;
     }
-    if (cfg.hidden_dim > 0) dt_cfg.hidden_dim = std::clamp(cfg.hidden_dim, 16, 256);
+    if (cfg.direct_hidden_dim > 0) {
+      dt_cfg.hidden_dim = std::clamp(cfg.direct_hidden_dim, 16, 256);
+    } else if (cfg.hidden_dim > 0) {
+      dt_cfg.hidden_dim = std::clamp(cfg.hidden_dim, 16, 256);
+    }
     if (has_user_trunk_lr) dt_cfg.lr = std::clamp(cfg.trunk_lr, 1e-5, 0.2);
+    if (cfg.k_pathways > 0) {
+      int kp = std::clamp(cfg.k_pathways, 2, SubTrunk::kMaxPathways);
+      dt_cfg.k_pathways = kp;
+      t_cfg.k_pathways = std::min(t_cfg.k_pathways, kp);
+    }
+    if (std::isfinite(cfg.nn_wd_mult) && cfg.nn_wd_mult > 0.0) {
+      double wm = std::clamp(cfg.nn_wd_mult, 0.05, 10.0);
+      t_cfg.wd_mult = wm;
+      dt_cfg.wd_mult = wm;
+    }
+    if (std::isfinite(cfg.nn_dropout_mult) && cfg.nn_dropout_mult >= 0.0) {
+      double dm = std::clamp(cfg.nn_dropout_mult, 0.0, 3.0);
+      t_cfg.dropout_mult = dm;
+      dt_cfg.dropout_mult = dm;
+    }
 
     double s2_raw_loss = math::compute_task_loss_from_eta(cfg.task, n_train, out_dim, w1_aligned_oob.data(), y_train, w_ptr);
     bool s2_saturated = false;
@@ -712,13 +758,21 @@ public:
         obv_cfg.learning_rate = 0.06;
         obv_cfg.patience = 12;
       }
-      if (cfg.n_rounds > 0) obv_cfg.n_rounds = std::min(obv_cfg.n_rounds, std::clamp(cfg.n_rounds, 10, 2000));
-      obv_cfg.lr_decay_floor = 0.35;
-      obv_cfg.fold_perm_seed = cfg.seed + 701;
-      obv_cfg.lambda_level = (n_train < 500) ? 5.0 : 3.0;
-      w2a = wave1_obv.fit(grid_spec, train_grid, y_train, anchor.train_loo_eta,
-                          nullptr, cfg.task, out_dim, obv_cfg, cfg.seed + 29, w_ptr);
-      wave1_obv_rounds = w2a.best_rounds;
+      if (cfg.obv_depth > 0) obv_cfg.max_depth = std::clamp(cfg.obv_depth, 2, 8);
+      if (cfg.obv_rounds == 0) {
+        wave1_obv_rounds = 0;
+        w2a.train_oob_eta = w1_aligned_oob;
+      } else {
+        if (cfg.obv_rounds > 0) {
+          obv_cfg.n_rounds = std::clamp(cfg.obv_rounds, 10, 400);
+        }
+        obv_cfg.lr_decay_floor = 0.35;
+        obv_cfg.fold_perm_seed = cfg.seed + 701;
+        obv_cfg.lambda_level = (n_train < 500) ? 5.0 : 3.0;
+        w2a = wave1_obv.fit(grid_spec, train_grid, y_train, anchor.train_loo_eta,
+                            nullptr, cfg.task, out_dim, obv_cfg, cfg.seed + 29, w_ptr);
+        wave1_obv_rounds = w2a.best_rounds;
+      }
 
       // Rank raw refinement features using combined Step 1 spectral + Step 2 tree-gain importance (F4)
       std::vector<double> comb_score(d_cols, 0.0);
@@ -1480,7 +1534,7 @@ private:
     double best_beta = base_beta;
     double best_cv_loss = base_loss;
 
-    const double prior_t_min = (N < 1500) ? 1.80 : ((N < 10000) ? 1.55 : 1.35);
+    const double prior_t_min = (N < 600) ? 2.15 : ((N < 2000) ? 1.80 : ((N < 10000) ? 1.55 : 1.35));
     const double min_rel_imp = std::max(1e-12, 1e-5 * std::abs(base_loss));
     auto try_prior_cand = [&](const double cand_w[6]) {
       Eigen::MatrixXd cand_ep = make_prefix_ep(cand_w);
@@ -1542,7 +1596,7 @@ private:
     }
 
     const double pen_grid[4] = {1.0, 4.0, 16.0, 64.0};
-    const double qp_t_min = (N < 2000) ? 1.65 : ((N < 10000) ? 1.45 : 1.28);
+    const double qp_t_min = (N < 600) ? 2.00 : ((N < 2000) ? 1.65 : ((N < 10000) ? 1.45 : 1.28));
     const double lo[8] = {
         (cfg.task == TaskType::Regression) ? -1.0 : ((cfg.task == TaskType::Binary) ? -2.0 : 0.0),
         0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.45};

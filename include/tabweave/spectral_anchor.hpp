@@ -375,7 +375,8 @@ public:
 
   void fit(const DualFeatureGrid& feature_grid, const EncodedGrid& grid,
            const double* y_train, TaskType task_type, int num_classes, int seed = 42,
-           bool use_ts_refinement = true, const double* sample_weight = nullptr) {
+           bool use_ts_refinement = true, const double* sample_weight = nullptr,
+           double nystrom_bw_mult = 1.0) {
     task = task_type;
     n_cols = grid.n_cols;
     n_miss_cols = grid.n_miss_cols;
@@ -496,7 +497,7 @@ public:
     screen_features_and_pairs(feature_grid, grid, y_work, seed);
 
     // 3. Construct adaptive basis specs (poly, multi-scale Nystrom, hinges, interactions)
-    build_basis_specs(feature_grid, grid, seed);
+    build_basis_specs(feature_grid, grid, seed, nystrom_bw_mult);
 
     // 4. Cache OOF TE once and stream standardization + OOF-gated Nystrom vs Lean Newton Solver (P10 + F6)
     Eigen::MatrixXf TE_cached;
@@ -672,9 +673,17 @@ private:
     }
 
     Eigen::MatrixXd corr_mat = (X_s.transpose() * Y_act) * inv_Ns;
+    auto is_nom_cat = [&](int j) -> bool {
+      return j >= 0 && j < static_cast<int>(feature_grid.cols.size()) &&
+             feature_grid.cols[j].is_categorical && feature_grid.cols[j].n_unique >= 3;
+    };
     std::vector<double> score_lin(n_cols, 0.0);
     double corr_floor = 1.5 * inv_Ns;
     for (int j = 0; j < n_cols; ++j) {
+      if (is_nom_cat(j)) {
+        score_lin[j] = 0.0;
+        continue;
+      }
       double s = 0.0;
       for (int ci = 0; ci < n_act; ++ci) {
         double r = corr_mat(j, ci);
@@ -713,55 +722,59 @@ private:
 #endif
     for (int j = 0; j < n_cols; ++j) {
       const double* xc = X_s.col(j).data();
-      double sum_phi[7] = {};
-      double G_raw[7][7] = {};
-      Eigen::MatrixXd rhs(7, n_act);
-      rhs.setZero();
+      if (is_nom_cat(j)) {
+        feat_spec_scores[j] = 0.0;
+      } else {
+        double sum_phi[7] = {};
+        double G_raw[7][7] = {};
+        Eigen::MatrixXd rhs(7, n_act);
+        rhs.setZero();
 
-      for (int i = 0; i < N_s; ++i) {
-        double x = xc[i];
-        double x2 = x * x - 1.0;
-        double x3 = x * (x * x - 3.0) * 0.25;
-        double p15 = 1.5 * x;
-        double p30 = 3.0 * x;
-        double phi[7] = {x, x2, x3, std::cos(p15), std::sin(p15), std::cos(p30), std::sin(p30)};
+        for (int i = 0; i < N_s; ++i) {
+          double x = xc[i];
+          double x2 = x * x - 1.0;
+          double x3 = x * (x * x - 3.0) * 0.25;
+          double p15 = 1.5 * x;
+          double p30 = 3.0 * x;
+          double phi[7] = {x, x2, x3, std::cos(p15), std::sin(p15), std::cos(p30), std::sin(p30)};
+          for (int a = 0; a < 7; ++a) {
+            sum_phi[a] += phi[a];
+            for (int b = a; b < 7; ++b) G_raw[a][b] += phi[a] * phi[b];
+          }
+          for (int ci = 0; ci < n_act; ++ci) {
+            double rv = R_s(i, ci);
+            for (int a = 0; a < 7; ++a) rhs(a, ci) += phi[a] * rv;
+          }
+        }
+
+        Eigen::Matrix<double, 7, 7> G_d;
         for (int a = 0; a < 7; ++a) {
-          sum_phi[a] += phi[a];
-          for (int b = a; b < 7; ++b) G_raw[a][b] += phi[a] * phi[b];
+          double ma = sum_phi[a] * inv_Ns;
+          for (int b = a; b < 7; ++b) {
+            double mb = sum_phi[b] * inv_Ns;
+            double cov = G_raw[a][b] - static_cast<double>(N_s) * ma * mb;
+            G_d(a, b) = cov;
+            G_d(b, a) = cov;
+          }
+          G_d(a, a) += reg_spec;
         }
-        for (int ci = 0; ci < n_act; ++ci) {
-          double rv = R_s(i, ci);
-          for (int a = 0; a < 7; ++a) rhs(a, ci) += phi[a] * rv;
+        Eigen::LLT<Eigen::Matrix<double, 7, 7>> llt(G_d);
+        if (llt.info() == Eigen::Success) {
+          double tr = 0.0;
+          for (int k = 0; k < 7; ++k) {
+            Eigen::Matrix<double, 7, 1> ek = Eigen::Matrix<double, 7, 1>::Zero();
+            ek(k) = 1.0;
+            tr += llt.solve(ek)(k);
+          }
+          double eff_df = std::max(0.0, 7.0 - reg_spec * tr);
+          double null_thr = 1.5 * eff_df * inv_Ns;
+          double r2_sum = 0.0;
+          for (int ci = 0; ci < n_act; ++ci) {
+            Eigen::Matrix<double, 7, 1> w = llt.solve(rhs.col(ci));
+            r2_sum += w.dot(rhs.col(ci)) * inv_Ns;
+          }
+          feat_spec_scores[j] = std::max(0.0, r2_sum / static_cast<double>(n_act) - null_thr);
         }
-      }
-
-      Eigen::Matrix<double, 7, 7> G_d;
-      for (int a = 0; a < 7; ++a) {
-        double ma = sum_phi[a] * inv_Ns;
-        for (int b = a; b < 7; ++b) {
-          double mb = sum_phi[b] * inv_Ns;
-          double cov = G_raw[a][b] - static_cast<double>(N_s) * ma * mb;
-          G_d(a, b) = cov;
-          G_d(b, a) = cov;
-        }
-        G_d(a, a) += reg_spec;
-      }
-      Eigen::LLT<Eigen::Matrix<double, 7, 7>> llt(G_d);
-      if (llt.info() == Eigen::Success) {
-        double tr = 0.0;
-        for (int k = 0; k < 7; ++k) {
-          Eigen::Matrix<double, 7, 1> ek = Eigen::Matrix<double, 7, 1>::Zero();
-          ek(k) = 1.0;
-          tr += llt.solve(ek)(k);
-        }
-        double eff_df = std::max(0.0, 7.0 - reg_spec * tr);
-        double null_thr = 1.5 * eff_df * inv_Ns;
-        double r2_sum = 0.0;
-        for (int ci = 0; ci < n_act; ++ci) {
-          Eigen::Matrix<double, 7, 1> w = llt.solve(rhs.col(ci));
-          r2_sum += w.dot(rhs.col(ci)) * inv_Ns;
-        }
-        feat_spec_scores[j] = std::max(0.0, r2_sum / static_cast<double>(n_act) - null_thr);
       }
 
       int nb_raw = std::max(1, feature_grid.cols[j].n_bins);
@@ -793,10 +806,13 @@ private:
       feat_bin_scores[j] = std::max(0.0, r2_bin - bin_null);
     }
 
-    int D_pair = std::min(n_cols, 64);
-    std::vector<int> pair_cand(n_cols);
-    std::iota(pair_cand.begin(), pair_cand.end(), 0);
-    if (n_cols > D_pair) {
+    std::vector<int> pair_cand;
+    pair_cand.reserve(n_cols);
+    for (int j = 0; j < n_cols; ++j) {
+      if (!is_nom_cat(j)) pair_cand.push_back(j);
+    }
+    int D_pair = std::min(static_cast<int>(pair_cand.size()), 64);
+    if (static_cast<int>(pair_cand.size()) > D_pair) {
       std::partial_sort(pair_cand.begin(), pair_cand.begin() + D_pair, pair_cand.end(),
                         [&](int a, int b) {
                           double sa = score_lin[a] + feat_spec_scores[a] + feat_bin_scores[a];
@@ -805,54 +821,56 @@ private:
                         });
     }
 
-    Eigen::MatrixXd X_pair(N_s, D_pair);
-    for (int u = 0; u < D_pair; ++u) X_pair.col(u) = X_s.col(pair_cand[u]);
+    std::vector<double> score_2d(n_cols, 0.0);
+    if (D_pair >= 2) {
+      Eigen::MatrixXd X_pair(N_s, D_pair);
+      for (int u = 0; u < D_pair; ++u) X_pair.col(u) = X_s.col(pair_cand[u]);
 
-    double n_pairs_tested = std::max(1.0, 0.5 * D_pair * (D_pair - 1));
-    double pair_floor = std::max(4.0, 2.2 * std::log(std::max(2.0, n_pairs_tested))) * inv_Ns;
-    Eigen::MatrixXd pair_r2 = Eigen::MatrixXd::Zero(D_pair, D_pair);
-    Eigen::MatrixXd XR(N_s, D_pair);
-    Eigen::MatrixXd Ex2_uv(D_pair, D_pair);
-    for (int u = 0; u < D_pair; ++u) {
-      for (int v = u + 1; v < D_pair; ++v) {
-        double ex2 = (X_pair.col(u).array() * X_pair.col(v).array()).square().mean();
-        Ex2_uv(u, v) = std::max(1.0, std::isfinite(ex2) ? ex2 : 1.0);
-      }
-    }
-    for (int ci = 0; ci < n_act; ++ci) {
-      XR.array() = X_pair.array().colwise() * R_s.col(ci).array();
-      Eigen::MatrixXd M = (X_pair.transpose() * XR) * inv_Ns;
+      double n_pairs_tested = std::max(1.0, 0.5 * D_pair * (D_pair - 1));
+      double pair_floor = std::max(4.0, 2.2 * std::log(std::max(2.0, n_pairs_tested))) * inv_Ns;
+      Eigen::MatrixXd pair_r2 = Eigen::MatrixXd::Zero(D_pair, D_pair);
+      Eigen::MatrixXd XR(N_s, D_pair);
+      Eigen::MatrixXd Ex2_uv(D_pair, D_pair);
       for (int u = 0; u < D_pair; ++u) {
         for (int v = u + 1; v < D_pair; ++v) {
-          double mv = M(u, v);
-          double r2_uv = (mv * mv) / Ex2_uv(u, v);
-          double pr = std::max(0.0, r2_uv - pair_floor) / static_cast<double>(n_act);
-          if (pr > 0.0) {
-            pair_r2(u, v) += pr;
-            pair_r2(v, u) += pr;
+          double ex2 = (X_pair.col(u).array() * X_pair.col(v).array()).square().mean();
+          Ex2_uv(u, v) = std::max(1.0, std::isfinite(ex2) ? ex2 : 1.0);
+        }
+      }
+      for (int ci = 0; ci < n_act; ++ci) {
+        XR.array() = X_pair.array().colwise() * R_s.col(ci).array();
+        Eigen::MatrixXd M = (X_pair.transpose() * XR) * inv_Ns;
+        for (int u = 0; u < D_pair; ++u) {
+          for (int v = u + 1; v < D_pair; ++v) {
+            double mv = M(u, v);
+            double r2_uv = (mv * mv) / Ex2_uv(u, v);
+            double pr = std::max(0.0, r2_uv - pair_floor) / static_cast<double>(n_act);
+            if (pr > 0.0) {
+              pair_r2(u, v) += pr;
+              pair_r2(v, u) += pr;
+            }
           }
         }
       }
-    }
 
-    std::vector<double> score_2d(n_cols, 0.0);
-    for (int u = 0; u < D_pair; ++u) {
-      score_2d[pair_cand[u]] = pair_r2.row(u).sum();
-      for (int v = u + 1; v < D_pair; ++v) {
-        double sc = pair_r2(u, v);
-        if (sc > 0.0) {
-          int d1 = std::min(pair_cand[u], pair_cand[v]);
-          int d2 = std::max(pair_cand[u], pair_cand[v]);
-          pairs.push_back(PairInteraction{d1, d2, sc});
+      for (int u = 0; u < D_pair; ++u) {
+        score_2d[pair_cand[u]] = pair_r2.row(u).sum();
+        for (int v = u + 1; v < D_pair; ++v) {
+          double sc = pair_r2(u, v);
+          if (sc > 0.0) {
+            int d1 = std::min(pair_cand[u], pair_cand[v]);
+            int d2 = std::max(pair_cand[u], pair_cand[v]);
+            pairs.push_back(PairInteraction{d1, d2, sc});
+          }
         }
       }
+      std::sort(pairs.begin(), pairs.end(), [](const PairInteraction& a, const PairInteraction& b) {
+        if (a.score != b.score) return a.score > b.score;
+        return (a.j1 != b.j1) ? (a.j1 < b.j1) : (a.j2 < b.j2);
+      });
+      int max_pairs = std::min({24, std::max(4, N / 25), static_cast<int>(pairs.size())});
+      pairs.resize(max_pairs);
     }
-    std::sort(pairs.begin(), pairs.end(), [](const PairInteraction& a, const PairInteraction& b) {
-      if (a.score != b.score) return a.score > b.score;
-      return (a.j1 != b.j1) ? (a.j1 < b.j1) : (a.j2 < b.j2);
-    });
-    int max_pairs = std::min({24, std::max(4, N / 25), static_cast<int>(pairs.size())});
-    pairs.resize(max_pairs);
 
     double max_tot = 0.0;
     for (int j = 0; j < n_cols; ++j) {
@@ -886,13 +904,18 @@ private:
       eb_gate.setOnes();
     }
 
-    int n_bw_cols = std::min(n_cols, 128);
-    std::vector<int> bw_order(n_cols);
-    std::iota(bw_order.begin(), bw_order.end(), 0);
-    std::partial_sort(bw_order.begin(), bw_order.begin() + n_bw_cols, bw_order.end(),
-                      [&](int a, int b) {
-                        return (feat_scores[a] != feat_scores[b]) ? (feat_scores[a] > feat_scores[b]) : (a < b);
-                      });
+    std::vector<int> bw_order;
+    bw_order.reserve(n_cols);
+    for (int j = 0; j < n_cols; ++j) {
+      if (!is_nom_cat(j)) bw_order.push_back(j);
+    }
+    int n_bw_cols = std::min(static_cast<int>(bw_order.size()), 128);
+    if (static_cast<int>(bw_order.size()) > n_bw_cols) {
+      std::partial_sort(bw_order.begin(), bw_order.begin() + n_bw_cols, bw_order.end(),
+                        [&](int a, int b) {
+                          return (feat_scores[a] != feat_scores[b]) ? (feat_scores[a] > feat_scores[b]) : (a < b);
+                        });
+    }
     int N_bw = std::min(N_s, 512);
     std::vector<double> dists;
     dists.reserve(1024);
@@ -1074,13 +1097,21 @@ private:
     return blk;
   }
 
-  void build_basis_specs(const DualFeatureGrid& feature_grid, const EncodedGrid& grid, int seed) {
+  void build_basis_specs(const DualFeatureGrid& feature_grid, const EncodedGrid& grid, int seed,
+                         double nystrom_bw_mult = 1.0) {
     int N = grid.n_rows;
     poly_cols.clear();
     nystrom_blocks.clear();
     n_kernel_cols = 0;
     use_f32_nystrom = (N >= 8000);
     hinges.clear();
+    const double bw_mult = (std::isfinite(nystrom_bw_mult) && nystrom_bw_mult > 0.0)
+                               ? std::clamp(nystrom_bw_mult, 0.25, 4.0)
+                               : 1.0;
+    auto is_nom_cat = [&](int j) -> bool {
+      return j >= 0 && j < static_cast<int>(feature_grid.cols.size()) &&
+             feature_grid.cols[j].is_categorical && feature_grid.cols[j].n_unique >= 3;
+    };
 
     std::vector<int> order(n_cols);
     std::iota(order.begin(), order.end(), 0);
@@ -1090,25 +1121,24 @@ private:
     });
 
     int max_poly = std::min({n_cols, 12, std::max(1, N / 35)});
-    for (int u = 0; u < max_poly; ++u) {
+    for (int u = 0; u < n_cols && static_cast<int>(poly_cols.size()) < max_poly; ++u) {
       int j = order[u];
-      if (!feature_grid.cols[j].is_constant) poly_cols.push_back(j);
+      if (!feature_grid.cols[j].is_constant && !is_nom_cat(j)) poly_cols.push_back(j);
     }
     n_poly = static_cast<int>(poly_cols.size());
 
-    // Multi-scale Nystrom blocks over up to 128 active columns + top-6 continuous subspace (F6)
+    // Multi-scale Nystrom blocks over up to 128 active non-categorical columns + top-6 continuous subspace (F6)
     std::vector<int> kern_cols;
     int max_kern_cols = std::min(n_cols, 128);
-    for (int u = 0; u < max_kern_cols; ++u) {
+    for (int u = 0; u < n_cols && static_cast<int>(kern_cols.size()) < max_kern_cols; ++u) {
       int j = order[u];
-      if (!feature_grid.cols[j].is_constant) kern_cols.push_back(j);
+      if (!feature_grid.cols[j].is_constant && !is_nom_cat(j)) kern_cols.push_back(j);
     }
-    if (kern_cols.empty() && n_cols > 0) kern_cols.push_back(0);
 
     std::vector<int> sub_cols;
     for (int u = 0; u < n_cols && static_cast<int>(sub_cols.size()) < 6; ++u) {
       int j = order[u];
-      if (!feature_grid.cols[j].is_constant && feature_grid.cols[j].n_bins > 2) {
+      if (!feature_grid.cols[j].is_constant && !is_nom_cat(j) && feature_grid.cols[j].n_bins > 2) {
         sub_cols.push_back(j);
       }
     }
@@ -1135,14 +1165,14 @@ private:
 
     if (!kern_cols.empty() && N >= 2) {
       if (m_mat > 0) {
-        auto blk = build_nystrom_block(grid, kern_cols, 0.8 * sigma_bw, 0, m_mat);
+        auto blk = build_nystrom_block(grid, kern_cols, 0.8 * sigma_bw * bw_mult, 0, m_mat);
         if (blk.n_cols_out() > 0) {
           n_kernel_cols += blk.n_cols_out();
           nystrom_blocks.push_back(std::move(blk));
         }
       }
       if (m_rbf > 0) {
-        auto blk = build_nystrom_block(grid, kern_cols, 1.5 * sigma_bw, 1, m_rbf);
+        auto blk = build_nystrom_block(grid, kern_cols, 1.5 * sigma_bw * bw_mult, 1, m_rbf);
         if (blk.n_cols_out() > 0) {
           n_kernel_cols += blk.n_cols_out();
           nystrom_blocks.push_back(std::move(blk));
@@ -1182,7 +1212,7 @@ private:
           std::nth_element(d_sub_v.begin(), d_sub_v.begin() + d_sub_v.size() / 2, d_sub_v.end());
           sigma_sub = std::clamp(d_sub_v[d_sub_v.size() / 2], 0.35, 20.0);
         }
-        auto blk = build_nystrom_block(grid, sub_cols, 0.55 * sigma_sub, 0, m_sub);
+        auto blk = build_nystrom_block(grid, sub_cols, 0.55 * sigma_sub * bw_mult, 0, m_sub);
         if (blk.n_cols_out() > 0) {
           n_kernel_cols += blk.n_cols_out();
           nystrom_blocks.push_back(std::move(blk));
@@ -1196,13 +1226,17 @@ private:
     std::vector<double> hw(top_h_cols, 0.0);
     for (int u = 0; u < top_h_cols; ++u) {
       int j = order[u];
+      if (is_nom_cat(j)) {
+        hw[u] = 0.0;
+        continue;
+      }
       hw[u] = feat_bin_scores[j] + feat_spec_scores[j] + 1e-4;
       sum_hs += hw[u];
     }
     for (int u = 0; u < top_h_cols; ++u) {
       int j = order[u];
       const auto& cs = feature_grid.cols[j];
-      if (cs.is_constant || cs.n_bins < 3) continue;
+      if (cs.is_constant || is_nom_cat(j) || cs.n_bins < 3) continue;
       int alloc = std::max(1, static_cast<int>(std::round(hinge_budget * (hw[u] / std::max(1e-12, sum_hs)))));
       alloc = std::min(alloc, std::min(6, cs.n_bins - 1));
       for (int k = 1; k <= alloc; ++k) {
@@ -2552,6 +2586,10 @@ private:
     std::vector<int> cont_cols;
     std::vector<int> bin_cols;
     for (int j = 0; j < n_cols; ++j) {
+      if (feature_grid && j < static_cast<int>(feature_grid->cols.size()) &&
+          feature_grid->cols[j].is_categorical && feature_grid->cols[j].n_unique >= 3) {
+        continue;
+      }
       if (is_bin_col(j)) bin_cols.push_back(j);
       else cont_cols.push_back(j);
     }

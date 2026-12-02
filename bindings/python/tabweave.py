@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import ctypes
+import inspect
 import math
 import os
 import pickle
@@ -30,6 +31,26 @@ try:
 except ImportError:
     np = None  # type: ignore
     _HAS_NUMPY = False
+
+try:
+    from sklearn.base import (  # type: ignore
+        BaseEstimator as _SkBaseEstimator,
+        ClassifierMixin as _SkClassifierMixin,
+        RegressorMixin as _SkRegressorMixin,
+    )
+
+    _HAS_SKLEARN = True
+except ImportError:
+    class _SkBaseEstimator:  # type: ignore
+        pass
+
+    class _SkRegressorMixin:  # type: ignore
+        pass
+
+    class _SkClassifierMixin:  # type: ignore
+        pass
+
+    _HAS_SKLEARN = False
 
 
 def _find_library() -> str:
@@ -98,6 +119,28 @@ class _TabWeaveLib:
             ctypes.c_double,
         ]
         self.lib.tabweave_set_tree_options.restype = ctypes.c_int
+
+        self.lib.tabweave_set_hpo_options.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_double,
+            ctypes.c_double,
+            ctypes.c_double,
+            ctypes.c_double,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_double,
+            ctypes.c_double,
+            ctypes.c_int,
+            ctypes.c_int,
+        ]
+        self.lib.tabweave_set_hpo_options.restype = ctypes.c_int
+
+        self.lib.tabweave_set_categorical_cols.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.c_int,
+        ]
+        self.lib.tabweave_set_categorical_cols.restype = ctypes.c_int
 
         self.lib.tabweave_set_metric.argtypes = [ctypes.c_void_p, ctypes.c_int]
         self.lib.tabweave_set_metric.restype = ctypes.c_int
@@ -279,7 +322,30 @@ def _to_double_vec(y) -> Tuple[ctypes.Array, int, Optional[object]]:
     return buf, len(vals), buf
 
 
-class _BaseTabWeave:
+def _is_missing_scalar(v: Any) -> bool:
+    if v is None:
+        return True
+    if isinstance(v, float):
+        return not math.isfinite(v)
+    try:
+        if _HAS_NUMPY and isinstance(v, np.floating):
+            return not math.isfinite(float(v))
+    except Exception:
+        pass
+    if v.__class__.__name__ == "NAType":
+        return True
+    try:
+        fv = float(v)
+        return not math.isfinite(fv)
+    except (TypeError, ValueError):
+        return False
+
+
+def _is_pandas_df(X: Any) -> bool:
+    return hasattr(X, "dtypes") and hasattr(X, "columns") and hasattr(X, "__getitem__")
+
+
+class _BaseTabWeave(_SkBaseEstimator):
     def __init__(
         self,
         task_type: int,
@@ -288,27 +354,250 @@ class _BaseTabWeave:
         seed: int = 42,
         use_ts_refinement: bool = True,
         verbose: int = 0,
+        max_depth: int = -1,
+        max_leaves: int = -1,
+        n_rounds: int = -1,
+        tree_lr: float = -1.0,
+        lambda_level: float = -1.0,
+        subsample: float = -1.0,
+        colsample: float = -1.0,
+        hidden_dim: int = -1,
+        trunk_lr: float = -1.0,
+        weight_decay: float = -1.0,
         min_child_cnt: int = -1,
         enable_regime_gain: int = -1,
         regime_alpha: float = -1.0,
+        lambda_l1: float = -1.0,
+        min_split_t2: float = -1.0,
+        colsample_bynode: float = -1.0,
+        nystrom_bw_mult: float = -1.0,
+        direct_hidden_dim: int = -1,
+        k_pathways: int = -1,
+        nn_wd_mult: float = -1.0,
+        nn_dropout_mult: float = -1.0,
+        obv_depth: int = -1,
+        obv_rounds: int = -1,
+        categorical_features: Optional[Any] = None,
     ) -> None:
         self.task_type = int(task_type)
-        self.stage = int(stage)
-        self.n_threads = int(n_threads)
-        self.seed = int(seed)
-        self.use_ts_refinement = bool(use_ts_refinement)
-        self.verbose = int(verbose)
-        self.min_child_cnt = int(min_child_cnt)
-        self.enable_regime_gain = int(enable_regime_gain)
-        self.regime_alpha = float(regime_alpha)
+        self.stage = stage
+        self.n_threads = n_threads
+        self.seed = seed
+        self.use_ts_refinement = use_ts_refinement
+        self.verbose = verbose
+        self.max_depth = max_depth
+        self.max_leaves = max_leaves
+        self.n_rounds = n_rounds
+        self.tree_lr = tree_lr
+        self.lambda_level = lambda_level
+        self.subsample = subsample
+        self.colsample = colsample
+        self.hidden_dim = hidden_dim
+        self.trunk_lr = trunk_lr
+        self.weight_decay = weight_decay
+        self.min_child_cnt = min_child_cnt
+        self.enable_regime_gain = enable_regime_gain
+        self.regime_alpha = regime_alpha
+        self.lambda_l1 = lambda_l1
+        self.min_split_t2 = min_split_t2
+        self.colsample_bynode = colsample_bynode
+        self.nystrom_bw_mult = nystrom_bw_mult
+        self.direct_hidden_dim = direct_hidden_dim
+        self.k_pathways = k_pathways
+        self.nn_wd_mult = nn_wd_mult
+        self.nn_dropout_mult = nn_dropout_mult
+        self.obv_depth = obv_depth
+        self.obv_rounds = obv_rounds
+        self.categorical_features = categorical_features
         self._lib = _get_lib().lib
         self._handle: Optional[int] = None
         self.n_features_: int = 0
+        self.n_features_in_: int = 0
         self.out_dim_: int = 1
         self.temp_scale_: float = 1.0
         self.feature_importances_: Any = []
         self.oof_predictions_: Any = None
         self.blend_weights_: Dict[str, float] = {}
+        self.feature_names_: Optional[List[str]] = None
+        self.cat_col_indices_: List[int] = []
+        self.cat_categories_: Dict[int, Dict[Any, int]] = {}
+
+    @classmethod
+    def _get_param_names(cls) -> List[str]:
+        init_sig = inspect.signature(cls.__init__)
+        params = [
+            p.name
+            for p in init_sig.parameters.values()
+            if p.name != "self" and p.kind != inspect.Parameter.VAR_KEYWORD
+        ]
+        return sorted(params)
+
+    def get_params(self, deep: bool = True) -> Dict[str, Any]:
+        del deep
+        return {name: getattr(self, name) for name in self._get_param_names()}
+
+    def set_params(self, **params: Any):
+        valid = set(self._get_param_names())
+        for k, v in params.items():
+            if k not in valid:
+                raise ValueError(
+                    f"Invalid parameter {k!r} for estimator {self.__class__.__name__}."
+                )
+            setattr(self, k, v)
+        return self
+
+    def _prepare_X(
+        self, X: Any, fit: bool
+    ) -> Tuple[ctypes.Array, int, int, Optional[object]]:
+        if _is_pandas_df(X):
+            cols = [str(c) for c in X.columns]
+            if fit:
+                if len(set(cols)) != len(cols):
+                    raise ValueError("DataFrame contains duplicate column names")
+                self.feature_names_ = cols
+            else:
+                if self.feature_names_ is not None:
+                    missing = [c for c in self.feature_names_ if c not in cols]
+                    if missing:
+                        raise ValueError(f"X is missing required columns: {missing}")
+                    X = X[self.feature_names_]
+                    cols = self.feature_names_
+
+            n_rows = int(len(X))
+            n_cols = len(cols)
+            if n_rows <= 0 or n_cols <= 0:
+                raise ValueError("X must have positive rows and columns")
+
+            dtypes = X.dtypes
+            if fit:
+                self.cat_categories_ = {}
+                if self.categorical_features is None:
+                    cat_idx = []
+                    for j in range(n_cols):
+                        dt_name = str(dtypes.iloc[j]).lower()
+                        if (
+                            dt_name == "category"
+                            or dt_name == "object"
+                            or dt_name.startswith("string")
+                            or dt_name.startswith("str")
+                        ):
+                            cat_idx.append(j)
+                else:
+                    cat_idx = self._resolve_cat_indices(
+                        self.categorical_features, cols, n_cols
+                    )
+                self.cat_col_indices_ = cat_idx
+
+            if _HAS_NUMPY:
+                arr = np.empty((n_rows, n_cols), dtype=np.float64, order="F")
+                for j in range(n_cols):
+                    col_ser = X.iloc[:, j]
+                    if fit and j in self.cat_col_indices_:
+                        if hasattr(col_ser, "cat"):
+                            cats = list(col_ser.cat.categories)
+                        else:
+                            raw_vals = [
+                                v for v in col_ser.tolist() if not _is_missing_scalar(v)
+                            ]
+                            seen = {}
+                            for v in raw_vals:
+                                if v not in seen:
+                                    seen[v] = True
+                            cats = sorted(seen.keys(), key=lambda z: (str(type(z).__name__), str(z)))
+                        mapping = {v: i for i, v in enumerate(cats)}
+                        self.cat_categories_[j] = mapping
+                        dst = arr[:, j]
+                        for i, v in enumerate(col_ser.tolist()):
+                            if _is_missing_scalar(v):
+                                dst[i] = math.nan
+                            else:
+                                idx = mapping.get(v)
+                                dst[i] = float(idx) if idx is not None else math.nan
+                    elif j in self.cat_categories_:
+                        mapping = self.cat_categories_[j]
+                        dst = arr[:, j]
+                        for i, v in enumerate(col_ser.tolist()):
+                            if _is_missing_scalar(v):
+                                dst[i] = math.nan
+                            else:
+                                idx = mapping.get(v)
+                                dst[i] = float(idx) if idx is not None else math.nan
+                    else:
+                        dt_name = str(dtypes.iloc[j]).lower()
+                        if dt_name == "bool":
+                            dst = arr[:, j]
+                            for i, v in enumerate(col_ser.tolist()):
+                                dst[i] = math.nan if _is_missing_scalar(v) else (1.0 if bool(v) else 0.0)
+                        else:
+                            vals = np.asarray(col_ser.to_numpy(dtype=np.float64, na_value=np.nan), dtype=np.float64)
+                            arr[:, j] = vals
+                ptr = arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+                return ptr, n_rows, n_cols, arr
+
+            buf = (ctypes.c_double * (n_rows * n_cols))()
+            for j in range(n_cols):
+                col_vals = X.iloc[:, j].tolist()
+                offset = j * n_rows
+                if fit and j in self.cat_col_indices_:
+                    seen_vals = [v for v in col_vals if not _is_missing_scalar(v)]
+                    uniq = sorted(set(seen_vals), key=lambda z: (str(type(z).__name__), str(z)))
+                    mapping = {v: i for i, v in enumerate(uniq)}
+                    self.cat_categories_[j] = mapping
+                    for i, v in enumerate(col_vals):
+                        buf[offset + i] = math.nan if _is_missing_scalar(v) else float(mapping.get(v, math.nan))
+                elif j in self.cat_categories_:
+                    mapping = self.cat_categories_[j]
+                    for i, v in enumerate(col_vals):
+                        buf[offset + i] = math.nan if _is_missing_scalar(v) else float(mapping.get(v, math.nan))
+                else:
+                    for i, v in enumerate(col_vals):
+                        buf[offset + i] = math.nan if _is_missing_scalar(v) else float(v)
+            return buf, n_rows, n_cols, buf
+
+        ptr, n_rows, n_cols, keep = _to_col_major_buffer(X)
+        if fit:
+            self.feature_names_ = None
+            self.cat_categories_ = {}
+            self.cat_col_indices_ = (
+                self._resolve_cat_indices(self.categorical_features, None, n_cols)
+                if self.categorical_features is not None
+                else []
+            )
+        return ptr, n_rows, n_cols, keep
+
+    @staticmethod
+    def _resolve_cat_indices(
+        spec: Any, feature_names: Optional[List[str]], n_cols: int
+    ) -> List[int]:
+        if spec is None:
+            return []
+        seq = list(spec)
+        if not seq:
+            return []
+        if all(isinstance(x, bool) for x in seq):
+            if len(seq) != n_cols:
+                raise ValueError(
+                    f"Boolean categorical_features length ({len(seq)}) != n_cols ({n_cols})"
+                )
+            return [i for i, flag in enumerate(seq) if flag]
+        out: List[int] = []
+        for item in seq:
+            if isinstance(item, str):
+                if feature_names is None:
+                    raise ValueError(
+                        "String categorical_features requires DataFrame column names"
+                    )
+                if item not in feature_names:
+                    raise ValueError(f"Unknown categorical feature name: {item!r}")
+                out.append(feature_names.index(item))
+            else:
+                idx = int(item)
+                if idx < 0 or idx >= n_cols:
+                    raise ValueError(
+                        f"Categorical feature index {idx} out of [0, {n_cols - 1}]"
+                    )
+                out.append(idx)
+        return sorted(set(out))
 
     def __del__(self) -> None:
         self.close()
@@ -401,7 +690,7 @@ class _BaseTabWeave:
 
     def _fit_core(self, X, y, num_classes: int, sample_weight=None) -> None:
         self.close()
-        x_ptr, n_rows, n_cols, _x_keep = _to_col_major_buffer(X)
+        x_ptr, n_rows, n_cols, _x_keep = self._prepare_X(X, fit=True)
         y_ptr, n_y, _y_keep = _to_double_vec(y)
         if n_y != n_rows:
             raise ValueError(f"y length ({n_y}) != X rows ({n_rows})")
@@ -413,18 +702,54 @@ class _BaseTabWeave:
                 raise ValueError(f"sample_weight length ({n_w}) != X rows ({n_rows})")
 
         handle = self._lib.tabweave_create(
-            self.task_type, self.stage, num_classes, self.n_threads, self.seed
+            int(self.task_type),
+            int(self.stage),
+            int(num_classes),
+            int(self.n_threads),
+            int(self.seed),
         )
         if not handle:
             raise RuntimeError("tabweave_create failed")
         try:
+            self._lib.tabweave_set_params(
+                handle,
+                int(self.max_depth),
+                int(self.max_leaves),
+                int(self.n_rounds),
+                float(self.tree_lr),
+                float(self.lambda_level),
+                float(self.subsample),
+                float(self.colsample),
+                int(self.hidden_dim),
+                float(self.trunk_lr),
+                float(self.weight_decay),
+            )
             self._lib.tabweave_set_metric(
                 handle, 1 if (self.use_ts_refinement and self.task_type != 0) else 0
             )
-            self._lib.tabweave_set_verbose(handle, self.verbose, None)
+            self._lib.tabweave_set_verbose(handle, int(self.verbose), None)
             self._lib.tabweave_set_tree_options(
-                handle, self.min_child_cnt, self.enable_regime_gain, self.regime_alpha
+                handle,
+                int(self.min_child_cnt),
+                int(self.enable_regime_gain),
+                float(self.regime_alpha),
             )
+            self._lib.tabweave_set_hpo_options(
+                handle,
+                float(self.lambda_l1),
+                float(self.min_split_t2),
+                float(self.colsample_bynode),
+                float(self.nystrom_bw_mult),
+                int(self.direct_hidden_dim),
+                int(self.k_pathways),
+                float(self.nn_wd_mult),
+                float(self.nn_dropout_mult),
+                int(self.obv_depth),
+                int(self.obv_rounds),
+            )
+            if self.cat_col_indices_:
+                cc_arr = (ctypes.c_int * len(self.cat_col_indices_))(*self.cat_col_indices_)
+                self._lib.tabweave_set_categorical_cols(handle, cc_arr, len(self.cat_col_indices_))
             if w_ptr is not None:
                 rc = self._lib.tabweave_fit_weighted(
                     handle, x_ptr, y_ptr, w_ptr, n_rows, n_cols
@@ -440,6 +765,7 @@ class _BaseTabWeave:
             raise
         self._handle = handle
         self.n_features_ = n_cols
+        self.n_features_in_ = n_cols
         self.out_dim_ = int(self._lib.tabweave_out_dim(handle))
         self.temp_scale_ = float(self._lib.tabweave_temp_scale(handle))
 
@@ -499,7 +825,7 @@ class _BaseTabWeave:
     def _predict_raw(self, X):
         if not self._handle:
             raise RuntimeError("Model is not fitted yet")
-        x_ptr, n_rows, n_cols, _x_keep = _to_col_major_buffer(X)
+        x_ptr, n_rows, n_cols, _x_keep = self._prepare_X(X, fit=False)
         if n_cols != self.n_features_:
             raise ValueError(f"Expected {self.n_features_} features, got {n_cols}")
         if _HAS_NUMPY:
@@ -529,7 +855,7 @@ class _BaseTabWeave:
     def _predict_with_uncertainty_raw(self, X):
         if not self._handle:
             raise RuntimeError("Model is not fitted yet")
-        x_ptr, n_rows, n_cols, _x_keep = _to_col_major_buffer(X)
+        x_ptr, n_rows, n_cols, _x_keep = self._prepare_X(X, fit=False)
         if n_cols != self.n_features_:
             raise ValueError(f"Expected {self.n_features_} features, got {n_cols}")
         if _HAS_NUMPY:
@@ -570,16 +896,39 @@ class _BaseTabWeave:
         return preds, tstd_l, nstd_l
 
 
-class TabWeaveRegressor(_BaseTabWeave):
+class TabWeaveRegressor(_SkRegressorMixin, _BaseTabWeave):
+    _estimator_type = "regressor"
+
     def __init__(
         self,
         stage: int = 5,
         n_threads: int = 4,
         seed: int = 42,
         verbose: int = 0,
+        max_depth: int = -1,
+        max_leaves: int = -1,
+        n_rounds: int = -1,
+        tree_lr: float = -1.0,
+        lambda_level: float = -1.0,
+        subsample: float = -1.0,
+        colsample: float = -1.0,
+        hidden_dim: int = -1,
+        trunk_lr: float = -1.0,
+        weight_decay: float = -1.0,
         min_child_cnt: int = -1,
         enable_regime_gain: int = -1,
         regime_alpha: float = -1.0,
+        lambda_l1: float = -1.0,
+        min_split_t2: float = -1.0,
+        colsample_bynode: float = -1.0,
+        nystrom_bw_mult: float = -1.0,
+        direct_hidden_dim: int = -1,
+        k_pathways: int = -1,
+        nn_wd_mult: float = -1.0,
+        nn_dropout_mult: float = -1.0,
+        obv_depth: int = -1,
+        obv_rounds: int = -1,
+        categorical_features: Optional[Any] = None,
     ) -> None:
         super().__init__(
             task_type=0,
@@ -588,9 +937,30 @@ class TabWeaveRegressor(_BaseTabWeave):
             seed=seed,
             use_ts_refinement=False,
             verbose=verbose,
+            max_depth=max_depth,
+            max_leaves=max_leaves,
+            n_rounds=n_rounds,
+            tree_lr=tree_lr,
+            lambda_level=lambda_level,
+            subsample=subsample,
+            colsample=colsample,
+            hidden_dim=hidden_dim,
+            trunk_lr=trunk_lr,
+            weight_decay=weight_decay,
             min_child_cnt=min_child_cnt,
             enable_regime_gain=enable_regime_gain,
             regime_alpha=regime_alpha,
+            lambda_l1=lambda_l1,
+            min_split_t2=min_split_t2,
+            colsample_bynode=colsample_bynode,
+            nystrom_bw_mult=nystrom_bw_mult,
+            direct_hidden_dim=direct_hidden_dim,
+            k_pathways=k_pathways,
+            nn_wd_mult=nn_wd_mult,
+            nn_dropout_mult=nn_dropout_mult,
+            obv_depth=obv_depth,
+            obv_rounds=obv_rounds,
+            categorical_features=categorical_features,
         )
 
     def fit(self, X, y, sample_weight=None) -> "TabWeaveRegressor":
@@ -603,8 +973,28 @@ class TabWeaveRegressor(_BaseTabWeave):
     def predict_with_uncertainty(self, X):
         return self._predict_with_uncertainty_raw(X)
 
+    def score(self, X, y, sample_weight=None) -> float:
+        preds = self.predict(X)
+        yt = list(y)
+        pt = list(preds)
+        n = len(yt)
+        if n == 0:
+            return 0.0
+        wt = [float(w) for w in sample_weight] if sample_weight is not None else [1.0] * n
+        w_sum = sum(wt)
+        if w_sum <= 0.0:
+            return 0.0
+        y_mean = sum(w * float(yi) for w, yi in zip(wt, yt)) / w_sum
+        ss_res = sum(w * (float(yi) - float(pi)) ** 2 for w, yi, pi in zip(wt, yt, pt))
+        ss_tot = sum(w * (float(yi) - y_mean) ** 2 for w, yi in zip(wt, yt))
+        if ss_tot <= 1e-18:
+            return 0.0
+        return 1.0 - ss_res / ss_tot
 
-class TabWeaveClassifier(_BaseTabWeave):
+
+class TabWeaveClassifier(_SkClassifierMixin, _BaseTabWeave):
+    _estimator_type = "classifier"
+
     def __init__(
         self,
         stage: int = 5,
@@ -612,9 +1002,30 @@ class TabWeaveClassifier(_BaseTabWeave):
         seed: int = 42,
         use_ts_refinement: bool = True,
         verbose: int = 0,
+        max_depth: int = -1,
+        max_leaves: int = -1,
+        n_rounds: int = -1,
+        tree_lr: float = -1.0,
+        lambda_level: float = -1.0,
+        subsample: float = -1.0,
+        colsample: float = -1.0,
+        hidden_dim: int = -1,
+        trunk_lr: float = -1.0,
+        weight_decay: float = -1.0,
         min_child_cnt: int = -1,
         enable_regime_gain: int = -1,
         regime_alpha: float = -1.0,
+        lambda_l1: float = -1.0,
+        min_split_t2: float = -1.0,
+        colsample_bynode: float = -1.0,
+        nystrom_bw_mult: float = -1.0,
+        direct_hidden_dim: int = -1,
+        k_pathways: int = -1,
+        nn_wd_mult: float = -1.0,
+        nn_dropout_mult: float = -1.0,
+        obv_depth: int = -1,
+        obv_rounds: int = -1,
+        categorical_features: Optional[Any] = None,
     ) -> None:
         super().__init__(
             task_type=1,
@@ -623,9 +1034,30 @@ class TabWeaveClassifier(_BaseTabWeave):
             seed=seed,
             use_ts_refinement=use_ts_refinement,
             verbose=verbose,
+            max_depth=max_depth,
+            max_leaves=max_leaves,
+            n_rounds=n_rounds,
+            tree_lr=tree_lr,
+            lambda_level=lambda_level,
+            subsample=subsample,
+            colsample=colsample,
+            hidden_dim=hidden_dim,
+            trunk_lr=trunk_lr,
+            weight_decay=weight_decay,
             min_child_cnt=min_child_cnt,
             enable_regime_gain=enable_regime_gain,
             regime_alpha=regime_alpha,
+            lambda_l1=lambda_l1,
+            min_split_t2=min_split_t2,
+            colsample_bynode=colsample_bynode,
+            nystrom_bw_mult=nystrom_bw_mult,
+            direct_hidden_dim=direct_hidden_dim,
+            k_pathways=k_pathways,
+            nn_wd_mult=nn_wd_mult,
+            nn_dropout_mult=nn_dropout_mult,
+            obv_depth=obv_depth,
+            obv_rounds=obv_rounds,
+            categorical_features=categorical_features,
         )
         self.classes_: List[Any] = []
 
@@ -680,6 +1112,57 @@ class TabWeaveClassifier(_BaseTabWeave):
             idx = np.argmax(probs, axis=1)
             return np.asarray([self.classes_[int(i)] for i in idx])
         return [self.classes_[max(range(len(r)), key=lambda c: r[c])] for r in probs]
+
+    def score(self, X, y, sample_weight=None) -> float:
+        preds = list(self.predict(X))
+        yt = list(y)
+        n = len(yt)
+        if n == 0:
+            return 0.0
+        wt = [float(w) for w in sample_weight] if sample_weight is not None else [1.0] * n
+        w_sum = sum(wt)
+        if w_sum <= 0.0:
+            return 0.0
+        return sum(w for w, a, b in zip(wt, yt, preds) if a == b) / w_sum
+
+
+def tabweave_mbo_search_space() -> Dict[str, Dict[str, Any]]:
+    """Compact 10D continuous/log search space aligned with R tabweave_mbo."""
+    return {
+        "tree_lr": {"type": "float", "lower": 0.02, "upper": 0.14, "log": True},
+        "max_depth": {"type": "int", "lower": 4, "upper": 10},
+        "max_leaves": {"type": "int", "lower": 16, "upper": 128},
+        "lambda_level": {"type": "float", "lower": 0.5, "upper": 12.0, "log": True},
+        "lambda_l1": {"type": "float", "lower": 0.0, "upper": 1.5, "log": False},
+        "min_split_t2": {"type": "float", "lower": 0.6, "upper": 2.5, "log": True},
+        "colsample_bynode": {"type": "float", "lower": 0.45, "upper": 1.0, "log": False},
+        "regime_alpha": {"type": "float", "lower": 0.0, "upper": 1.0, "log": False},
+        "trunk_lr": {"type": "float", "lower": 3e-3, "upper": 2.5e-2, "log": True},
+        "nn_wd_mult": {"type": "float", "lower": 0.25, "upper": 4.0, "log": True},
+    }
+
+
+def tabweave_tabarena_search_space() -> Dict[str, Dict[str, Any]]:
+    """Diverse 17D portfolio search space aligned with R tabweave_tabarena."""
+    return {
+        "tree_lr": {"type": "float", "lower": 0.015, "upper": 0.15, "log": True},
+        "max_depth": {"type": "int", "lower": 3, "upper": 10},
+        "max_leaves": {"type": "int", "lower": 12, "upper": 128},
+        "lambda_level": {"type": "float", "lower": 0.5, "upper": 12.0, "log": True},
+        "lambda_l1": {"type": "float", "lower": 0.0, "upper": 2.0, "log": False},
+        "min_split_t2": {"type": "float", "lower": 0.5, "upper": 3.0, "log": True},
+        "subsample": {"type": "float", "lower": 0.55, "upper": 1.0, "log": False},
+        "colsample_bynode": {"type": "float", "lower": 0.35, "upper": 1.0, "log": False},
+        "enable_regime_gain": {"type": "categorical", "choices": [0, 1]},
+        "regime_alpha": {"type": "float", "lower": 0.0, "upper": 1.0, "log": False},
+        "nystrom_bw_mult": {"type": "float", "lower": 0.5, "upper": 2.0, "log": True},
+        "direct_hidden_dim": {"type": "categorical", "choices": [64, 96, 128, 160]},
+        "k_pathways": {"type": "categorical", "choices": [4, 8, 12, 16]},
+        "trunk_lr": {"type": "float", "lower": 2e-3, "upper": 2.5e-2, "log": True},
+        "nn_wd_mult": {"type": "float", "lower": 0.25, "upper": 4.0, "log": True},
+        "nn_dropout_mult": {"type": "float", "lower": 0.0, "upper": 2.0, "log": False},
+        "obv_depth": {"type": "int", "lower": 4, "upper": 7},
+    }
 
 
 def _smoke_test() -> None:
@@ -782,10 +1265,73 @@ def _smoke_test() -> None:
     pb_ov_s = [r[1] for r in c_ov_s.predict_proba(X_ov_te)]
     assert (sum(pb_ov_s) / len(pb_ov_s)) > (sum(pb_ov_u) / len(pb_ov_u)) + 0.25
 
+    # Wave 6A/6B checks: get_params / set_params / search spaces / explicit categorical_features
+    assert set(tabweave_mbo_search_space().keys()) and len(tabweave_mbo_search_space()) == 10
+    assert len(tabweave_tabarena_search_space()) == 17
+    params_check = reg.get_params()
+    assert "colsample_bynode" in params_check and "categorical_features" in params_check
+    reg_cfg = TabWeaveRegressor(stage=5, n_threads=2, seed=42, colsample_bynode=0.75, obv_rounds=0)
+    reg_cfg.set_params(nn_wd_mult=1.5, k_pathways=4, categorical_features=[1])
+    assert reg_cfg.get_params()["nn_wd_mult"] == 1.5
+    reg_cfg.fit(X_tr, y_tr)
+    p_cfg = reg_cfg.predict(X_te)
+    assert reg_cfg.score(X_te, y_te) > 0.70 and len(p_cfg) == len(X_te)
+
+    # Pure-list explicit nominal categorical feature check + pickle parity
+    X_cat_tr = [
+        [float(i % 5), rng.gauss(0.0, 1.0), rng.gauss(0.0, 1.0)] for i in range(180)
+    ]
+    y_cat_tr = [
+        (2.5 if r[0] in (1.0, 3.0) else -1.5) + r[1] + 0.3 * rng.gauss(0.0, 1.0)
+        for r in X_cat_tr
+    ]
+    X_cat_te = [[1.0, 0.5, 0.0], [3.0, 0.5, 0.0], [2.0, 0.5, 0.0], [99.0, 0.5, 0.0]]
+    cat_m = TabWeaveRegressor(stage=5, n_threads=2, seed=42, categorical_features=[0]).fit(
+        X_cat_tr, y_cat_tr
+    )
+    p_cat = cat_m.predict(X_cat_te)
+    assert p_cat[0] > p_cat[2] + 1.5 and p_cat[1] > p_cat[2] + 1.5 and math.isfinite(p_cat[3])
+    cat_m_pkl = pickle.loads(pickle.dumps(cat_m))
+    assert _max_abs_diff(p_cat, cat_m_pkl.predict(X_cat_te)) == 0.0
+    cat_m_pkl.close()
+    cat_m.close()
+
+    try:
+        import pandas as pd  # type: ignore
+
+        df_tr = pd.DataFrame(
+            {
+                "color": pd.Categorical(["red", "blue", "green", "yellow"] * 45),
+                "city": ["ny", "la", "sf", "chi", "bos"] * 36,
+                "num": [r[0] for r in X_tr[:180]],
+            }
+        )
+        y_df = [
+            (2.0 if c in ("red", "green") else -1.0) + 0.8 * x
+            for c, x in zip(df_tr["color"], df_tr["num"])
+        ]
+        df_te = pd.DataFrame(
+            {
+                "color": pd.Categorical(["red", "blue", "unseen_color"]),
+                "city": ["ny", "unseen_city", "sf"],
+                "num": [0.5, 0.5, 0.5],
+            }
+        )
+        df_m = TabWeaveRegressor(stage=5, n_threads=2, seed=42).fit(df_tr, y_df)
+        assert df_m.cat_col_indices_ == [0, 1]
+        p_df = df_m.predict(df_te)
+        assert p_df[0] > p_df[1] + 1.0 and math.isfinite(float(p_df[2]))
+        df_m_pkl = pickle.loads(pickle.dumps(df_m))
+        assert _max_abs_diff(p_df, df_m_pkl.predict(df_te)) == 0.0
+        df_m_pkl.close()
+        df_m.close()
+    except ImportError:
+        pass
+
     print(
         f"[Python Smoke Test] RMSE={rmse:.4f}, BinAcc={acc:.4f} (T_scale={clf.temp_scale_:.3f}), "
         f"McAcc={mc_acc:.4f} (T_scale={mc.temp_scale_:.3f}), imp_len={len(clf.feature_importances_)}, "
-        f"Wave5C(pickle/copy/weights/oof/unc)=OK"
+        f"Wave5C+6A/6B(pickle/copy/weights/oof/unc/hpo/cat)=OK"
     )
 
 

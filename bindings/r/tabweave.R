@@ -362,8 +362,9 @@ load_tabweave <- function(force_rebuild = FALSE, root_dir = NULL) {
 }
 
 .tabweave_prepare_x_matrix <- function(X, feature_names = NULL, cat_levels = NULL) {
-  if (is.null(X)) return(list(mat = NULL, cat_levels = cat_levels))
+  if (is.null(X)) return(list(mat = NULL, cat_levels = cat_levels, cat_cols = integer(0)))
   out_cat_levels <- cat_levels
+  detected_cat <- integer(0)
   if (is.data.frame(X)) {
     cn <- names(X)
     if (!is.null(cn) && anyDuplicated(cn)) {
@@ -389,11 +390,13 @@ load_tabweave <- function(force_rebuild = FALSE, root_dir = NULL) {
         if (is.factor(col)) {
           lv <- levels(col)
           out_cat_levels[[idx]] <<- lv
+          detected_cat <<- c(detected_cat, as.integer(idx - 1L))
           as.double(as.integer(col) - 1L)
         } else if (is.character(col)) {
           fc <- factor(col)
           lv <- levels(fc)
           out_cat_levels[[idx]] <<- lv
+          detected_cat <<- c(detected_cat, as.integer(idx - 1L))
           as.double(as.integer(fc) - 1L)
         } else if (is.logical(col)) {
           as.double(col)
@@ -408,10 +411,13 @@ load_tabweave <- function(force_rebuild = FALSE, root_dir = NULL) {
         cname <- if (!is.null(col_names_x)) col_names_x[idx] else NULL
         lv <- if (!is.null(cname) && cname %in% names(out_cat_levels)) out_cat_levels[[cname]] else if (idx <= length(out_cat_levels)) out_cat_levels[[idx]] else NULL
         if (!is.null(lv)) {
+          detected_cat <<- c(detected_cat, as.integer(idx - 1L))
           as.double(match(as.character(col), lv) - 1L)
         } else if (is.factor(col)) {
+          detected_cat <<- c(detected_cat, as.integer(idx - 1L))
           as.double(as.integer(col) - 1L)
         } else if (is.character(col)) {
+          detected_cat <<- c(detected_cat, as.integer(idx - 1L))
           as.double(as.integer(factor(col)) - 1L)
         } else if (is.logical(col)) {
           as.double(col)
@@ -445,7 +451,36 @@ load_tabweave <- function(force_rebuild = FALSE, root_dir = NULL) {
       mat <- mat[, feature_names, drop = FALSE]
     }
   }
-  list(mat = mat, cat_levels = out_cat_levels)
+  list(mat = mat, cat_levels = out_cat_levels, cat_cols = as.integer(detected_cat))
+}
+
+.tabweave_resolve_cat_cols <- function(cat_cols, feature_names, detected_cat_cols, d_cols) {
+  if (is.null(cat_cols)) {
+    res <- detected_cat_cols
+  } else if (length(cat_cols) == 0L) {
+    res <- integer(0)
+  } else if (is.character(cat_cols)) {
+    if (is.null(feature_names) || length(feature_names) == 0L) {
+      stop("cat_cols was specified by name, but X_train has no column names.")
+    }
+    idx <- match(cat_cols, feature_names)
+    if (anyNA(idx)) {
+      stop("Unknown column name(s) in cat_cols: ", paste(cat_cols[is.na(idx)], collapse = ", "))
+    }
+    res <- as.integer(idx - 1L)
+  } else if (is.logical(cat_cols)) {
+    if (length(cat_cols) != d_cols) {
+      stop(sprintf("Logical cat_cols length (%d) does not match ncol(X_train) (%d).", length(cat_cols), d_cols))
+    }
+    res <- as.integer(which(!is.na(cat_cols) & cat_cols) - 1L)
+  } else {
+    idx <- suppressWarnings(as.integer(cat_cols))
+    if (any(!is.finite(idx)) || any(idx < 1L) || any(idx > d_cols)) {
+      stop(sprintf("Numeric cat_cols must be 1-based column indices in [1, %d].", d_cols))
+    }
+    res <- as.integer(idx - 1L)
+  }
+  unique(sort(as.integer(res)))
 }
 
 tabweave_default_threads <- function() {
@@ -571,7 +606,12 @@ tabweave_train <- function(X_train, y_train, X_val = NULL,
                            subsample = -1.0, colsample = -1.0,
                            hidden_dim = -1L, trunk_lr = -1.0, weight_decay = -1.0,
                            min_child_cnt = -1L, enable_regime_gain = -1L, regime_alpha = -1.0,
-                           weights = NULL, serializable = TRUE) {
+                           lambda_l1 = -1.0, min_split_t2 = -1.0,
+                           colsample_bynode = -1.0, nystrom_bw_mult = -1.0,
+                           direct_hidden_dim = -1L, k_pathways = -1L,
+                           nn_wd_mult = -1.0, nn_dropout_mult = -1.0,
+                           obv_depth = -1L, obv_rounds = -1L,
+                           cat_cols = NULL, weights = NULL, serializable = TRUE) {
   load_tabweave()
   task_id <- .tabweave_task_id(task)
   use_ts <- .tabweave_resolve_use_ts(metric, task_id, use_ts_refinement = use_ts_refinement)
@@ -579,6 +619,7 @@ tabweave_train <- function(X_train, y_train, X_val = NULL,
   X_tr <- tr_prep$mat
   fnames <- colnames(X_tr)
   cat_levels <- tr_prep$cat_levels
+  cat_cols_0 <- .tabweave_resolve_cat_cols(cat_cols, fnames, tr_prep$cat_cols, ncol(X_tr))
   X_va <- .tabweave_prepare_x_matrix(X_val, feature_names = fnames, cat_levels = cat_levels)$mat
 
   w_vec <- NULL
@@ -614,14 +655,25 @@ tabweave_train <- function(X_train, y_train, X_val = NULL,
     .tabweave_opt_num(weight_decay, -1.0),
     .tabweave_opt_num(min_child_cnt, -1.0),
     .tabweave_opt_num(enable_regime_gain, -1.0),
-    .tabweave_opt_num(regime_alpha, -1.0)
+    .tabweave_opt_num(regime_alpha, -1.0),
+    .tabweave_opt_num(lambda_l1, -1.0),
+    .tabweave_opt_num(min_split_t2, -1.0),
+    .tabweave_opt_num(colsample_bynode, -1.0),
+    .tabweave_opt_num(nystrom_bw_mult, -1.0),
+    .tabweave_opt_num(direct_hidden_dim, -1.0),
+    .tabweave_opt_num(k_pathways, -1.0),
+    .tabweave_opt_num(nn_wd_mult, -1.0),
+    .tabweave_opt_num(nn_dropout_mult, -1.0),
+    .tabweave_opt_num(obv_depth, -1.0),
+    .tabweave_opt_num(obv_rounds, -1.0)
   ))
 
+  cat_arg <- if (length(cat_cols_0) > 0L) as.integer(cat_cols_0) else NULL
   raw <- .tw_call("r_tabweave_train",
                   X_tr, tgt$y_num, X_va,
                   as.integer(task_id), as.integer(stage), as.integer(nc_use),
                   as.integer(n_threads), as.integer(seed), params_vec,
-                  as.integer(verbose_int), as.integer(use_ts), w_vec)
+                  as.integer(verbose_int), as.integer(use_ts), w_vec, cat_arg)
 
   imp <- as.numeric(raw$importances)
   if (!is.null(fnames) && length(fnames) == length(imp)) {
@@ -648,6 +700,7 @@ tabweave_train <- function(X_train, y_train, X_val = NULL,
     blend_weights = blend_weights,
     feature_names = fnames,
     cat_levels = cat_levels,
+    cat_cols = as.integer(cat_cols_0),
     levels_target = tgt$levels_target
   )
   class(model_obj) <- "tabweave_model"
@@ -791,7 +844,7 @@ tabweave_fit_predict <- function(X_train, y_train, X_test,
                                  stage = 5L, num_classes = 1L,
                                  n_threads = tabweave_default_threads(), seed = 42L,
                                  verbose = 0L, metric = "auto", use_ts_refinement = NULL,
-                                 weights = NULL) {
+                                 cat_cols = NULL, weights = NULL) {
   load_tabweave()
   if (!is.null(weights)) {
     fit <- tabweave_train(
@@ -806,6 +859,7 @@ tabweave_fit_predict <- function(X_train, y_train, X_test,
       verbose = verbose,
       metric = metric,
       use_ts_refinement = use_ts_refinement,
+      cat_cols = cat_cols,
       weights = weights,
       serializable = FALSE
     )
@@ -826,16 +880,18 @@ tabweave_fit_predict <- function(X_train, y_train, X_test,
   tr_prep <- .tabweave_prepare_x_matrix(X_train)
   X_tr <- tr_prep$mat
   fnames <- colnames(X_tr)
+  cat_cols_0 <- .tabweave_resolve_cat_cols(cat_cols, fnames, tr_prep$cat_cols, ncol(X_tr))
   X_te <- .tabweave_prepare_x_matrix(X_test, feature_names = fnames, cat_levels = tr_prep$cat_levels)$mat
   tgt <- .tabweave_prepare_target(y_train, task_id, num_class = num_classes)
   nc_use <- if (task_id == 2L) tgt$num_classes else 1L
   th_int <- suppressWarnings(as.integer(n_threads[1L]))
   if (is.na(th_int) || th_int < 1L) th_int <- 1L
+  cat_arg <- if (length(cat_cols_0) > 0L) as.integer(cat_cols_0) else NULL
 
   out <- .tw_call("r_tabweave_fit_predict",
                   X_tr, tgt$y_num, X_te,
                   as.integer(task_id), as.integer(stage), as.integer(nc_use),
-                  th_int, as.integer(seed), as.integer(use_ts), as.integer(verbose_int))
+                  th_int, as.integer(seed), as.integer(use_ts), as.integer(verbose_int), cat_arg)
   .tabweave_format_preds(out, task_id, tgt$levels_target)
 }
 
@@ -901,6 +957,17 @@ register_tabweave_evaluator <- function(name = "tabweave", stage = 5L,
         min_child_cnt = .tabweave_opt_num(extra$min_child_cnt, -1.0),
         enable_regime_gain = .tabweave_opt_num(extra$enable_regime_gain, -1.0),
         regime_alpha = .tabweave_opt_num(extra$regime_alpha, -1.0),
+        lambda_l1 = .tabweave_opt_num(extra$lambda_l1, -1.0),
+        min_split_t2 = .tabweave_opt_num(extra$min_split_t2, -1.0),
+        colsample_bynode = .tabweave_opt_num(extra$colsample_bynode, -1.0),
+        nystrom_bw_mult = .tabweave_opt_num(extra$nystrom_bw_mult, -1.0),
+        direct_hidden_dim = .tabweave_opt_num(extra$direct_hidden_dim, -1.0),
+        k_pathways = .tabweave_opt_num(extra$k_pathways, -1.0),
+        nn_wd_mult = .tabweave_opt_num(extra$nn_wd_mult, -1.0),
+        nn_dropout_mult = .tabweave_opt_num(extra$nn_dropout_mult, -1.0),
+        obv_depth = .tabweave_opt_num(extra$obv_depth, -1.0),
+        obv_rounds = .tabweave_opt_num(extra$obv_rounds, -1.0),
+        cat_cols = extra$cat_cols,
         weights = w_val,
         serializable = ser_flag
       )
@@ -965,31 +1032,39 @@ register_tabweave_evaluator <- function(name = "tabweave", stage = 5L,
     evoFE::make_tunable(
       base_model_name = name,
       param_ranges = list(
-        tree_lr       = list(type = "numeric", lower = 0.02, upper = 0.14, log = TRUE),
-        max_depth     = list(type = "integer", lower = 4L, upper = 10L),
-        max_leaves    = list(type = "integer", lower = 16L, upper = 128L),
-        n_rounds      = list(type = "integer", lower = 120L, upper = 500L),
-        lambda_level  = list(type = "numeric", lower = 0.5, upper = 12.0, log = TRUE),
-        subsample     = list(type = "numeric", lower = 0.60, upper = 1.0),
-        min_child_cnt = list(type = "integer", lower = 2L, upper = 40L),
-        regime_alpha  = list(type = "numeric", lower = 0.0, upper = 1.0)
+        tree_lr          = list(type = "numeric", lower = 0.02, upper = 0.14, log = TRUE),
+        max_depth        = list(type = "integer", lower = 4L, upper = 10L),
+        max_leaves       = list(type = "integer", lower = 16L, upper = 128L),
+        lambda_level     = list(type = "numeric", lower = 0.5, upper = 12.0, log = TRUE),
+        lambda_l1        = list(type = "numeric", lower = 0.0, upper = 1.5),
+        min_split_t2     = list(type = "numeric", lower = 0.6, upper = 2.5, log = TRUE),
+        colsample_bynode = list(type = "numeric", lower = 0.45, upper = 1.0),
+        regime_alpha     = list(type = "numeric", lower = 0.0, upper = 1.0),
+        trunk_lr         = list(type = "numeric", lower = 3e-3, upper = 2.5e-2, log = TRUE),
+        nn_wd_mult       = list(type = "numeric", lower = 0.25, upper = 4.0, log = TRUE)
       ),
       tuner_name = paste0(name, "_mbo")
     )
     evoFE::make_tunable(
       base_model_name = name,
       param_ranges = list(
-        tree_lr       = list(type = "numeric", lower = 0.015, upper = 0.15, log = TRUE),
-        max_depth     = list(type = "integer", lower = 3L, upper = 10L),
-        max_leaves    = list(type = "integer", lower = 12L, upper = 128L),
-        n_rounds      = list(type = "integer", lower = 120L, upper = 600L),
-        lambda_level  = list(type = "numeric", lower = 0.5, upper = 12.0, log = TRUE),
-        subsample     = list(type = "numeric", lower = 0.55, upper = 1.0),
-        colsample     = list(type = "numeric", lower = 0.50, upper = 1.0),
-        hidden_dim    = list(type = "discrete", values = c(40L, 64L, 88L, 128L)),
-        trunk_lr      = list(type = "numeric", lower = 2e-3, upper = 2.5e-2, log = TRUE),
-        min_child_cnt = list(type = "integer", lower = 2L, upper = 40L),
-        regime_alpha  = list(type = "numeric", lower = 0.0, upper = 1.0)
+        tree_lr            = list(type = "numeric", lower = 0.015, upper = 0.15, log = TRUE),
+        max_depth          = list(type = "integer", lower = 3L, upper = 10L),
+        max_leaves         = list(type = "integer", lower = 12L, upper = 128L),
+        lambda_level       = list(type = "numeric", lower = 0.5, upper = 12.0, log = TRUE),
+        lambda_l1          = list(type = "numeric", lower = 0.0, upper = 2.0),
+        min_split_t2       = list(type = "numeric", lower = 0.5, upper = 3.0, log = TRUE),
+        subsample          = list(type = "numeric", lower = 0.55, upper = 1.0),
+        colsample_bynode   = list(type = "numeric", lower = 0.35, upper = 1.0),
+        enable_regime_gain = list(type = "discrete", values = c(0L, 1L)),
+        regime_alpha       = list(type = "numeric", lower = 0.0, upper = 1.0),
+        nystrom_bw_mult    = list(type = "numeric", lower = 0.5, upper = 2.0, log = TRUE),
+        direct_hidden_dim  = list(type = "discrete", values = c(64L, 96L, 128L, 160L)),
+        k_pathways         = list(type = "discrete", values = c(4L, 8L, 12L, 16L)),
+        trunk_lr           = list(type = "numeric", lower = 2e-3, upper = 2.5e-2, log = TRUE),
+        nn_wd_mult         = list(type = "numeric", lower = 0.25, upper = 4.0, log = TRUE),
+        nn_dropout_mult    = list(type = "numeric", lower = 0.0, upper = 2.0),
+        obv_depth          = list(type = "integer", lower = 4L, upper = 7L)
       ),
       tuner_name = paste0(name, "_tabarena")
     )

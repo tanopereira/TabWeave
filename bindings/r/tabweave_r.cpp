@@ -42,7 +42,7 @@ extern "C" {
 SEXP r_tabweave_fit_predict(SEXP s_x_train, SEXP s_y_train, SEXP s_x_test,
                             SEXP s_task, SEXP s_stage, SEXP s_num_classes,
                             SEXP s_n_threads, SEXP s_seed, SEXP s_use_ts,
-                            SEXP s_verbose) {
+                            SEXP s_verbose, SEXP s_cat_cols) {
   if (!isMatrix(s_x_train) || TYPEOF(s_x_train) != REALSXP) {
     error("X_train must be a numeric double matrix.");
   }
@@ -81,6 +81,13 @@ SEXP r_tabweave_fit_predict(SEXP s_x_train, SEXP s_y_train, SEXP s_x_test,
     UNPROTECT(2);
     error("tabweave_create failed.");
   }
+  if (s_cat_cols != R_NilValue) {
+    SEXP s_cc = PROTECT(coerceVector(s_cat_cols, INTSXP));
+    if (LENGTH(s_cc) > 0) {
+      tabweave_set_categorical_cols(h, INTEGER(s_cc), LENGTH(s_cc));
+    }
+    UNPROTECT(1);
+  }
   tabweave_set_metric(h, use_ts);
   tabweave_set_verbose(h, verbose_val, (verbose_val > 0) ? r_tabweave_log_cb : nullptr);
   int rc = tabweave_fit(h, REAL(s_x_train), REAL(s_y), n_train, d_cols);
@@ -99,7 +106,8 @@ SEXP r_tabweave_fit_predict(SEXP s_x_train, SEXP s_y_train, SEXP s_x_test,
 SEXP r_tabweave_train(SEXP s_x_train, SEXP s_y_train, SEXP s_x_val,
                       SEXP s_task, SEXP s_stage, SEXP s_num_classes,
                       SEXP s_n_threads, SEXP s_seed, SEXP s_params,
-                      SEXP s_verbose, SEXP s_use_ts, SEXP s_weights) {
+                      SEXP s_verbose, SEXP s_use_ts, SEXP s_weights,
+                      SEXP s_cat_cols) {
   if (!isMatrix(s_x_train) || TYPEOF(s_x_train) != REALSXP) {
     error("X_train must be a numeric double matrix.");
   }
@@ -132,6 +140,9 @@ SEXP r_tabweave_train(SEXP s_x_train, SEXP s_y_train, SEXP s_x_val,
          p_colsample = -1.0, p_trunk_lr = -1.0, p_weight_decay = -1.0;
   int p_min_child_cnt = -1, p_enable_regime_gain = -1;
   double p_regime_alpha = -1.0;
+  double p_lambda_l1 = -1.0, p_min_split_t2 = -1.0, p_colsample_bynode = -1.0, p_nystrom_bw_mult = -1.0;
+  int p_direct_hidden_dim = -1, p_k_pathways = -1, p_obv_depth = -1, p_obv_rounds = -1;
+  double p_nn_wd_mult = -1.0, p_nn_dropout_mult = -1.0;
   if (s_params != R_NilValue) {
     SEXP s_p = PROTECT(coerceVector(s_params, REALSXP));
     if (LENGTH(s_p) >= 10) {
@@ -154,6 +165,18 @@ SEXP r_tabweave_train(SEXP s_x_train, SEXP s_y_train, SEXP s_x_val,
         p_min_child_cnt = safe_int_param(pv[10]);
         p_enable_regime_gain = safe_int_param(pv[11]);
         p_regime_alpha = std::isfinite(pv[12]) ? pv[12] : -1.0;
+      }
+      if (LENGTH(s_p) >= 23) {
+        p_lambda_l1 = std::isfinite(pv[13]) ? pv[13] : -1.0;
+        p_min_split_t2 = std::isfinite(pv[14]) ? pv[14] : -1.0;
+        p_colsample_bynode = std::isfinite(pv[15]) ? pv[15] : -1.0;
+        p_nystrom_bw_mult = std::isfinite(pv[16]) ? pv[16] : -1.0;
+        p_direct_hidden_dim = safe_int_param(pv[17]);
+        p_k_pathways = safe_int_param(pv[18]);
+        p_nn_wd_mult = std::isfinite(pv[19]) ? pv[19] : -1.0;
+        p_nn_dropout_mult = std::isfinite(pv[20]) ? pv[20] : -1.0;
+        p_obv_depth = safe_int_param(pv[21]);
+        p_obv_rounds = safe_int_param(pv[22]);
       }
     }
     UNPROTECT(1);
@@ -180,6 +203,16 @@ SEXP r_tabweave_train(SEXP s_x_train, SEXP s_y_train, SEXP s_x_val,
     tabweave_set_params(h, p_max_depth, p_max_leaves, p_n_rounds, p_tree_lr, p_lambda_level,
                         p_subsample, p_colsample, p_hidden_dim, p_trunk_lr, p_weight_decay);
     tabweave_set_tree_options(h, p_min_child_cnt, p_enable_regime_gain, p_regime_alpha);
+    tabweave_set_hpo_options(h, p_lambda_l1, p_min_split_t2, p_colsample_bynode, p_nystrom_bw_mult,
+                             p_direct_hidden_dim, p_k_pathways, p_nn_wd_mult, p_nn_dropout_mult,
+                             p_obv_depth, p_obv_rounds);
+  }
+  if (s_cat_cols != R_NilValue) {
+    SEXP s_cc = PROTECT(coerceVector(s_cat_cols, INTSXP));
+    if (LENGTH(s_cc) > 0) {
+      tabweave_set_categorical_cols(h, INTEGER(s_cc), LENGTH(s_cc));
+    }
+    UNPROTECT(1);
   }
   tabweave_set_metric(h, use_ts);
   tabweave_set_verbose(h, verbose_val, (verbose_val > 0) ? r_tabweave_log_cb : nullptr);

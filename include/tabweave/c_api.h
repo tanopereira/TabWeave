@@ -33,6 +33,14 @@ TABWEAVE_API int tabweave_set_tree_options(tabweave_handle handle,
                                            int min_child_cnt,
                                            int enable_regime_gain,
                                            double regime_alpha);
+TABWEAVE_API int tabweave_set_hpo_options(tabweave_handle handle,
+                                          double lambda_l1, double min_split_t2,
+                                          double colsample_bynode, double nystrom_bw_mult,
+                                          int direct_hidden_dim, int k_pathways,
+                                          double nn_wd_mult, double nn_dropout_mult,
+                                          int obv_depth, int obv_rounds);
+TABWEAVE_API int tabweave_set_categorical_cols(tabweave_handle handle,
+                                               const int* cat_cols, int n_cat_cols);
 TABWEAVE_API int tabweave_set_metric(tabweave_handle handle, int use_ts_refinement);
 TABWEAVE_API int tabweave_set_verbose(tabweave_handle handle, int verbose, tabweave_log_fn log_fn);
 TABWEAVE_API int tabweave_set_threads(tabweave_handle handle, int n_threads);

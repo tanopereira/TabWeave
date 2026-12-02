@@ -35,6 +35,7 @@ struct RegimeTreeConfig {
   double min_split_t2 = 1.25;      // scale-free split penalty
   double regime_alpha = 0.40;      // weight of slope-aware regime gain
   double colsample = 0.85;
+  double colsample_bynode = 1.0;   // per-node feature subsampling fraction
   double subsample = 0.80;
   int max_subsample_rows = 0;      // <= 0 = uncapped (use full subsample fraction)
   bool enable_cat_splits = true;   // Fisher target-ordered subset splits on discrete columns
@@ -1039,6 +1040,10 @@ private:
 
         std::vector<SplitKnot> raw_knots;
         double eff_lr_scale = round_lr_scale * S[s].lr_scale;
+        uint64_t tree_seed = (static_cast<uint64_t>(static_cast<uint32_t>(seeds[s])) << 32) ^
+                             (static_cast<uint64_t>(rnd) << 12) ^
+                             (static_cast<uint64_t>(fd) << 4) ^
+                             static_cast<uint64_t>(c);
         if (cfg.oblivious) {
           fit_oblivious_tree(feature_grid, grid, sub_idx, col_cand, gc, hc, psi_s,
                              eff_max_depth, min_child_cnt, tree, raw_knots, eff_lr_scale,
@@ -1046,7 +1051,8 @@ private:
         } else {
           fit_adaptive_tree(feature_grid, grid, sub_idx, col_cand, gc, hc, psi_s,
                             eff_max_depth, eff_max_leaves, min_child_cnt, tree, raw_knots, eff_lr_scale,
-                            parallel_within_tree, &tree_scratches[parallel_within_tree ? 0 : ji], has_sw);
+                            parallel_within_tree, &tree_scratches[parallel_within_tree ? 0 : ji], has_sw,
+                            tree_seed);
         }
         job_knots[ji].reserve(raw_knots.size());
         for (const auto& kn : raw_knots) {
@@ -1960,7 +1966,7 @@ private:
                               const ColHistLayout& layout, const std::vector<AccT>& hist,
                               const NodeStats& node_stats, int depth,
                               double h_bar, double h_ref, double sigma2_root, int min_cnt,
-                              bool allow_inner_omp) const {
+                              bool allow_inner_omp, uint64_t node_seed = 0ULL) const {
     constexpr bool HasSlope = std::is_same_v<AccT, SlopeBinAcc>;
     SplitEval best;
     if (node_stats.count < 2 * min_cnt || cols.empty()) return best;
@@ -2099,11 +2105,29 @@ private:
     };
 
     const int n_c = static_cast<int>(cols.size());
+    std::vector<int> active_ci;
+    int n_eval_c = n_c;
+    if (cfg.colsample_bynode < 0.999 && n_c >= 6) {
+      int m_node = std::max(2, static_cast<int>(std::ceil(cfg.colsample_bynode * n_c)));
+      if (m_node < n_c) {
+        active_ci.resize(n_c);
+        std::iota(active_ci.begin(), active_ci.end(), 0);
+        uint64_t st_s = math::splitmix64(node_seed ^ 0x517cc1b727220a95ULL);
+        for (int u = 0; u < m_node; ++u) {
+          st_s = math::splitmix64(st_s);
+          int pick = u + static_cast<int>(math::lemire_range(st_s, static_cast<uint32_t>(n_c - u)));
+          std::swap(active_ci[u], active_ci[pick]);
+        }
+        std::sort(active_ci.begin(), active_ci.begin() + m_node);
+        n_eval_c = m_node;
+      }
+    }
     std::vector<SplitEval> col_best(n_c);
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 1) if (allow_inner_omp && n_c >= 4 && layout.total_slots >= 1024)
+#pragma omp parallel for schedule(dynamic, 1) if (allow_inner_omp && n_eval_c >= 4 && layout.total_slots >= 1024)
 #endif
-    for (int ci = 0; ci < n_c; ++ci) {
+    for (int ai = 0; ai < n_eval_c; ++ai) {
+      int ci = active_ci.empty() ? ai : active_ci[ai];
       int j = cols[ci];
       if (feature_grid.cols[j].is_constant && !feature_grid.cols[j].has_missing) continue;
       int nb = layout.col_nb[ci];
@@ -2265,7 +2289,7 @@ private:
                            int m_rows, int max_depth, int max_leaves, int min_cnt,
                            RegimeTree& tree, std::vector<SplitKnot>& out_knots,
                            double round_lr_scale, bool allow_inner_omp,
-                           TreeFitScratch& sc) const {
+                           TreeFitScratch& sc, uint64_t tree_seed = 0ULL) const {
     const double h_bar = std::max(1e-4, root_stats.H / std::max(1.0, static_cast<double>(m_rows)));
     const double h_ref = (task == TaskType::Regression)
                              ? h_bar
@@ -2323,7 +2347,7 @@ private:
     build_histograms_t(grid, buf[0].data(), m_rows, cols, layout, rdata, hist_slabs[p0.hist_slot], part_scratch,
                        allow_inner_omp);
     p0.split = find_best_split_t(feature_grid, cols, layout, hist_slabs[p0.hist_slot], p0.stats, 0, h_bar, h_ref,
-                                 sigma2_root, min_cnt, allow_inner_omp);
+                                 sigma2_root, min_cnt, allow_inner_omp, tree_seed ^ 0x9e3779b97f4a7c15ULL);
     if (max_leaves > 1 && p0.depth < max_depth && p0.split.valid) {
       pool.push_back(std::move(p0));
     } else {
@@ -2512,7 +2536,8 @@ private:
           pl.buf_id = dst_b; pl.begin = l_begin; pl.end = l_end;
           pl.parent_b_hat = cur_b_hat; pl.stats = l_stats;
           pl.split = find_best_split_t(feature_grid, cols, layout, hist_slabs[l_slab], l_stats, next_d,
-                                       h_bar, h_ref, sigma2_root, min_cnt, allow_inner_omp);
+                                       h_bar, h_ref, sigma2_root, min_cnt, allow_inner_omp,
+                                       tree_seed ^ (static_cast<uint64_t>(l_id + 1) * 0x9e3779b97f4a7c15ULL));
           if (pl.split.valid) {
             pool.push_back(std::move(pl));
           } else {
@@ -2530,7 +2555,8 @@ private:
           pr.buf_id = dst_b; pr.begin = r_begin; pr.end = r_end;
           pr.parent_b_hat = cur_b_hat; pr.stats = r_stats;
           pr.split = find_best_split_t(feature_grid, cols, layout, hist_slabs[r_slab], r_stats, next_d,
-                                       h_bar, h_ref, sigma2_root, min_cnt, allow_inner_omp);
+                                       h_bar, h_ref, sigma2_root, min_cnt, allow_inner_omp,
+                                       tree_seed ^ (static_cast<uint64_t>(r_id + 1) * 0x9e3779b97f4a7c15ULL));
           if (pr.split.valid) {
             pool.push_back(std::move(pr));
           } else {
@@ -2593,7 +2619,7 @@ private:
                          RegimeTree& tree, std::vector<SplitKnot>& out_knots,
                          double round_lr_scale = 1.0, bool allow_inner_omp = false,
                          TreeFitScratch* ext_scratch = nullptr,
-                         bool has_weights = false) const {
+                         bool has_weights = false, uint64_t tree_seed = 0ULL) const {
     tree.nodes.clear();
     tree.hi_cat_masks.clear();
     tree.nodes.reserve(max_leaves * 2 + 1);
@@ -2615,11 +2641,11 @@ private:
     if (q_dim > 0) {
       fit_adaptive_tree_t<SlopeBinAcc>(feature_grid, grid, sc.rdata, sc.row_g2, root_stats, cols,
                                        m_rows, max_depth, max_leaves, min_cnt, tree, out_knots,
-                                       round_lr_scale, allow_inner_omp, sc);
+                                       round_lr_scale, allow_inner_omp, sc, tree_seed);
     } else {
       fit_adaptive_tree_t<PlainBinAcc>(feature_grid, grid, sc.rdata, sc.row_g2, root_stats, cols,
                                        m_rows, max_depth, max_leaves, min_cnt, tree, out_knots,
-                                       round_lr_scale, allow_inner_omp, sc);
+                                       round_lr_scale, allow_inner_omp, sc, tree_seed);
     }
   }
 

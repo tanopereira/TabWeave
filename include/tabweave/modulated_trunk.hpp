@@ -107,6 +107,9 @@ struct TrunkConfig {
   int patience = 5;
   double lr = 4e-3;
   double weight_decay = -1.0; // <0 triggers scale-corrected auto WD
+  double wd_mult = 1.0;       // relative multiplier when weight_decay < 0
+  double dropout_mult = 1.0;  // relative multiplier on adaptive dropout
+  bool use_qnorm = false;     // quantile-normal continuous encoding (for DirectTabM)
   int max_tree_knots = 24;
   int max_ple_cols = 16;
   int ple_bins = 12;
@@ -146,6 +149,10 @@ struct SubTrunk {
   int n_per = 0;
   int k_freq = 8;
   int d_proj = 2;
+  int n_cat = 0;
+  int d_cat_emb = 0;
+  std::vector<int> cat_card;
+  std::vector<int> cat_dims;
   bool use_film = true;
   bool active = false;
   int best_epoch = 0;
@@ -162,6 +169,9 @@ struct SubTrunk {
   math::AdamParam per_omega;          // n_per x k_freq
   std::vector<math::AdamParam> per_W; // n_per x ((2 * k_freq) x d_proj)
   math::AdamParam per_bias;           // n_per x d_proj
+
+  // Trainable nominal categorical embeddings (cat_card[c] x cat_dims[c])
+  std::vector<math::AdamParam> cat_E;
 
   math::AdamParam R_in;        // d_in x K
   math::AdamParam W1;          // d_in x H
@@ -180,6 +190,7 @@ struct SubTrunk {
     per_omega.reset_first_moment();
     for (auto& pw : per_W) pw.reset_first_moment();
     per_bias.reset_first_moment();
+    for (auto& ce : cat_E) ce.reset_first_moment();
     R_in.reset_first_moment();
     W1.reset_first_moment();
     B1.reset_first_moment();
@@ -197,6 +208,7 @@ struct SubTrunk {
     Eigen::MatrixXf ple_bias;
     Eigen::MatrixXf per_omega, per_bias;
     std::vector<Eigen::MatrixXf> per_W;
+    std::vector<Eigen::MatrixXf> cat_E;
     Eigen::MatrixXf R_in, W1, B1, R2, W2, B2, Gamma_film, Beta_film, b_out;
     std::vector<Eigen::MatrixXf> W_out;
 
@@ -208,6 +220,8 @@ struct SubTrunk {
       per_bias = m.per_bias.val;
       per_W.resize(m.per_W.size());
       for (size_t i = 0; i < m.per_W.size(); ++i) per_W[i] = m.per_W[i].val;
+      cat_E.resize(m.cat_E.size());
+      for (size_t i = 0; i < m.cat_E.size(); ++i) cat_E[i] = m.cat_E[i].val;
       R_in = m.R_in.val;
       W1 = m.W1.val;
       B1 = m.B1.val;
@@ -227,6 +241,7 @@ struct SubTrunk {
       m.per_omega.val = per_omega;
       m.per_bias.val = per_bias;
       for (size_t i = 0; i < per_W.size(); ++i) m.per_W[i].val = per_W[i];
+      for (size_t i = 0; i < cat_E.size(); ++i) m.cat_E[i].val = cat_E[i];
       m.R_in.val = R_in;
       m.W1.val = W1;
       m.B1.val = B1;
@@ -246,6 +261,7 @@ struct SubTrunk {
       m.per_omega.val.noalias() = lam_a * a.per_omega + lam_b * b.per_omega;
       m.per_bias.val.noalias() = lam_a * a.per_bias + lam_b * b.per_bias;
       for (size_t i = 0; i < a.per_W.size(); ++i) m.per_W[i].val.noalias() = lam_a * a.per_W[i] + lam_b * b.per_W[i];
+      for (size_t i = 0; i < a.cat_E.size(); ++i) m.cat_E[i].val.noalias() = lam_a * a.cat_E[i] + lam_b * b.cat_E[i];
       m.R_in.val.noalias() = lam_a * a.R_in + lam_b * b.R_in;
       m.W1.val.noalias() = lam_a * a.W1 + lam_b * b.W1;
       m.B1.val.noalias() = lam_a * a.B1 + lam_b * b.B1;
@@ -260,8 +276,9 @@ struct SubTrunk {
   };
 
   void init_weights(int k_path, int h_dim, int d_st, int n_ple_arg, int pb_arg,
-                    int n_periodic, int kf, int dp, int d_context, int out_d,
-                    bool use_film_arg, std::mt19937& rng) {
+                    int n_periodic, int kf, int dp,
+                    int n_cat_arg, const std::vector<int>& cat_card_arg, const std::vector<int>& cat_dims_arg,
+                    int d_context, int out_d, bool use_film_arg, std::mt19937& rng) {
     use_film = use_film_arg;
     K = std::clamp(k_path, 1, kMaxPathways);
     H = h_dim;
@@ -271,7 +288,16 @@ struct SubTrunk {
     n_per = std::max(0, n_periodic);
     k_freq = std::max(1, kf);
     d_proj = std::max(1, dp);
-    d_train = n_ple * kPleEmb + n_per * d_proj;
+    n_cat = std::max(0, n_cat_arg);
+    cat_card.assign(n_cat, 2);
+    cat_dims.assign(n_cat, 2);
+    d_cat_emb = 0;
+    for (int c = 0; c < n_cat; ++c) {
+      if (c < static_cast<int>(cat_card_arg.size())) cat_card[c] = std::max(2, cat_card_arg[c]);
+      if (c < static_cast<int>(cat_dims_arg.size())) cat_dims[c] = std::max(1, cat_dims_arg[c]);
+      d_cat_emb += cat_dims[c];
+    }
+    d_train = n_ple * kPleEmb + n_per * d_proj + d_cat_emb;
     d_in = std::max(1, d_static + d_train);
     d_ctx = std::max(1, d_context);
     out_dim = std::max(1, out_d);
@@ -308,6 +334,18 @@ struct SubTrunk {
       per_W[u].init(2 * k_freq, d_proj);
       for (int r = 0; r < 2 * k_freq; ++r) {
         for (int c = 0; c < d_proj; ++c) per_W[u].val(r, c) = static_cast<float>(uni_wp(rng));
+      }
+    }
+
+    cat_E.resize(n_cat);
+    for (int c = 0; c < n_cat; ++c) {
+      int crd = cat_card[c];
+      int dm = cat_dims[c];
+      cat_E[c].init(crd, dm, 0.0f);
+      double ec_bound = 0.5 / std::sqrt(static_cast<double>(std::max(1, dm)));
+      std::uniform_real_distribution<double> uni_cat(-ec_bound, ec_bound);
+      for (int s = 0; s < crd - 1; ++s) {
+        for (int u = 0; u < dm; ++u) cat_E[c].val(s, u) = static_cast<float>(uni_cat(rng));
       }
     }
 
@@ -488,18 +526,26 @@ struct SubTrunk {
     Eigen::MatrixXf grad_ple_bias;
     Eigen::MatrixXf grad_per_om, grad_per_bias;
     std::vector<Eigen::MatrixXf> grad_per_W;
+    std::vector<Eigen::MatrixXf> grad_cat_E;
     Eigen::MatrixXf grad_R_in, grad_W1, grad_B1, grad_R2, grad_W2, grad_B2, grad_Gamma, grad_Beta;
     Eigen::MatrixXf grad_b_out;
     std::vector<Eigen::MatrixXf> grad_W_out;
 
     void allocate(int k_arg, int h_arg, int d_in_arg, int d_ctx_arg, int out_dim_arg,
                   int n_ple_arg, int pb_arg, int n_per_arg, int k_freq_arg, int d_proj_arg,
+                  int n_cat_arg, const std::vector<int>& cat_card_arg, const std::vector<int>& cat_dims_arg,
                   bool use_film_arg) {
       grad_ple_W.assign(n_ple_arg, Eigen::MatrixXf(pb_arg, kPleEmb));
       grad_ple_bias.resize(n_ple_arg, kPleEmb);
       grad_per_om.resize(n_per_arg, k_freq_arg);
       grad_per_bias.resize(n_per_arg, d_proj_arg);
       grad_per_W.assign(n_per_arg, Eigen::MatrixXf(2 * k_freq_arg, d_proj_arg));
+      grad_cat_E.resize(std::max(0, n_cat_arg));
+      for (int c = 0; c < n_cat_arg; ++c) {
+        int crd = (c < static_cast<int>(cat_card_arg.size())) ? cat_card_arg[c] : 2;
+        int dm = (c < static_cast<int>(cat_dims_arg.size())) ? cat_dims_arg[c] : 2;
+        grad_cat_E[c].resize(crd, dm);
+      }
       grad_R_in.resize(d_in_arg, k_arg);
       grad_W1.resize(d_in_arg, h_arg);
       grad_B1.resize(h_arg, k_arg);
@@ -538,7 +584,7 @@ struct SubTrunk {
   }
 
   void compute_slice_grads(const RowMatXf& X_st_rm, const RowMatU8& ple_m_rm, const RowMatXf& ple_f_rm,
-                           const RowMatXf& X_per_rm, const RowMatXf& C_ctx_rm,
+                           const RowMatXf& X_per_rm, const RowMatU8& cat_b_rm, const RowMatXf& C_ctx_rm,
                            const std::vector<float>& ple_mean, const std::vector<float>& ple_mult,
                            const BatchPrecomp& bp, const std::vector<double>& y_work,
                            const Eigen::MatrixXd& base_work, const int* row_ids, int B,
@@ -648,6 +694,24 @@ struct SubTrunk {
             out_c[bi] = z * sig;
           }
         }
+      }
+    }
+    if (n_cat > 0) {
+      int cat_off = n_ple * kPleEmb + n_per * d_proj;
+      for (int c = 0; c < n_cat; ++c) {
+        const int dm = cat_dims[c];
+        const int crd = cat_card[c];
+        const Eigen::MatrixXf& Ec = cat_E[c].val;
+        for (int u = 0; u < dm; ++u) {
+          const float* e_col = Ec.col(u).data();
+          float* dst = sw.X_tr_b.data() + static_cast<size_t>(cat_off + u) * B;
+          for (int bi = 0; bi < B; ++bi) {
+            int r = row_ids[bi];
+            int slot = std::min(static_cast<int>(cat_b_rm(r, c)), crd - 1);
+            dst[bi] = e_col[slot];
+          }
+        }
+        cat_off += dm;
       }
     }
     if (d_train > 0 && in_thresh_u24 > 0u) {
@@ -1132,11 +1196,30 @@ struct SubTrunk {
         }
       }
     }
+    if (n_cat > 0) {
+      int cat_off = n_ple * kPleEmb + n_per * d_proj;
+      for (int c = 0; c < n_cat; ++c) {
+        const int dm = cat_dims[c];
+        const int crd = cat_card[c];
+        sg.grad_cat_E[c].setZero();
+        Eigen::MatrixXf& gEc = sg.grad_cat_E[c];
+        for (int u = 0; u < dm; ++u) {
+          const float* dx_col = sw.dX_tr_b.data() + static_cast<size_t>(cat_off + u) * B;
+          float* ge_col = gEc.col(u).data();
+          for (int bi = 0; bi < B; ++bi) {
+            int r = row_ids[bi];
+            int slot = std::min(static_cast<int>(cat_b_rm(r, c)), crd - 1);
+            ge_col[slot] += dx_col[bi];
+          }
+        }
+        cat_off += dm;
+      }
+    }
   }
 
   // Evaluate rows; optionally projects hidden state directly into out_z_nn(n_eval, q_nn) in 512-row chunks (P11)
   void eval_rows(const RowMatXf& X_st_rm, const RowMatU8& ple_m_rm, const RowMatXf& ple_f_rm,
-                 const RowMatXf& X_per_rm, const RowMatXf& C_ctx_rm,
+                 const RowMatXf& X_per_rm, const RowMatU8& cat_b_rm, const RowMatXf& C_ctx_rm,
                  const std::vector<float>& ple_mean, const std::vector<float>& ple_mult,
                  const std::vector<int>& rows,
                  Eigen::MatrixXd& out_delta,
@@ -1273,6 +1356,24 @@ struct SubTrunk {
                 out_c[bi] = z * sig;
               }
             }
+          }
+        }
+        if (n_cat > 0) {
+          int cat_off = n_ple * kPleEmb + n_per * d_proj;
+          for (int c = 0; c < n_cat; ++c) {
+            const int dm = cat_dims[c];
+            const int crd = cat_card[c];
+            const Eigen::MatrixXf& Ec = cat_E[c].val;
+            for (int u = 0; u < dm; ++u) {
+              const float* e_col = Ec.col(u).data();
+              float* dst = X_tr_c.data() + static_cast<size_t>(cat_off + u) * B;
+              for (int bi = 0; bi < B; ++bi) {
+                int r = row_ids ? row_ids[st + bi] : (st + bi);
+                int slot = std::min(static_cast<int>(cat_b_rm(r, c)), crd - 1);
+                dst[bi] = e_col[slot];
+              }
+            }
+            cat_off += dm;
           }
         }
 
@@ -1425,7 +1526,7 @@ struct SubTrunk {
   }
 
   void train_fold(const RowMatXf& X_st_rm, const RowMatU8& ple_m_rm, const RowMatXf& ple_f_rm,
-                  const RowMatXf& X_per_rm, const RowMatXf& C_ctx_rm,
+                  const RowMatXf& X_per_rm, const RowMatU8& cat_b_rm, const RowMatXf& C_ctx_rm,
                   const std::vector<float>& ple_mean, const std::vector<float>& ple_mult,
                   const std::vector<double>& y_work, const Eigen::MatrixXd& base_work,
                   const std::vector<int>& tr_rows, const std::vector<int>& va_rows,
@@ -1477,6 +1578,10 @@ struct SubTrunk {
         p_hid = (n_tr >= 50000) ? 0.05 : ((n_tr >= 5000) ? 0.08 : 0.12);
       }
     }
+    if (std::isfinite(cfg.dropout_mult) && cfg.dropout_mult >= 0.0) {
+      p_in = std::clamp(p_in * cfg.dropout_mult, 0.0, 0.35);
+      p_hid = std::clamp(p_hid * cfg.dropout_mult, 0.0, 0.50);
+    }
     const uint32_t in_thresh_u24 = (p_in > 1e-4) ? static_cast<uint32_t>(std::lround(p_in * 16777216.0)) : 0u;
     const float inv_keep_in = (p_in > 1e-4) ? static_cast<float>(1.0 / (1.0 - p_in)) : 1.0f;
     const uint32_t hid_thresh_u24 = (p_hid > 1e-4) ? static_cast<uint32_t>(std::lround(p_hid * 16777216.0)) : 0u;
@@ -1517,7 +1622,8 @@ struct SubTrunk {
     const int max_slices = (eff_batch + max_slice - 1) / max_slice;
     std::vector<SliceGrad> slice_grads(max_slices);
     for (int si = 0; si < max_slices; ++si) {
-      slice_grads[si].allocate(K, H, d_in, d_ctx, out_dim, n_ple, ple_bins, n_per, k_freq, d_proj, use_film);
+      slice_grads[si].allocate(K, H, d_in, d_ctx, out_dim, n_ple, ple_bins, n_per, k_freq, d_proj,
+                               n_cat, cat_card, cat_dims, use_film);
     }
 
     // Build flat descriptor table for parallel SliceGrad reduce + global clip + AdamW + EMA
@@ -1561,6 +1667,11 @@ struct SubTrunk {
                 use_film ? 0.5f : 0.75f, use_film ? 1.0f : 0.0f);
       for (int u = 0; u < n_per; ++u) {
         push_slot(&per_W[u], [u](SliceGrad& sg) { return &sg.grad_per_W[u]; }, 1.0f, 1.0f);
+      }
+    }
+    if (n_cat > 0) {
+      for (int c = 0; c < n_cat; ++c) {
+        push_slot(&cat_E[c], [c](SliceGrad& sg) { return &sg.grad_cat_E[c]; }, 1.0f, 0.5f);
       }
     }
     const int n_slots = static_cast<int>(slots.size());
@@ -1622,7 +1733,7 @@ struct SubTrunk {
       return 0.03 + 0.57 * 0.5 * (1.0 + std::cos(math::kPi * std::min(1.0, c2_prog)));
     };
 
-    // Active-metric damped validation helper (F3: drops redundant raw pass & uses 3 alphas at n_va >= 30k)
+    // Active-metric damped validation helper (F3: drops redundant raw pass & uses 2/3 alphas on small/large)
     auto eval_damped_va = [&](const Eigen::MatrixXd& delta_mat,
                               double& out_val_loss, double& out_alpha) {
       if (!use_film) {
@@ -1631,10 +1742,11 @@ struct SubTrunk {
         out_alpha = 1.0;
         return;
       }
+      const double ep_alphas_tiny[2] = {0.25, 0.70};
       const double ep_alphas_small[5] = {0.05, 0.15, 0.35, 0.65, 1.00};
       const double ep_alphas_large[3] = {0.25, 0.60, 1.00};
-      const double* alphas = (n_va >= 30000) ? ep_alphas_large : ep_alphas_small;
-      const int n_a = (n_va >= 30000) ? 3 : 5;
+      const double* alphas = (n_va < 200) ? ep_alphas_tiny : ((n_va >= 30000) ? ep_alphas_large : ep_alphas_small);
+      const int n_a = (n_va < 200) ? 2 : ((n_va >= 30000) ? 3 : 5);
       double best_v = std::numeric_limits<double>::infinity();
       double best_a = 1.0;
       for (int ai = 0; ai < n_a; ++ai) {
@@ -1670,7 +1782,7 @@ struct SubTrunk {
                                              (static_cast<uint64_t>(ep) << 16) ^
                                              static_cast<uint64_t>(b_idx));
           bp_shared.build(*this, ple_mean, ple_mult);
-          compute_slice_grads(X_st_rm, ple_m_rm, ple_f_rm, X_per_rm, C_ctx_rm, ple_mean, ple_mult,
+          compute_slice_grads(X_st_rm, ple_m_rm, ple_f_rm, X_per_rm, cat_b_rm, C_ctx_rm, ple_mean, ple_mult,
                               bp_shared, y_work, base_work, &perm[st], B, inv_b, task, huber_delta,
                               b_salt, in_thresh_u24, inv_keep_in, hid_thresh_u24, inv_keep_hid,
                               sw_pool[0], slice_grads[0], sample_weight);
@@ -1738,7 +1850,7 @@ struct SubTrunk {
             for (int si = 0; si < n_slices; ++si) {
               int s_off = si * max_slice;
               int Bs = std::min(max_slice, B - s_off);
-              compute_slice_grads(X_st_rm, ple_m_rm, ple_f_rm, X_per_rm, C_ctx_rm, ple_mean, ple_mult,
+              compute_slice_grads(X_st_rm, ple_m_rm, ple_f_rm, X_per_rm, cat_b_rm, C_ctx_rm, ple_mean, ple_mult,
                                   bp_shared, y_work, base_work, &perm[st + s_off], Bs, inv_b, task, huber_delta,
                                   b_salt, in_thresh_u24, inv_keep_in, hid_thresh_u24, inv_keep_hid,
                                   sw_local, slice_grads[si], sample_weight);
@@ -1786,13 +1898,13 @@ struct SubTrunk {
         adam_step += n_batches;
       }
 
-      // Strictly held-out damped fold evaluation on active metric
-      const bool dir_small_val = (!use_film && n_va < 200);
+      // Strictly held-out damped fold evaluation on active metric (EMA-only biennial on small_val to curb winner's-curse OOB optimism)
+      const bool small_val = (n_va < 200);
       double val_loss = best_val_loss, ep_alpha = 1.0;
       bool improved = false;
       bool checked_val = false;
-      if (!dir_small_val) {
-        eval_rows(X_st_rm, ple_m_rm, ple_f_rm, X_per_rm, C_ctx_rm, ple_mean, ple_mult,
+      if (!small_val) {
+        eval_rows(X_st_rm, ple_m_rm, ple_f_rm, X_per_rm, cat_b_rm, C_ctx_rm, ple_mean, ple_mult,
                   va_rows, va_delta, nullptr, nullptr, nullptr, nullptr);
         eval_damped_va(va_delta, val_loss, ep_alpha);
         checked_val = true;
@@ -1805,8 +1917,10 @@ struct SubTrunk {
           improved = true;
         }
       }
-      const bool try_ema = dir_small_val
-                               ? ((ep >= 3 && (ep % 2 == 1)) || (ep == cfg.max_epochs - 1))
+      const bool try_ema = small_val
+                               ? ((ep >= 3 && (ep % 2 == 1)) ||
+                                  (use_film && ep == cycle1_epochs - 1) ||
+                                  (ep == cfg.max_epochs - 1))
                                : (!use_film
                                       ? ((ep >= 4 && (ep % 2 == 1)) || (ep == cfg.max_epochs - 1))
                                       : ((ep >= 2) &&
@@ -1815,12 +1929,12 @@ struct SubTrunk {
       if (try_ema) {
         live_snap.capture(*this);
         apply_ema_to_model();
-        eval_rows(X_st_rm, ple_m_rm, ple_f_rm, X_per_rm, C_ctx_rm, ple_mean, ple_mult,
+        eval_rows(X_st_rm, ple_m_rm, ple_f_rm, X_per_rm, cat_b_rm, C_ctx_rm, ple_mean, ple_mult,
                   va_rows, va_delta, nullptr, nullptr, nullptr, nullptr);
         double vl_ema = 0.0, al_ema = 1.0;
         eval_damped_va(va_delta, vl_ema, al_ema);
         checked_val = true;
-        if (dir_small_val) {
+        if (small_val) {
           val_loss = vl_ema;
           ep_alpha = al_ema;
         }
@@ -1840,11 +1954,11 @@ struct SubTrunk {
       if (!use_film) {
         if (checked_val) {
           if (improved) no_imp_dir = 0;
-          else if (ep >= dir_min_es_epoch) no_imp_dir += (dir_small_val ? 2 : 1);
+          else if (ep >= dir_min_es_epoch) no_imp_dir += (small_val ? 2 : 1);
         }
-      } else if (ep >= cycle1_epochs) {
+      } else if (ep >= cycle1_epochs && checked_val) {
         if (improved) no_imp_c2 = 0;
-        else no_imp_c2++;
+        else no_imp_c2 += (small_val ? 2 : 1);
       }
 
       if (cfg.verbose >= 3 && checked_val &&
@@ -1863,7 +1977,7 @@ struct SubTrunk {
       if (!use_film) {
         if (no_imp_dir >= std::max(4, cfg.patience)) break;
       } else {
-        if (ep < cycle1_epochs - 1 && ep >= 3 && best_epoch == 0 &&
+        if (ep < cycle1_epochs - 1 && ep >= 3 && best_epoch == 0 && checked_val &&
             (!std::isfinite(val_loss) || val_loss > base_val_loss * 1.05)) {
           break;
         }
@@ -1887,13 +2001,13 @@ struct SubTrunk {
       }
     }
 
-    // Weight-Space Snapshot Averaging (SWA-2) across Cycle 1 & Cycle 2 best checkpoints (ResidualMLP only)
-    if (use_film && best_epoch > cycle1_epochs && c1_best_epoch > 0) {
+    // Weight-Space Snapshot Averaging (SWA-2) across Cycle 1 & Cycle 2 best checkpoints (ResidualMLP only, n_va >= 200)
+    if (use_film && n_va >= 200 && best_epoch > cycle1_epochs && c1_best_epoch > 0) {
       Snapshot c2_snap = best_snap;
       const float swa_lambdas[2] = {0.5f, 0.7f};
       for (float lam_b : swa_lambdas) {
         Snapshot::blend_from(c1_snap, c2_snap, lam_b, *this);
-        eval_rows(X_st_rm, ple_m_rm, ple_f_rm, X_per_rm, C_ctx_rm, ple_mean, ple_mult,
+        eval_rows(X_st_rm, ple_m_rm, ple_f_rm, X_per_rm, cat_b_rm, C_ctx_rm, ple_mean, ple_mult,
                   va_rows, va_delta, nullptr, nullptr, nullptr, nullptr);
         double vl = 0.0, lam_a = 1.0;
         eval_damped_va(va_delta, vl, lam_a);
@@ -1945,6 +2059,8 @@ struct SubTrunk {
           chosen_alpha = cand_a;
         }
       } else {
+        const bool tiny_va_res = (n_va < 200);
+        const double cls_reg_a = (tiny_va_res ? 3.0 : 1.5) / std::max(10.0, eff_va_n);
         double a_opt = 0.0;
         if (task == TaskType::Regression) {
           double ss_d = 0.0, dot_rd = 0.0, ss_r = 0.0;
@@ -1956,10 +2072,10 @@ struct SubTrunk {
             ss_d += wi * d_i * d_i;
             dot_rd += wi * r_i * d_i;
           }
-          double reg_a = 2.0 * std::max(1e-8, ss_r / std::max(10.0, eff_va_n));
+          double reg_a = (tiny_va_res ? 4.0 : 2.0) * std::max(1e-8, ss_r / std::max(10.0, eff_va_n));
           a_opt = (ss_d > 1e-12) ? std::clamp(dot_rd / (ss_d + reg_a), 0.0, 1.0) : 0.0;
         } else if (task == TaskType::Binary) {
-          double reg_a = 1.5 / std::max(10.0, eff_va_n);
+          double reg_a = cls_reg_a;
           double a_cur = 0.5;
           for (int it = 0; it < 6; ++it) {
             double g_a = reg_a * a_cur, h_a = reg_a + 1e-6;
@@ -1977,7 +2093,7 @@ struct SubTrunk {
           }
           a_opt = a_cur;
         } else {
-          double reg_a = 1.5 / std::max(10.0, eff_va_n);
+          double reg_a = cls_reg_a;
           double a_cur = 0.5;
           std::vector<double> rp(out_dim);
           for (int it = 0; it < 6; ++it) {
@@ -2019,7 +2135,7 @@ struct SubTrunk {
         }
 
         if (a_opt > 0.02) {
-          double cand_a = std::clamp(a_opt * 0.90, 0.0, 1.0);
+          double cand_a = std::clamp(a_opt * (tiny_va_res ? 0.80 : 0.90), 0.0, 1.0);
           va_eta.noalias() = base_va + cand_a * va_delta;
           double beta_ref = 1.0, beta_cand = 1.0;
           if (use_ts) {
@@ -2028,7 +2144,8 @@ struct SubTrunk {
           }
           math::PairedOOFResult pr = math::eval_paired_oof_improvement(
               task, n_va, out_dim, base_va.data(), va_eta.data(), y_va.data(), beta_ref, beta_cand, sw_va_ptr);
-          if (std::isfinite(pr.cand_loss) && pr.mean_d > 0.0 && pr.t_stat > 0.75) {
+          double t_req = tiny_va_res ? 1.05 : 0.75;
+          if (std::isfinite(pr.cand_loss) && pr.mean_d > 0.0 && pr.t_stat > t_req) {
             chosen_alpha = cand_a;
           }
         }
@@ -2092,6 +2209,15 @@ public:
   int k_freq = 8;
   int d_proj = 2;
 
+  std::vector<int> cat_cols;
+  std::vector<int> cat_card;
+  std::vector<int> cat_dims;
+  int d_cat_emb = 0;
+
+  std::vector<int> qnorm_col_nbins;
+  Eigen::VectorXd qnorm_mean;
+  Eigen::VectorXd qnorm_inv_std;
+
   Eigen::VectorXd ctx_mean;
   Eigen::VectorXd ctx_inv_std;
 
@@ -2107,6 +2233,20 @@ public:
   bool active_model = false;
   bool use_film_cfg = true;
 
+  inline float eval_qnorm_col(const EncodedGrid& grid, int j, int i) const noexcept {
+    int nb = (j >= 0 && j < static_cast<int>(qnorm_col_nbins.size())) ? qnorm_col_nbins[j] : 0;
+    if (nb <= 0) return grid.z_soft(i, j);
+    uint8_t b = grid.bin_col(j)[i];
+    if (b == kMissingBin) return 0.0f;
+    double u = std::clamp((static_cast<double>(b) + static_cast<double>(grid.fracs(i, j))) /
+                              static_cast<double>(nb),
+                          1e-5, 1.0 - 1e-5);
+    double qn = math::norm_inv_cdf(u);
+    double mu = (j < qnorm_mean.size()) ? qnorm_mean(j) : 0.0;
+    double inv_s = (j < qnorm_inv_std.size()) ? qnorm_inv_std(j) : 1.0;
+    return math::soft_clip_f(static_cast<float>((qn - mu) * inv_s), 6.0f);
+  }
+
   Eigen::MatrixXf build_static_inputs(const EncodedGrid& grid,
                                       bool apply_std = true, bool use_train_oof = false) const {
     int N = grid.n_rows;
@@ -2117,15 +2257,20 @@ public:
     const int miss_off = n_cols;
     const int te_off = miss_off + n_miss_cols;
     const int knot_off = te_off + n_te_cols;
+    const bool has_qnorm = (static_cast<int>(qnorm_col_nbins.size()) == n_cols);
 
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if (n_cols >= 4 && N >= 256)
 #endif
     for (int j = 0; j < n_cols; ++j) {
       float g = static_cast<float>(eb_gate(j));
-      const float* zc = grid.z_soft.col(j).data();
       float* dst = X_st.col(j).data();
-      for (int i = 0; i < N; ++i) dst[i] = zc[i] * g;
+      if (has_qnorm && qnorm_col_nbins[j] > 0) {
+        for (int i = 0; i < N; ++i) dst[i] = eval_qnorm_col(grid, j, i) * g;
+      } else {
+        const float* zc = grid.z_soft.col(j).data();
+        for (int i = 0; i < N; ++i) dst[i] = zc[i] * g;
+      }
     }
 
     for (int m = 0; m < n_miss_cols; ++m) {
@@ -2170,6 +2315,25 @@ public:
     int c = knot_off + 2 * n_knots;
     while (c < d_static) X_st.col(c++).setZero();
     return X_st;
+  }
+
+  RowMatU8 build_cat_bins(const EncodedGrid& grid) const {
+    const int N = grid.n_rows;
+    const int n_cat = static_cast<int>(cat_cols.size());
+    RowMatU8 out(N, n_cat);
+    if (N <= 0 || n_cat <= 0) return out;
+    for (int i = 0; i < N; ++i) {
+      uint8_t* dst = out.row(i).data();
+      for (int c = 0; c < n_cat; ++c) {
+        int j = cat_cols[c];
+        int max_valid = std::max(1, cat_card[c] - 1);
+        uint8_t b = (j >= 0 && j < grid.n_cols) ? grid.bin_col(j)[i] : kMissingBin;
+        dst[c] = (b == kMissingBin || static_cast<int>(b) >= max_valid)
+                     ? static_cast<uint8_t>(max_valid)
+                     : b;
+      }
+    }
+    return out;
   }
 
   void build_ple_coords(const EncodedGrid& grid, RowMatU8& ple_m_rm, RowMatXf& ple_f_rm) const {
@@ -2249,6 +2413,8 @@ public:
     int n_per = 0;
     int k_freq = 8;
     int d_proj = 2;
+    int n_cat = 0;
+    int d_cat_emb = 0;
     int d_static = 1;
     int d_train = 0;
     int d_in = 1;
@@ -2261,6 +2427,12 @@ public:
     std::vector<int> ple_cols;
     std::vector<int> ple_col_nbins;
     std::vector<int> per_cols;
+    std::vector<int> cat_cols;
+    std::vector<int> cat_card;
+    std::vector<int> cat_dims;
+    std::vector<int> qnorm_col_nbins;
+    Eigen::VectorXd qnorm_mean;
+    Eigen::VectorXd qnorm_inv_std;
     std::vector<float> ple_mean;
     std::vector<float> ple_mult;
 
@@ -2268,6 +2440,7 @@ public:
     RowMatU8 ple_m_rm;
     RowMatXf ple_f_rm;
     RowMatXf X_per_rm;
+    RowMatU8 cat_b_rm;
 
     static InputBundle build(const DualFeatureGrid& feature_grid, const EncodedGrid& grid,
                              const SpectralAnchor& anchor, const TrunkConfig& cfg,
@@ -2291,6 +2464,11 @@ public:
 
       b.disc_te = anchor.disc_te;
       b.n_te_cols = b.disc_te.n_te_cols;
+
+      auto is_nom_cat = [&](int j) -> bool {
+        return j >= 0 && j < static_cast<int>(feature_grid.cols.size()) &&
+               feature_grid.cols[j].is_categorical && feature_grid.cols[j].n_unique >= 3;
+      };
 
       std::vector<double> comb_imp(b.n_cols, 0.0);
       {
@@ -2319,10 +2497,31 @@ public:
         return a < c;
       });
 
+      for (int u = 0; u < b.n_cols; ++u) {
+        int j = order[u];
+        if (is_nom_cat(j) && feature_grid.cols[j].n_bins <= 254) {
+          int nb = std::max(2, feature_grid.cols[j].n_bins);
+          int dm = std::clamp((nb + 1) / 2, 2, 6);
+          b.cat_cols.push_back(j);
+          b.cat_card.push_back(nb + 1);
+          b.cat_dims.push_back(dm);
+          b.d_cat_emb += dm;
+        }
+      }
+      b.n_cat = static_cast<int>(b.cat_cols.size());
+
       int n_tr_est = N - N / k_folds;
       int embed_cap = (is_direct && N >= 1000) ? std::max(32, n_tr_est / 3) : std::max(16, n_tr_est / 6);
       int knot_cap = std::max(0, std::min({cfg.max_tree_knots, std::max(4, N / 30), embed_cap / 4}));
-      b.knots = feature_grid.top_knots(knot_cap);
+      if (knot_cap > 0) {
+        auto raw_knots = feature_grid.top_knots(knot_cap + 8);
+        for (const auto& kn : raw_knots) {
+          if (!is_nom_cat(kn.col)) {
+            b.knots.push_back(kn);
+            if (static_cast<int>(b.knots.size()) >= knot_cap) break;
+          }
+        }
+      }
       int rem_cap = std::max(0, embed_cap - 2 * static_cast<int>(b.knots.size()));
 
       b.ple_bins = (N >= 1000) ? std::max(4, cfg.ple_bins)
@@ -2334,6 +2533,7 @@ public:
         int j = order[u];
         if (j < static_cast<int>(feature_grid.cols.size()) &&
             !feature_grid.cols[j].is_constant &&
+            !is_nom_cat(j) &&
             feature_grid.cols[j].n_bins > 2) {
           b.ple_cols.push_back(j);
           b.ple_col_nbins.push_back(feature_grid.cols[j].n_bins);
@@ -2343,13 +2543,76 @@ public:
       int rem_per_cap = std::max(0, rem_cap - b.n_ple * SubTrunk::kPleEmb);
       b.k_freq = std::max(1, cfg.periodic_k_freq);
       b.d_proj = std::max(1, cfg.periodic_d_proj);
-      b.n_per = std::max(0, std::min({b.n_cols, std::max(0, cfg.max_periodic_cols),
-                                      rem_per_cap / b.d_proj, std::max(2, N / 25)}));
-      b.per_cols.assign(order.begin(), order.begin() + b.n_per);
+      int per_lim = std::max(0, std::min({b.n_cols, std::max(0, cfg.max_periodic_cols),
+                                          rem_per_cap / b.d_proj, std::max(2, N / 25)}));
+      for (int u = 0; u < b.n_cols && static_cast<int>(b.per_cols.size()) < per_lim; ++u) {
+        int j = order[u];
+        if (j < static_cast<int>(feature_grid.cols.size()) &&
+            !feature_grid.cols[j].is_constant &&
+            !is_nom_cat(j)) {
+          b.per_cols.push_back(j);
+        }
+      }
+      b.n_per = static_cast<int>(b.per_cols.size());
+
+      b.qnorm_col_nbins.assign(b.n_cols, 0);
+      b.qnorm_mean = Eigen::VectorXd::Zero(b.n_cols);
+      b.qnorm_inv_std = Eigen::VectorXd::Ones(b.n_cols);
+      if (cfg.use_qnorm) {
+        for (int j = 0; j < b.n_cols && j < static_cast<int>(feature_grid.cols.size()); ++j) {
+          const ColumnSummary& cs = feature_grid.cols[j];
+          if (!cs.is_constant && !cs.is_categorical && !cs.is_discrete && cs.n_bins >= 8) {
+            b.qnorm_col_nbins[j] = cs.n_bins;
+          }
+        }
+        ModulatedTrunk qspec;
+        qspec.n_cols = b.n_cols;
+        qspec.qnorm_col_nbins = b.qnorm_col_nbins;
+        qspec.qnorm_mean = b.qnorm_mean;
+        qspec.qnorm_inv_std = b.qnorm_inv_std;
+        const int n_scan_q = std::min(N, 32768);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1) if (b.n_cols >= 2 && n_scan_q >= 256)
+#endif
+        for (int j = 0; j < b.n_cols; ++j) {
+          if (b.qnorm_col_nbins[j] <= 0) continue;
+          const int nb = b.qnorm_col_nbins[j];
+          const uint8_t* bcol = grid.bin_col(j);
+          const float* fcol = grid.fracs.col(j).data();
+          std::vector<double> qv(n_scan_q, 0.0);
+          double s = 0.0;
+          for (int si = 0; si < n_scan_q; ++si) {
+            int r = (n_scan_q == N) ? si : static_cast<int>((static_cast<int64_t>(si) * N) / n_scan_q);
+            uint8_t bv = bcol[r];
+            double val = 0.0;
+            if (bv != kMissingBin) {
+              double u = std::clamp((static_cast<double>(bv) + static_cast<double>(fcol[r])) /
+                                        static_cast<double>(nb),
+                                    1e-5, 1.0 - 1e-5);
+              val = math::norm_inv_cdf(u);
+            }
+            qv[si] = val;
+            s += val;
+          }
+          double mu = s / static_cast<double>(n_scan_q);
+          double ss = 0.0;
+          for (int si = 0; si < n_scan_q; ++si) {
+            double d = qv[si] - mu;
+            ss += d * d;
+          }
+          double sd = (n_scan_q > 1) ? std::sqrt(ss / static_cast<double>(n_scan_q - 1)) : 1.0;
+          if (sd > 1e-6 && std::isfinite(sd)) {
+            b.qnorm_mean(j) = mu;
+            b.qnorm_inv_std(j) = 1.0 / sd;
+          } else {
+            b.qnorm_col_nbins[j] = 0;
+          }
+        }
+      }
 
       int n_knot_cols = 2 * static_cast<int>(b.knots.size());
       b.d_static = std::max(1, b.n_cols + b.n_miss_cols + b.n_te_cols + n_knot_cols);
-      b.d_train = b.n_ple * SubTrunk::kPleEmb + b.n_per * b.d_proj;
+      b.d_train = b.n_ple * SubTrunk::kPleEmb + b.n_per * b.d_proj + b.d_cat_emb;
       b.d_in = std::max(1, b.d_static + b.d_train);
 
       ModulatedTrunk spec;
@@ -2363,6 +2626,13 @@ public:
       spec.ple_cols = b.ple_cols;
       spec.ple_col_nbins = b.ple_col_nbins;
       spec.ple_bins = b.ple_bins;
+      spec.cat_cols = b.cat_cols;
+      spec.cat_card = b.cat_card;
+      spec.cat_dims = b.cat_dims;
+      spec.d_cat_emb = b.d_cat_emb;
+      spec.qnorm_col_nbins = b.qnorm_col_nbins;
+      spec.qnorm_mean = b.qnorm_mean;
+      spec.qnorm_inv_std = b.qnorm_inv_std;
 
       Eigen::MatrixXf X_st_raw = spec.build_static_inputs(grid, false, true);
       b.knot_mean = Eigen::VectorXd::Zero(n_knot_cols);
@@ -2433,13 +2703,20 @@ public:
         X_per.setZero();
       } else {
         for (int u = 0; u < b.n_per; ++u) {
-          const float* zc = grid.z_soft.col(b.per_cols[u]).data();
-          std::memcpy(X_per.col(u).data(), zc, static_cast<size_t>(N) * sizeof(float));
+          int j = b.per_cols[u];
+          float* dst = X_per.col(u).data();
+          if (b.qnorm_col_nbins[j] > 0) {
+            for (int i = 0; i < N; ++i) dst[i] = spec.eval_qnorm_col(grid, j, i);
+          } else {
+            const float* zc = grid.z_soft.col(j).data();
+            std::memcpy(dst, zc, static_cast<size_t>(N) * sizeof(float));
+          }
         }
       }
 
       b.X_st_rm = transpose_to_rowmajor(X_st_raw);
       b.X_per_rm = (b.n_per > 0) ? transpose_to_rowmajor(X_per) : RowMatXf(N, 0);
+      b.cat_b_rm = spec.build_cat_bins(grid);
       return b;
     }
   };
@@ -2512,6 +2789,13 @@ public:
     per_cols = bundle.per_cols;
     k_freq = bundle.k_freq;
     d_proj = bundle.d_proj;
+    cat_cols = bundle.cat_cols;
+    cat_card = bundle.cat_card;
+    cat_dims = bundle.cat_dims;
+    d_cat_emb = bundle.d_cat_emb;
+    qnorm_col_nbins = bundle.qnorm_col_nbins;
+    qnorm_mean = bundle.qnorm_mean;
+    qnorm_inv_std = bundle.qnorm_inv_std;
     d_static = bundle.d_static;
     d_train = bundle.d_train;
     d_in = bundle.d_in;
@@ -2645,11 +2929,15 @@ public:
     } else {
       st.eff_wd = std::clamp(0.15 * std::sqrt(static_cast<double>(d_in) / std::max(100.0, 0.75 * N)), 0.04, 0.40);
     }
+    if (cfg.weight_decay < 0.0 && std::isfinite(cfg.wd_mult) && cfg.wd_mult > 0.0) {
+      st.eff_wd = std::clamp(st.eff_wd * std::clamp(cfg.wd_mult, 0.05, 10.0), 1e-4, 1.0);
+    }
 
     fold_trunks.resize(k_folds);
     for (int f = 0; f < k_folds; ++f) {
       std::mt19937 rng_f(static_cast<uint32_t>(seed + 907 + f * 131));
       fold_trunks[f].init_weights(K, H, d_static, bundle.n_ple, ple_bins, bundle.n_per, k_freq, d_proj,
+                                  bundle.n_cat, cat_card, cat_dims,
                                   d_ctx, out_dim, use_film_cfg, rng_f);
     }
     return st;
@@ -2685,8 +2973,8 @@ public:
           Eigen::MatrixXd fd(nv, out_dim);
           Eigen::VectorXd fs(nv);
           fh_va[f].resize(nv, H);
-          fold_trunks[f].eval_rows(bundle.X_st_rm, bundle.ple_m_rm, bundle.ple_f_rm, bundle.X_per_rm, st.C_ctx_rm,
-                                   ple_mean, ple_mult, st.va_rows[f], fd,
+          fold_trunks[f].eval_rows(bundle.X_st_rm, bundle.ple_m_rm, bundle.ple_f_rm, bundle.X_per_rm, bundle.cat_b_rm,
+                                   st.C_ctx_rm, ple_mean, ple_mult, st.va_rows[f], fd,
                                    nullptr, nullptr, nullptr, &fh_va[f], &fs);
           for (int vi = 0; vi < nv; ++vi) {
             int r = st.va_rows[f][vi];
@@ -2709,8 +2997,11 @@ public:
                               : math::compute_task_loss_from_eta(task, N, out_dim, oob_eta_work.data(), st.y_work.data(), st.sample_weight);
       math::PairedOOFResult pr = math::eval_paired_oof_improvement(
           task, N, out_dim, st.base_work.data(), oob_eta_work.data(), st.y_work.data(), beta_base, beta_cand, st.sample_weight);
+      const double global_t_min = use_film_cfg
+                                      ? ((N < 1200) ? 2.15 : ((N < 4000) ? 1.55 : 1.28))
+                                      : 1.28;
       global_ok = std::isfinite(final_oob_loss) && std::isfinite(pr.cand_loss) &&
-                  (pr.mean_d > 0.0) && (pr.t_stat > 1.28);
+                  (pr.mean_d > 0.0) && (pr.t_stat > global_t_min);
     }
 
     if (!global_ok) {
@@ -2770,7 +3061,7 @@ public:
 
     if (active_model) {
       res.train_psi_nn = fit_and_project_neural_latent(
-          bundle.X_st_rm, bundle.ple_m_rm, bundle.ple_f_rm, bundle.X_per_rm, st.C_ctx_rm,
+          bundle.X_st_rm, bundle.ple_m_rm, bundle.ple_f_rm, bundle.X_per_rm, bundle.cat_b_rm, st.C_ctx_rm,
           st.va_rows, fh_va, parallel_within_fold, psi0_anchor);
     } else {
       q_nn = 4;
@@ -2850,7 +3141,7 @@ public:
       auto run_seq = [&](ModulatedTrunk& tr, const InputBundle& bnd, const FitState& st) {
         int n_act_so_far = 0;
         for (int f = 0; f < tr.k_folds; ++f) {
-          tr.fold_trunks[f].train_fold(bnd.X_st_rm, bnd.ple_m_rm, bnd.ple_f_rm, bnd.X_per_rm, st.C_ctx_rm,
+          tr.fold_trunks[f].train_fold(bnd.X_st_rm, bnd.ple_m_rm, bnd.ple_f_rm, bnd.X_per_rm, bnd.cat_b_rm, st.C_ctx_rm,
                                        tr.ple_mean, tr.ple_mult, st.y_work, st.base_work,
                                        st.tr_rows[f], st.va_rows[f], tr.task, st.cfg, st.eff_wd, st.huber_delta,
                                        st.out_lr_scale, st.seed + 1777 + f * 313, f, tr.y_std, true, st.sample_weight);
@@ -2897,7 +3188,7 @@ public:
           const InputBundle* bnd = tasks[ti].bnd;
           const FitState* st = tasks[ti].st;
           int f = tasks[ti].f;
-          tr->fold_trunks[f].train_fold(bnd->X_st_rm, bnd->ple_m_rm, bnd->ple_f_rm, bnd->X_per_rm, st->C_ctx_rm,
+          tr->fold_trunks[f].train_fold(bnd->X_st_rm, bnd->ple_m_rm, bnd->ple_f_rm, bnd->X_per_rm, bnd->cat_b_rm, st->C_ctx_rm,
                                         tr->ple_mean, tr->ple_mult, st->y_work, st->base_work,
                                         st->tr_rows[f], st->va_rows[f], tr->task, st->cfg, st->eff_wd, st->huber_delta,
                                         st->out_lr_scale, st->seed + 1777 + f * 313, f, tr->y_std, false, st->sample_weight);
@@ -2945,12 +3236,20 @@ public:
     RowMatXf X_per_rm(N, n_per);
     if (n_per > 0) {
       Eigen::MatrixXf X_per(N, n_per);
+      const bool has_qn = (static_cast<int>(qnorm_col_nbins.size()) == n_cols);
       for (int u = 0; u < n_per; ++u) {
-        const float* zc = grid.z_soft.col(per_cols[u]).data();
-        std::memcpy(X_per.col(u).data(), zc, static_cast<size_t>(N) * sizeof(float));
+        int j = per_cols[u];
+        float* dst = X_per.col(u).data();
+        if (has_qn && qnorm_col_nbins[j] > 0) {
+          for (int i = 0; i < N; ++i) dst[i] = eval_qnorm_col(grid, j, i);
+        } else {
+          const float* zc = grid.z_soft.col(j).data();
+          std::memcpy(dst, zc, static_cast<size_t>(N) * sizeof(float));
+        }
       }
       X_per_rm = transpose_to_rowmajor(X_per);
     }
+    RowMatU8 cat_b_rm = build_cat_bins(grid);
 
     std::vector<int> empty_rows;
     std::vector<Eigen::MatrixXd> fd_folds(k_folds);
@@ -2974,7 +3273,7 @@ public:
 #endif
     for (int f = 0; f < k_folds; ++f) {
       if (fold_trunks[f].active) {
-        fold_trunks[f].eval_rows(X_st_rm, ple_m_rm, ple_f_rm, X_per_rm, C_ctx_rm,
+        fold_trunks[f].eval_rows(X_st_rm, ple_m_rm, ple_f_rm, X_per_rm, cat_b_rm, C_ctx_rm,
                                  ple_mean, ple_mult, empty_rows, fd_folds[f],
                                  need_z ? &fold_P_nn[f] : nullptr,
                                  need_z ? &fold_h_mean[f] : nullptr,
@@ -3014,6 +3313,7 @@ private:
                                                 const RowMatU8& ple_m_rm,
                                                 const RowMatXf& ple_f_rm,
                                                 const RowMatXf& X_per_rm,
+                                                const RowMatU8& cat_b_rm,
                                                 const RowMatXf& C_ctx_rm,
                                                 const std::vector<std::vector<int>>& va_rows,
                                                 const std::vector<Eigen::MatrixXd>& fh_va,
@@ -3054,7 +3354,7 @@ private:
 #endif
     for (int f = 0; f < k_folds; ++f) {
       if (!fold_trunks[f].active) continue;
-      fold_trunks[f].eval_rows(X_st_rm, ple_m_rm, ple_f_rm, X_per_rm, C_ctx_rm,
+      fold_trunks[f].eval_rows(X_st_rm, ple_m_rm, ple_f_rm, X_per_rm, cat_b_rm, C_ctx_rm,
                                ple_mean, ple_mult, align_rows, fd_align[f],
                                nullptr, nullptr, nullptr, &fh_align[f]);
     }

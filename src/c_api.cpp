@@ -96,6 +96,47 @@ int tabweave_set_tree_options(tabweave_handle handle,
   return 0;
 }
 
+int tabweave_set_hpo_options(tabweave_handle handle,
+                             double lambda_l1, double min_split_t2,
+                             double colsample_bynode, double nystrom_bw_mult,
+                             int direct_hidden_dim, int k_pathways,
+                             double nn_wd_mult, double nn_dropout_mult,
+                             int obv_depth, int obv_rounds) {
+  if (!handle || !std::isfinite(lambda_l1) || !std::isfinite(min_split_t2) ||
+      !std::isfinite(colsample_bynode) || !std::isfinite(nystrom_bw_mult) ||
+      !std::isfinite(nn_wd_mult) || !std::isfinite(nn_dropout_mult)) {
+    return -1;
+  }
+  auto* w = static_cast<TabWeaveWrapper*>(handle);
+  w->cfg.lambda_l1 = lambda_l1;
+  w->cfg.min_split_t2 = min_split_t2;
+  w->cfg.colsample_bynode = colsample_bynode;
+  w->cfg.nystrom_bw_mult = nystrom_bw_mult;
+  w->cfg.direct_hidden_dim = direct_hidden_dim;
+  w->cfg.k_pathways = k_pathways;
+  w->cfg.nn_wd_mult = nn_wd_mult;
+  w->cfg.nn_dropout_mult = nn_dropout_mult;
+  w->cfg.obv_depth = obv_depth;
+  w->cfg.obv_rounds = obv_rounds;
+  return 0;
+}
+
+int tabweave_set_categorical_cols(tabweave_handle handle,
+                                  const int* cat_cols, int n_cat_cols) {
+  if (!handle || n_cat_cols < 0 || (n_cat_cols > 0 && !cat_cols)) return -1;
+  auto* w = static_cast<TabWeaveWrapper*>(handle);
+  try {
+    w->cfg.cat_cols.clear();
+    w->cfg.cat_cols.reserve(static_cast<size_t>(n_cat_cols));
+    for (int i = 0; i < n_cat_cols; ++i) {
+      if (cat_cols[i] >= 0) w->cfg.cat_cols.push_back(cat_cols[i]);
+    }
+    return 0;
+  } catch (...) {
+    return -2;
+  }
+}
+
 int tabweave_set_metric(tabweave_handle handle, int use_ts_refinement) {
   if (!handle) return -1;
   auto* w = static_cast<TabWeaveWrapper*>(handle);

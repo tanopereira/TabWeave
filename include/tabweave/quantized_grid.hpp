@@ -26,6 +26,7 @@ struct ColumnSummary {
   int n_bins = 1;
   int n_unique = 0;
   bool is_discrete = false;
+  bool is_categorical = false;
   bool is_hi_card_int = false;
   int hi_card_idx = -1;
   std::vector<int64_t> hi_card_keys;
@@ -87,13 +88,16 @@ public:
   std::vector<ColumnSummary> cols;
   std::vector<int> missing_cols; // raw column indices that have missingness in train
   std::vector<int> hi_card_cols; // raw column indices with high-cardinality integer categories
+  std::vector<uint8_t> explicit_cat_mask; // 1 if explicitly marked nominal categorical
   std::vector<SplitKnot> discovered_knots;
   std::vector<double> feat_gain_totals;
 
-  void fit(const double* X_col_major, int N, int D, int max_b = 254, int max_sample = 0) {
+  void fit(const double* X_col_major, int N, int D, int max_b = 254, int max_sample = 0,
+           const std::vector<int>* explicit_cat_cols = nullptr) {
     cols.clear();
     missing_cols.clear();
     hi_card_cols.clear();
+    explicit_cat_mask.clear();
     discovered_knots.clear();
     feat_gain_totals.clear();
     if (N <= 0 || D <= 0) {
@@ -103,6 +107,12 @@ public:
     n_cols = D;
     max_bins = std::clamp(std::min(max_b, std::max(32, N / 4)), 4, 254);
     cols.assign(D, ColumnSummary{});
+    explicit_cat_mask.assign(D, 0u);
+    if (explicit_cat_cols) {
+      for (int cj : *explicit_cat_cols) {
+        if (cj >= 0 && cj < D) explicit_cat_mask[cj] = 1u;
+      }
+    }
     feat_gain_totals.assign(D, 0.0);
     const int n_scan = (max_sample > 0 && N > max_sample) ? max_sample : N;
 
@@ -131,6 +141,7 @@ public:
       }
 
       ColumnSummary& cs = cols[j];
+      cs.is_categorical = (explicit_cat_mask[j] != 0u);
       cs.missing_frac = static_cast<double>(n_miss) / static_cast<double>(n_scan);
       cs.has_missing = (n_miss > 0);
 
@@ -197,9 +208,11 @@ public:
 
         if (static_cast<int>(uniq.size()) <= max_bins) {
           cs.n_unique = static_cast<int>(uniq.size());
-          cs.is_discrete = (cs.n_unique >= 3 && cs.n_unique <= 64) ||
-                           (all_int && cs.n_unique >= 65 && cs.n_unique <= max_bins &&
-                            nf >= 5 * cs.n_unique && N >= 300);
+          cs.is_discrete = cs.is_categorical
+                               ? (cs.n_unique >= 2)
+                               : ((cs.n_unique >= 3 && cs.n_unique <= 64) ||
+                                  (all_int && cs.n_unique >= 65 && cs.n_unique <= max_bins &&
+                                   nf >= 5 * cs.n_unique && N >= 300));
           cs.edges.reserve(uniq.size() + 1);
           cs.edges.push_back(uniq.front() - 1.0);
           for (size_t k = 0; k + 1 < uniq.size(); ++k) {
@@ -210,7 +223,7 @@ public:
           cs.n_unique = static_cast<int>(uniq.size());
           cs.is_discrete = false;
           // Skewness-triggered signed-log normalization for heavy-tailed continuous columns (F8)
-          if (sd > 1e-12) {
+          if (!cs.is_categorical && sd > 1e-12) {
             double m3 = 0.0;
             double inv_sd = 1.0 / sd;
             for (int i = 0; i < nf; ++i) {
@@ -256,7 +269,8 @@ public:
           }
           const int k_runs = static_cast<int>(runs.size());
           cs.n_unique = k_runs;
-          if (all_int && N >= 1000 && k_runs > max_bins && k_runs <= 2048 && nf >= 5 * k_runs) {
+          if (all_int && (cs.is_categorical || N >= 1000) && k_runs > max_bins && k_runs <= 2048 &&
+              (cs.is_categorical || nf >= 5 * k_runs)) {
             cs.is_hi_card_int = true;
             cs.hi_card_keys.reserve(k_runs);
             for (int r = 0; r < k_runs; ++r) {
@@ -464,7 +478,9 @@ public:
         }
 
         if (dst_z) {
-          dst_z[i] = static_cast<float>(cs.transform_z(v, soft_clip_bound));
+          dst_z[i] = (cs.is_categorical && cs.n_unique >= 3)
+                         ? 0.0f
+                         : static_cast<float>(cs.transform_z(v, soft_clip_bound));
         }
 
         if (nb <= 1) {
@@ -568,7 +584,14 @@ struct DiscreteTargetEncoder {
 
     const int N = grid.n_rows;
     const int D = grid.n_cols;
-    if (N < 60 || D <= 0) return;
+    bool any_nom_cat = false;
+    for (const auto& cs : grid_spec.cols) {
+      if (cs.is_categorical && cs.n_unique >= 3) {
+        any_nom_cat = true;
+        break;
+      }
+    }
+    if ((any_nom_cat ? (N < 40) : (N < 60)) || D <= 0) return;
 
     n_channels = (task == TaskType::Multiclass) ? std::min(std::max(2, out_dim), 6) : 1;
     Eigen::MatrixXd Y_ch(N, n_channels);
@@ -690,7 +713,10 @@ struct DiscreteTargetEncoder {
       }
 
       const double prior_w = (nb > 32) ? 20.0 : 12.0;
-      const double col_r2_thresh = (nb > 32) ? std::max(r2_thresh, 0.002) : r2_thresh;
+      const bool is_nom_cat = (cs.is_categorical && cs.n_unique >= 3);
+      const double col_r2_thresh = is_nom_cat
+                                       ? (1.0 / static_cast<double>(N))
+                                       : ((nb > 32) ? std::max(r2_thresh, 0.002) : r2_thresh);
       std::vector<double> tot_sum(ns, 0.0);
       std::vector<double> fold_sum(static_cast<size_t>(k_cv_use) * ns, 0.0);
       std::vector<double> val_fs(static_cast<size_t>(k_cv_use) * ns, 0.0);
@@ -781,9 +807,10 @@ struct DiscreteTargetEncoder {
     }
     if (cands.empty()) return;
     std::sort(cands.begin(), cands.end(), cand_better);
-    if (cands.size() > 12) cands.resize(12);
+    const int max_te_keep = any_nom_cat ? 24 : 12;
+    if (static_cast<int>(cands.size()) > max_te_keep) cands.resize(max_te_keep);
 
-    const int keep = std::min(12, static_cast<int>(cands.size()));
+    const int keep = std::min(max_te_keep, static_cast<int>(cands.size()));
     n_te_cols = keep;
     source_cols.resize(keep);
     hi_card_slot_idx.resize(keep);
