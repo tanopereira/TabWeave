@@ -299,6 +299,13 @@ def _get_lib() -> _TabWeaveLib:
     return _LIB_SINGLETON
 
 
+# Preload libtabweave before external OpenMP runtimes (e.g., PyTorch on macOS) are imported.
+try:
+    _get_lib()
+except FileNotFoundError:
+    pass
+
+
 def _to_col_major_buffer(X) -> Tuple[ctypes.Array, int, int, Optional[object]]:
     if _HAS_NUMPY and (isinstance(X, np.ndarray) or hasattr(X, "to_numpy") or hasattr(X, "__array__")):
         raw_arr = X.to_numpy() if hasattr(X, "to_numpy") else np.asarray(X)
@@ -459,6 +466,7 @@ class _BaseTabWeave(_SkBaseEstimator):
         self.oof_predictions_: Any = None
         self.blend_weights_: Dict[str, float] = {}
         self.feature_names_: Optional[List[str]] = None
+        self._df_columns_: Optional[List[Any]] = None
         self.cat_col_indices_: List[int] = []
         self.cat_categories_: Dict[int, Dict[Any, int]] = {}
 
@@ -495,12 +503,18 @@ class _BaseTabWeave(_SkBaseEstimator):
                 if len(set(cols)) != len(cols):
                     raise ValueError("DataFrame contains duplicate column names")
                 self.feature_names_ = cols
+                self._df_columns_ = list(X.columns)
             else:
-                if self.feature_names_ is not None:
+                df_cols = getattr(self, "_df_columns_", None)
+                if df_cols is not None and all(c in X.columns for c in df_cols):
+                    X = X[df_cols]
+                    cols = [str(c) for c in df_cols]
+                elif self.feature_names_ is not None:
                     missing = [c for c in self.feature_names_ if c not in cols]
                     if missing:
                         raise ValueError(f"X is missing required columns: {missing}")
-                    X = X[self.feature_names_]
+                    col_map = {str(c): c for c in X.columns}
+                    X = X[[col_map[c] for c in self.feature_names_]]
                     cols = self.feature_names_
 
             n_rows = int(len(X))
@@ -564,7 +578,7 @@ class _BaseTabWeave(_SkBaseEstimator):
                                 dst[i] = float(idx) if idx is not None else math.nan
                     else:
                         dt_name = str(dtypes.iloc[j]).lower()
-                        if dt_name == "bool":
+                        if dt_name in ("bool", "boolean"):
                             dst = arr[:, j]
                             for i, v in enumerate(col_ser.tolist()):
                                 dst[i] = math.nan if _is_missing_scalar(v) else (1.0 if bool(v) else 0.0)
@@ -597,6 +611,7 @@ class _BaseTabWeave(_SkBaseEstimator):
         ptr, n_rows, n_cols, keep = _to_col_major_buffer(X)
         if fit:
             self.feature_names_ = None
+            self._df_columns_ = None
             self.cat_categories_ = {}
             self.cat_col_indices_ = (
                 self._resolve_cat_indices(self.categorical_features, None, n_cols)

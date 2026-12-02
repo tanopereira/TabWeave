@@ -7,3 +7,5 @@ __pycache__/
 .DS_Store
 benchmarks/data/*.csv
 !benchmarks/data/manifest.csv
+.tabarena_venv/
+benchmarks/tabarena_runs/

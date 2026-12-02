@@ -57,14 +57,48 @@ except ImportError:
             self.problem_type = problem_type or "regression"
             self.eval_metric = eval_metric
             self.params: Dict[str, Any] = dict(hyperparameters or {})
+            self._default_params: Dict[str, Any] = {}
+            self.num_classes: Optional[int] = kwargs.get("num_classes")
             self.model: Any = None
             for k, v in kwargs.items():
                 setattr(self, k, v)
 
+        def _set_default_param_value(self, param: str, val: Any) -> None:
+            self._default_params[param] = val
+
         def _get_model_params(self) -> Dict[str, Any]:
-            merged = dict(self._set_default_params())
+            self._set_default_params()
+            merged = dict(self._default_params)
             merged.update(self.params)
             return merged
+
+        def _preprocess(self, X, is_train: bool = False, **kwargs: Any):
+            del is_train, kwargs
+            return X
+
+        def preprocess(self, X, is_train: bool = False, **kwargs: Any):
+            return self._preprocess(X, is_train=is_train, **kwargs)
+
+
+_INT_HP_KEYS = frozenset(
+    {
+        "stage",
+        "n_threads",
+        "seed",
+        "verbose",
+        "k_folds",
+        "max_depth",
+        "max_leaves",
+        "n_rounds",
+        "hidden_dim",
+        "min_child_cnt",
+        "enable_regime_gain",
+        "direct_hidden_dim",
+        "k_pathways",
+        "obv_depth",
+        "obv_rounds",
+    }
+)
 
 
 def get_tabarena_search_space() -> Dict[str, Dict[str, Any]]:
@@ -124,6 +158,36 @@ def get_tabarena_portfolio_configs(
     return configs
 
 
+def _extract_binary_pos_proba(probs: Any, classes: List[Any]):
+    """Extract 1D P(y == pos) probabilities matching AutoGluon binary convention."""
+    pos_idx = classes.index(1) if 1 in classes else (len(classes) - 1 if len(classes) > 1 else 0)
+    if _HAS_NUMPY:
+        arr = np.asarray(probs, dtype=np.float64)
+        if arr.ndim == 2 and arr.shape[1] >= 1:
+            idx = pos_idx if pos_idx < arr.shape[1] else arr.shape[1] - 1
+            return np.ascontiguousarray(arr[:, idx], dtype=np.float64)
+        return np.asarray(arr, dtype=np.float64).ravel()
+    if isinstance(probs, list) and probs and isinstance(probs[0], list):
+        idx = pos_idx if pos_idx < len(probs[0]) else len(probs[0]) - 1
+        return [float(r[idx]) for r in probs]
+    return probs
+
+
+def _align_multiclass_proba(probs: Any, classes: List[Any], num_classes: Optional[int]):
+    """Align multiclass probability matrix to (n, num_classes) in case a fold drops a rare class."""
+    if _HAS_NUMPY:
+        arr = np.asarray(probs, dtype=np.float64)
+        if num_classes is not None and arr.ndim == 2 and arr.shape[1] != int(num_classes):
+            out = np.zeros((arr.shape[0], int(num_classes)), dtype=np.float64)
+            for src_j, cls_val in enumerate(classes):
+                dst_j = int(cls_val)
+                if 0 <= dst_j < int(num_classes):
+                    out[:, dst_j] = arr[:, src_j]
+            return out
+        return np.ascontiguousarray(arr, dtype=np.float64)
+    return probs
+
+
 class TabWeaveTabArenaModel(_AGAbstractModel):
     """AutoGluon AbstractModel adapter implementing the official TabArena model contract."""
 
@@ -131,7 +195,40 @@ class TabWeaveTabArenaModel(_AGAbstractModel):
     ag_name = "TabWeave"
     ag_priority = 100
 
-    def _set_default_params(self) -> Dict[str, Any]:
+    @classmethod
+    def supported_problem_types(cls) -> List[str]:
+        return ["binary", "multiclass", "regression"]
+
+    @classmethod
+    def config_generator(cls, manual_configs: Optional[List[Dict[str, Any]]] = None):
+        """Return TabArena ConfigGenerator wrapping the 17D TabWeave search space."""
+        from autogluon.common.space import Categorical, Int, Real  # type: ignore
+        from tabarena.utils.config_utils import ConfigGenerator  # type: ignore
+
+        raw_space = tabweave_tabarena_search_space()
+        ag_space: Dict[str, Any] = {}
+        for name, spec in raw_space.items():
+            stype = spec["type"]
+            if stype == "categorical":
+                ag_space[name] = Categorical(*spec["choices"])
+            elif stype == "int":
+                ag_space[name] = Int(int(spec["lower"]), int(spec["upper"]))
+            elif stype == "float":
+                ag_space[name] = Real(
+                    float(spec["lower"]),
+                    float(spec["upper"]),
+                    log=bool(spec.get("log", False)),
+                )
+            else:
+                raise ValueError(f"Unsupported search space type {stype!r} for {name!r}")
+
+        return ConfigGenerator(
+            model_cls=cls,
+            manual_configs=manual_configs if manual_configs is not None else [{}],
+            search_space=ag_space,
+        )
+
+    def _set_default_params(self) -> None:
         default_params: Dict[str, Any] = {
             "stage": 5,
             "preset": "balanced",
@@ -142,7 +239,8 @@ class TabWeaveTabArenaModel(_AGAbstractModel):
             "surrogate_mode": False,
             "verbose": 0,
         }
-        return default_params
+        for param, val in default_params.items():
+            self._set_default_param_value(param, val)
 
     def _get_default_auxiliary_params(self) -> Dict[str, Any]:
         default_aux: Dict[str, Any] = {}
@@ -151,10 +249,14 @@ class TabWeaveTabArenaModel(_AGAbstractModel):
                 default_aux = dict(super()._get_default_auxiliary_params())  # type: ignore[misc]
             except Exception:
                 default_aux = {}
-        default_aux.setdefault(
-            "valid_raw_types", ["int", "float", "category", "object"]
-        )
+        default_aux["valid_raw_types"] = ["int", "float", "category"]
         return default_aux
+
+    def _preprocess(self, X, is_train: bool = False, **kwargs: Any):
+        del is_train
+        if _HAS_AUTOGLUON:
+            return super()._preprocess(X, **kwargs)  # type: ignore[misc]
+        return X
 
     def _fit(
         self,
@@ -164,56 +266,68 @@ class TabWeaveTabArenaModel(_AGAbstractModel):
         y_val=None,
         time_limit: Optional[float] = None,
         sample_weight=None,
-        num_cpus: Optional[int] = None,
+        num_cpus: Any = None,
         **kwargs: Any,
     ) -> "TabWeaveTabArenaModel":
         del X_val, y_val
-        params = dict(self._get_model_params())
-        params.pop("config_name", None)
-        if num_cpus is not None and int(num_cpus) > 0:
-            params["n_threads"] = int(num_cpus)
-        if time_limit is not None and float(time_limit) > 0.0:
-            params["time_limit_sec"] = float(time_limit)
-        if "categorical_features" in kwargs and kwargs["categorical_features"] is not None:
-            params["categorical_features"] = kwargs["categorical_features"]
+        X = self.preprocess(X, y=y, is_train=True)
 
         ptype = str(getattr(self, "problem_type", "regression")).lower()
-        if ptype == "regression":
-            params.pop("use_ts_refinement", None)
-            est = TabWeaveRegressor(**params)
-            est.fit(X, y, sample_weight=sample_weight)
-            self._is_binary = False
-        else:
-            est = TabWeaveClassifier(**params)
-            est.fit(X, y, sample_weight=sample_weight)
-            self._is_binary = len(est.classes_) == 2
+        est_cls = TabWeaveRegressor if ptype == "regression" else TabWeaveClassifier
+        valid_param_names = set(est_cls._get_param_names())
+
+        raw_params = dict(self._get_model_params())
+        if isinstance(num_cpus, (int, float)) and not isinstance(num_cpus, bool) and int(num_cpus) > 0:
+            raw_params["n_threads"] = int(num_cpus)
+        if isinstance(time_limit, (int, float)) and not isinstance(time_limit, bool) and float(time_limit) > 0.0:
+            raw_params["time_limit_sec"] = float(time_limit)
+        if "categorical_features" in kwargs and kwargs["categorical_features"] is not None:
+            raw_params["categorical_features"] = kwargs["categorical_features"]
+
+        params: Dict[str, Any] = {}
+        for k, v in raw_params.items():
+            if k not in valid_param_names:
+                continue
+            if k in _INT_HP_KEYS and v is not None:
+                params[k] = int(v)
+            else:
+                params[k] = v
+
+        est = est_cls(**params)
+        est.fit(X, y, sample_weight=sample_weight)
         self.model = est
+        if ptype == "regression":
+            self._is_binary = False
+            self._fitted_classes: List[Any] = []
+        else:
+            self._fitted_classes = list(est.classes_)
+            self._is_binary = ptype == "binary" or len(self._fitted_classes) == 2
         return self
 
     def _predict_proba(self, X, **kwargs: Any):
-        del kwargs
         if self.model is None:
             raise RuntimeError("TabWeaveTabArenaModel must be fitted before _predict_proba")
+        X = self.preprocess(X, **kwargs)
         ptype = str(getattr(self, "problem_type", "regression")).lower()
         if ptype == "regression":
-            return self.model.predict(X)
+            preds = self.model.predict(X)
+            return np.asarray(preds, dtype=np.float64).ravel() if _HAS_NUMPY else preds
         probs = self.model.predict_proba(X)
-        if self._is_binary and _HAS_NUMPY and isinstance(probs, np.ndarray) and probs.ndim == 2 and probs.shape[1] == 2:
-            return probs[:, 1]
-        if self._is_binary and isinstance(probs, list) and probs and isinstance(probs[0], list):
-            return [r[1] for r in probs]
-        return probs
+        classes = getattr(self, "_fitted_classes", list(getattr(self.model, "classes_", [])))
+        if getattr(self, "_is_binary", False):
+            return _extract_binary_pos_proba(probs, classes)
+        return _align_multiclass_proba(probs, classes, getattr(self, "num_classes", None))
 
     def get_oof_pred_proba(self, **kwargs: Any):
         del kwargs
         if self.model is None or self.model.oof_predictions_ is None:
             raise RuntimeError("No OOF predictions available on TabWeaveTabArenaModel")
         oof = self.model.oof_predictions_
-        if self._is_binary:
-            if _HAS_NUMPY and isinstance(oof, np.ndarray) and oof.ndim == 2 and oof.shape[1] == 2:
-                return oof[:, 1]
-            if isinstance(oof, list) and oof and isinstance(oof[0], list):
-                return [r[1] for r in oof]
+        classes = getattr(self, "_fitted_classes", list(getattr(self.model, "classes_", [])))
+        if getattr(self, "_is_binary", False):
+            return _extract_binary_pos_proba(oof, classes)
+        if str(getattr(self, "problem_type", "regression")).lower() == "multiclass":
+            return _align_multiclass_proba(oof, classes, getattr(self, "num_classes", None))
         return oof
 
 
@@ -228,12 +342,26 @@ def _self_test() -> None:
     port = get_tabarena_portfolio_configs(n_configs=5, seed=42)
     assert len(port) == 5 and port[0]["config_name"] == "TabWeave_default"
     assert len(get_tabarena_search_space()) == 17
+    assert TabWeaveTabArenaModel.supported_problem_types() == ["binary", "multiclass", "regression"]
 
     for ptype, yv in [("regression", y_reg), ("binary", y_bin), ("multiclass", y_mc)]:
         hp = dict(port[1])
         m = TabWeaveTabArenaModel(problem_type=ptype, hyperparameters=hp)
-        m._fit(X_tr, yv, num_cpus=2, categorical_features=[2])
-        p = m._predict_proba(X_te)
+        if ptype == "multiclass":
+            m.num_classes = 3
+        if _HAS_AUTOGLUON:
+            import pandas as pd  # type: ignore
+
+            X_tr_df = pd.DataFrame(X_tr, columns=["f0", "f1", "cat0"])
+            X_tr_df["cat0"] = X_tr_df["cat0"].astype("category")
+            X_te_df = pd.DataFrame(X_te, columns=["f0", "f1", "cat0"])
+            X_te_df["cat0"] = X_te_df["cat0"].astype("category")
+            y_ser = pd.Series(yv)
+            m.fit(X=X_tr_df, y=y_ser, num_cpus=2)
+            p = m.predict_proba(X=X_te_df)
+        else:
+            m._fit(X_tr, yv, num_cpus=2, categorical_features=[2])
+            p = m._predict_proba(X_te)
         oof = m.get_oof_pred_proba()
         assert len(p) == len(X_te) and len(oof) == len(X_tr)
         if ptype == "binary":
@@ -241,10 +369,16 @@ def _self_test() -> None:
         elif ptype == "multiclass":
             assert len(p[0]) == 3
 
-    # Time-limit check via AutoGluon _fit contract
-    m_tl = TabWeaveTabArenaModel(problem_type="regression")
-    m_tl._fit(X_tr, y_reg, time_limit=0.002, num_cpus=2)
-    assert len(m_tl._predict_proba(X_te)) == len(X_te)
+    # Time-limit check and auto num_cpus guard via AutoGluon _fit contract
+    m_tl = TabWeaveTabArenaModel(problem_type="regression", hyperparameters={"extra_ignored_key": 123})
+    if _HAS_AUTOGLUON:
+        import pandas as pd  # type: ignore
+
+        m_tl.fit(X=pd.DataFrame(X_tr), y=pd.Series(y_reg), time_limit=0.05, num_cpus="auto")
+        assert len(m_tl.predict_proba(X=pd.DataFrame(X_te))) == len(X_te)
+    else:
+        m_tl._fit(X_tr, y_reg, time_limit=0.002, num_cpus="auto")
+        assert len(m_tl._predict_proba(X_te)) == len(X_te)
     print(f"[TabArena Adapter Test] portfolio={len(port)}, space_dims={len(get_tabarena_search_space())}, OK")
 
 
