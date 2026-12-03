@@ -798,17 +798,10 @@ private:
     }
 
     int eff_max_depth = cfg.max_depth;
-    int eff_max_leaves = cfg.max_leaves;
+    int eff_max_leaves = std::min(cfg.max_leaves, std::max(4, N / 2));
     int min_child_cnt = (cfg.min_child_cnt > 0)
                             ? cfg.min_child_cnt
-                            : ((N < 600) ? 4 : ((N >= 100000) ? 20 : 6));
-    if (N < 450) {
-      eff_max_depth = std::min(eff_max_depth, 3);
-      eff_max_leaves = std::min(eff_max_leaves, 8);
-    } else if (N < 1200) {
-      eff_max_depth = std::min(eff_max_depth, 4);
-      eff_max_leaves = std::min(eff_max_leaves, 14);
-    }
+                            : ((N < 600) ? 3 : ((N < 4000) ? 5 : ((N >= 100000) ? 20 : 6)));
 
     math::TSRefContext ts_ctx;
     if (cfg.use_ts_refinement && task != TaskType::Regression) {

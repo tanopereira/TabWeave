@@ -1535,7 +1535,8 @@ struct SubTrunk {
                   const std::vector<int>& tr_rows, const std::vector<int>& va_rows,
                   TaskType task, const TrunkConfig& cfg, double eff_wd, double huber_delta,
                   double out_lr_scale, int seed, int fold_idx = 0, double y_scale = 1.0,
-                  bool parallel_slices = false, const double* sample_weight = nullptr) {
+                  bool parallel_slices = false, const double* sample_weight = nullptr,
+                  int n_raw_cols = -1) {
     int n_tr = static_cast<int>(tr_rows.size());
     int n_va = static_cast<int>(va_rows.size());
     if (n_tr < 8 || n_va < 2) return;
@@ -1563,7 +1564,8 @@ struct SubTrunk {
     }
     const double* sw_va_ptr = sample_weight ? sw_va.data() : nullptr;
 
-    // Scale dropout conservatively by N when FiLM-residual; use light TabM dropout when direct
+    const int eff_raw_cols = (n_raw_cols > 0) ? n_raw_cols : d_static;
+    // Scale dropout conservatively by N when FiLM-residual; use raw-column-aware TabM dropout when direct
     double p_in = 0.0;
     double p_hid = 0.0;
     if (use_film) {
@@ -1573,12 +1575,12 @@ struct SubTrunk {
       p_hid = (n_tr >= 80000) ? 0.0 : ((n_tr >= 5000) ? 0.15 : 0.22);
       if (n_tr < 500 && H <= 32) p_hid = 0.10;
     } else {
-      if (n_tr < 1000) {
-        p_in = (d_in > 25) ? 0.10 : 0.05;
-        p_hid = 0.20;
+      if (task == TaskType::Regression) {
+        p_in = (eff_raw_cols >= 24 && n_tr < 2000) ? 0.05 : 0.0;
+        p_hid = (eff_raw_cols <= 16) ? 0.04 : ((n_tr < 1000) ? 0.12 : ((n_tr >= 50000) ? 0.04 : 0.08));
       } else {
-        p_in = 0.0;
-        p_hid = (n_tr >= 50000) ? 0.05 : ((n_tr >= 5000) ? 0.08 : 0.12);
+        p_in = (eff_raw_cols >= 24 && n_tr < 1500) ? 0.08 : 0.0;
+        p_hid = (n_tr < 1000) ? 0.15 : ((n_tr >= 50000) ? 0.05 : ((n_tr >= 5000) ? 0.08 : 0.12));
       }
     }
     if (std::isfinite(cfg.dropout_mult) && cfg.dropout_mult >= 0.0) {
@@ -1703,7 +1705,8 @@ struct SubTrunk {
     int c2_steps = cycle2_epochs * steps_per_epoch;
     int warmup_steps = std::max(1, steps_per_epoch);
     double beta1 = 0.9, beta2 = 0.99, eps = 1e-7;
-    constexpr float kEmaDecay = 0.985f;
+    const float kEmaDecay = (steps_per_epoch <= 20) ? 0.96f : 0.985f;
+    const float kDirEmaMax = (steps_per_epoch <= 20) ? 0.96f : 0.99f;
     const char* metric_lbl = math::loss_metric_name(task, use_ts);
 
     auto compute_lr_mult = [&](int ep, int step_idx) -> double {
@@ -1800,8 +1803,8 @@ struct SubTrunk {
           double b1c = 1.0 - std::pow(beta1, adam_step);
           double b2c = 1.0 - std::pow(beta2, global_step);
           float cur_ema_decay = use_film ? kEmaDecay
-                                         : std::min(0.99f, static_cast<float>(global_step) /
-                                                               static_cast<float>(global_step + 10));
+                                         : std::min(kDirEmaMax, static_cast<float>(global_step) /
+                                                                    static_cast<float>(global_step + 10));
           for (int ti = 0; ti < n_slots; ++ti) {
             Eigen::MatrixXf& g0 = *slots[ti].s_grad[0];
             if (clip_sc < 1.0f) g0 *= clip_sc;
@@ -1883,8 +1886,8 @@ struct SubTrunk {
               shared_b1c = 1.0 - std::pow(beta1, a_s);
               shared_b2c = 1.0 - std::pow(beta2, g_s);
               shared_ema_decay = use_film ? kEmaDecay
-                                          : std::min(0.99f, static_cast<float>(g_s) /
-                                                                static_cast<float>(g_s + 10));
+                                          : std::min(kDirEmaMax, static_cast<float>(g_s) /
+                                                                     static_cast<float>(g_s + 10));
             }
 #ifdef _OPENMP
 #pragma omp for schedule(dynamic, 1)
@@ -2515,7 +2518,7 @@ public:
       b.n_cat = static_cast<int>(b.cat_cols.size());
 
       int n_tr_est = N - N / k_folds;
-      int embed_cap = (is_direct && N >= 1000) ? std::max(32, n_tr_est / 3) : std::max(16, n_tr_est / 6);
+      int embed_cap = is_direct ? std::max(48, n_tr_est / 2) : std::max(16, n_tr_est / 6);
       int knot_cap = std::max(0, std::min({cfg.max_tree_knots, std::max(4, N / 30), embed_cap / 4}));
       if (knot_cap > 0) {
         auto raw_knots = feature_grid.top_knots(knot_cap + 8);
@@ -2528,8 +2531,8 @@ public:
       }
       int rem_cap = std::max(0, embed_cap - 2 * static_cast<int>(b.knots.size()));
 
-      b.ple_bins = (N >= 1000) ? std::max(4, cfg.ple_bins)
-                               : std::min(cfg.ple_bins, std::max(4, N / 60));
+      b.ple_bins = (N >= 400) ? std::max(4, cfg.ple_bins)
+                              : std::min(cfg.ple_bins, std::max(4, N / 35));
       int ple_cap_cols = rem_cap / std::max(1, SubTrunk::kPleEmb);
       int max_ple = std::max(0, std::min({b.n_cols, cfg.max_ple_cols, ple_cap_cols,
                                           (N >= 1000) ? cfg.max_ple_cols : std::max(2, N / 40)}));
@@ -2928,8 +2931,12 @@ public:
     if (cfg.weight_decay >= 0.0) {
       st.eff_wd = cfg.weight_decay;
     } else if (!use_film_cfg) {
-      double ratio_dn = static_cast<double>(d_in) / std::max(80.0, 0.75 * N);
-      st.eff_wd = std::clamp(0.015 * std::sqrt(ratio_dn) + 0.08 * ratio_dn, 0.001, 0.14);
+      double ratio_dn = static_cast<double>(std::max(1, n_cols)) / std::max(80.0, 0.75 * N);
+      if (task == TaskType::Regression) {
+        st.eff_wd = std::clamp(0.008 * std::sqrt(ratio_dn) + 0.04 * ratio_dn, 5e-4, 0.08);
+      } else {
+        st.eff_wd = std::clamp(0.015 * std::sqrt(ratio_dn) + 0.08 * ratio_dn, 0.001, 0.14);
+      }
     } else {
       st.eff_wd = std::clamp(0.15 * std::sqrt(static_cast<double>(d_in) / std::max(100.0, 0.75 * N)), 0.04, 0.40);
     }
@@ -3149,7 +3156,7 @@ public:
           tr.fold_trunks[f].train_fold(bnd.X_st_rm, bnd.ple_m_rm, bnd.ple_f_rm, bnd.X_per_rm, bnd.cat_b_rm, st.C_ctx_rm,
                                        tr.ple_mean, tr.ple_mult, st.y_work, st.base_work,
                                        st.tr_rows[f], st.va_rows[f], tr.task, st.cfg, st.eff_wd, st.huber_delta,
-                                       st.out_lr_scale, st.seed + 1777 + f * 313, f, tr.y_std, true, st.sample_weight);
+                                       st.out_lr_scale, st.seed + 1777 + f * 313, f, tr.y_std, true, st.sample_weight, tr.n_cols);
           if (tr.fold_trunks[f].active) n_act_so_far++;
           int max_possible = n_act_so_far + (tr.k_folds - 1 - f);
           if (max_possible * 2 < tr.k_folds) break;
@@ -3199,7 +3206,7 @@ public:
           tr->fold_trunks[f].train_fold(bnd->X_st_rm, bnd->ple_m_rm, bnd->ple_f_rm, bnd->X_per_rm, bnd->cat_b_rm, st->C_ctx_rm,
                                         tr->ple_mean, tr->ple_mult, st->y_work, st->base_work,
                                         st->tr_rows[f], st->va_rows[f], tr->task, st->cfg, st->eff_wd, st->huber_delta,
-                                        st->out_lr_scale, st->seed + 1777 + f * 313, f, tr->y_std, false, st->sample_weight);
+                                        st->out_lr_scale, st->seed + 1777 + f * 313, f, tr->y_std, false, st->sample_weight, tr->n_cols);
         }
       }
     }

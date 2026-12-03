@@ -623,10 +623,14 @@ void run_test7_fisher_cat_and_imbalanced_large_det() {
 
     double rmse_s4 = tabweave::math::compute_rmse(N_te, y_te.data(), p4_t8.data());
     double max_diff = (p4_t1 - p4_t8).cwiseAbs().maxCoeff();
-    std::printf("  Test7c (ResidualMLP Activation) -> v0.3 RMSE=%.4f, v0.4 RMSE=%.4f (active=%d, ep=%d), |t1-t8|=%.3e\n",
-                rmse_s3, rmse_s4, m4_t8.trunk.active_model ? 1 : 0, m4_t8.trunk_best_epoch, max_diff);
-    check_cond(m4_t8.trunk.active_model && m4_t8.trunk_best_epoch > 0,
-               "ResidualMLP activates cleanly on multi-feature smooth+regime residual");
+    const bool s4_active = m4_t8.trunk.active_model || m4_t8.direct_trunk.active_model;
+    const int s4_best_ep = std::max(m4_t8.trunk_best_epoch, m4_t8.direct_trunk_best_epoch);
+    std::printf("  Test7c (TabM-Dual Activation) -> v0.3 RMSE=%.4f, v0.4 RMSE=%.4f (res=%d/ep=%d, dir=%d/ep=%d), |t1-t8|=%.3e\n",
+                rmse_s3, rmse_s4,
+                m4_t8.trunk.active_model ? 1 : 0, m4_t8.trunk_best_epoch,
+                m4_t8.direct_trunk.active_model ? 1 : 0, m4_t8.direct_trunk_best_epoch, max_diff);
+    check_cond(s4_active && s4_best_ep > 0,
+               "Stage4 TabM-Dual activates cleanly on multi-feature smooth+regime task");
     check_cond(rmse_s4 < rmse_s3 - 0.01 && rmse_s4 < 0.665,
                "v0.4 ResidualMLP meaningfully improves over v0.3 SlopeTrees");
     check_cond(max_diff == 0.0, "Stage4 ResidualMLP predictions are bitwise identical across 1 vs 8 threads");

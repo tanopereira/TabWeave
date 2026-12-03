@@ -65,7 +65,7 @@ if (!exists("tabweave_train", mode = "function")) {
     nn_wd_mult = paradox::p_dbl(lower = -1.0, upper = 10.0, default = -1.0, tags = "train"),
     nn_dropout_mult = paradox::p_dbl(lower = -1.0, upper = 3.0, default = -1.0, tags = "train"),
     obv_depth = paradox::p_int(lower = -1L, upper = 8L, default = -1L, tags = "train"),
-    obv_rounds = paradox::p_int(lower = -1L, upper = 400L, default = -1L, tags = "train"),
+    obv_rounds = paradox::p_int(lower = -1L, upper = 800L, default = -1L, tags = "train"),
     cat_cols = paradox::p_uty(default = NULL, tags = "train")
   )
   if (isTRUE(is_classif)) {
@@ -268,24 +268,24 @@ tabweave_mlr3_search_space <- function(space = c("mbo", "tabarena")) {
     ))
   }
   paradox::ps(
-    tree_lr            = paradox::p_dbl(lower = 0.015, upper = 0.15, logscale = TRUE),
-    max_depth          = paradox::p_int(lower = 3L, upper = 10L),
-    max_leaves         = paradox::p_int(lower = 12L, upper = 128L),
-    lambda_level       = paradox::p_dbl(lower = 0.5, upper = 12.0, logscale = TRUE),
-    lambda_l1          = paradox::p_dbl(lower = 0.0, upper = 2.0),
-    min_split_t2       = paradox::p_dbl(lower = 0.5, upper = 3.0, logscale = TRUE),
-    subsample          = paradox::p_dbl(lower = 0.55, upper = 1.0),
-    colsample_bynode   = paradox::p_dbl(lower = 0.35, upper = 1.0),
+    tree_lr            = paradox::p_dbl(lower = 0.015, upper = 0.12, logscale = TRUE),
+    max_depth          = paradox::p_int(lower = 3L, upper = 9L),
+    max_leaves         = paradox::p_int(lower = 12L, upper = 96L),
+    lambda_level       = paradox::p_dbl(lower = 0.1, upper = 8.0, logscale = TRUE),
+    lambda_l1          = paradox::p_dbl(lower = 0.0, upper = 1.5),
+    min_split_t2       = paradox::p_dbl(lower = 0.05, upper = 2.5, logscale = TRUE),
+    subsample          = paradox::p_dbl(lower = 0.60, upper = 1.0),
+    colsample_bynode   = paradox::p_dbl(lower = 0.50, upper = 1.0),
     enable_regime_gain = paradox::p_int(lower = 0L, upper = 1L),
     regime_alpha       = paradox::p_dbl(lower = 0.0, upper = 1.0),
     nystrom_bw_mult    = paradox::p_dbl(lower = 0.5, upper = 2.0, logscale = TRUE),
-    direct_hidden_dim  = paradox::p_fct(levels = c("64", "96", "128", "160"),
+    direct_hidden_dim  = paradox::p_fct(levels = c("96", "128", "160", "224"),
                                         trafo = function(x) as.integer(x)),
-    k_pathways         = paradox::p_fct(levels = c("4", "8", "12", "16"),
+    k_pathways         = paradox::p_fct(levels = c("8", "12", "16"),
                                         trafo = function(x) as.integer(x)),
-    trunk_lr           = paradox::p_dbl(lower = 2e-3, upper = 2.5e-2, logscale = TRUE),
-    nn_wd_mult         = paradox::p_dbl(lower = 0.25, upper = 4.0, logscale = TRUE),
-    nn_dropout_mult    = paradox::p_dbl(lower = 0.0, upper = 2.0),
+    trunk_lr           = paradox::p_dbl(lower = 3e-3, upper = 2.0e-2, logscale = TRUE),
+    nn_wd_mult         = paradox::p_dbl(lower = 0.08, upper = 3.0, logscale = TRUE),
+    nn_dropout_mult    = paradox::p_dbl(lower = 0.0, upper = 1.4),
     obv_depth          = paradox::p_int(lower = 4L, upper = 7L)
   )
 }
