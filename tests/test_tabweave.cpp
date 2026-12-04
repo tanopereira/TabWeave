@@ -3,8 +3,10 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace {
@@ -1963,6 +1965,323 @@ void run_test15_wave6c_runtime_se_and_surrogate() {
   }
 }
 
+#ifdef TABWEAVE_USE_METAL
+// Test 16: Apple Metal GPU Backend Forward/Backward Parity & M2 Max Speedup Benchmark
+void run_test16_metal_parity_and_benchmark() {
+  std::printf("\n[Test 16] Apple Metal GPU Backend Forward/Training Parity & M2 Max Speedup...\n");
+
+  const char* prev_env_raw = std::getenv("TABWEAVE_METAL");
+  std::string prev_env = prev_env_raw ? std::string(prev_env_raw) : std::string();
+  bool had_prev_env = (prev_env_raw != nullptr);
+  auto restore_env = [&]() {
+    if (had_prev_env) {
+      setenv("TABWEAVE_METAL", prev_env.c_str(), 1);
+    } else {
+      unsetenv("TABWEAVE_METAL");
+    }
+  };
+
+  setenv("TABWEAVE_METAL", "1", 1);
+  check_cond(tabweave::metal_backend::metal_is_available(), "Metal backend device & shader pipeline initialized");
+  std::printf("  Metal device: %s\n", tabweave::metal_backend::metal_device_name());
+
+  // 16a. Exact SubTrunk eval_rows & train_fold parity across use_film={true, false} and Regression/Binary/Multiclass
+  {
+    const int N = 320, K = 6, H = 48, d_st = 7, n_ple = 3, ple_bins = 8;
+    const int n_per = 3, kf = 4, dp = 2, n_cat = 2, d_ctx = 5;
+    std::vector<int> cat_card = {5, 4};
+    std::vector<int> cat_dims = {3, 2};
+    std::mt19937 rng(16001);
+    std::normal_distribution<float> nf(0.0f, 1.0f);
+    std::uniform_real_distribution<float> uf(0.0f, 1.0f);
+
+    tabweave::RowMatXf X_st(N, d_st), ple_f(N, n_ple), X_per(N, n_per), C_ctx(N, d_ctx);
+    tabweave::RowMatU8 ple_m(N, n_ple), cat_b(N, n_cat);
+    for (int i = 0; i < N; ++i) {
+      for (int c = 0; c < d_st; ++c) X_st(i, c) = nf(rng);
+      for (int c = 0; c < d_ctx; ++c) C_ctx(i, c) = std::clamp(nf(rng), -3.0f, 3.0f);
+      for (int p = 0; p < n_ple; ++p) {
+        ple_m(i, p) = static_cast<uint8_t>((i + p) % (ple_bins + 1)); // includes missing bin == ple_bins
+        ple_f(i, p) = uf(rng);
+      }
+      for (int u = 0; u < n_per; ++u) X_per(i, u) = nf(rng);
+      for (int c = 0; c < n_cat; ++c) cat_b(i, c) = static_cast<uint8_t>((i * 7 + c) % cat_card[c]);
+    }
+    std::vector<float> ple_mean(n_ple * ple_bins, 0.35f), ple_mult(n_ple * ple_bins, 1.15f);
+    std::vector<int> eval_rows(N);
+    std::iota(eval_rows.begin(), eval_rows.end(), 0);
+    std::vector<int> tr_rows, va_rows;
+    for (int i = 0; i < N; ++i) {
+      if (i % 5 == 0) va_rows.push_back(i);
+      else tr_rows.push_back(i);
+    }
+
+    struct Case16a {
+      tabweave::TaskType task;
+      int out_dim;
+      bool use_film;
+    };
+    const Case16a cases[4] = {
+        {tabweave::TaskType::Regression, 1, false},
+        {tabweave::TaskType::Regression, 1, true},
+        {tabweave::TaskType::Binary, 1, false},
+        {tabweave::TaskType::Multiclass, 4, true},
+    };
+    for (const auto& cs : cases) {
+      std::vector<double> y_work(N, 0.0);
+      Eigen::MatrixXd base_work = Eigen::MatrixXd::Zero(N, cs.out_dim);
+      for (int i = 0; i < N; ++i) {
+        double sig = 0.6 * X_st(i, 0) - 0.4 * X_st(i, 1) * X_per(i, 0) + ((cat_b(i, 0) % 2 == 0) ? 0.5 : -0.5);
+        if (cs.task == tabweave::TaskType::Regression) {
+          y_work[i] = sig;
+          base_work(i, 0) = 0.1 * X_st(i, 2);
+        } else if (cs.task == tabweave::TaskType::Binary) {
+          y_work[i] = (sig > 0.0) ? 1.0 : 0.0;
+          base_work(i, 0) = -0.2;
+        } else {
+          y_work[i] = static_cast<double>(std::abs(cat_b(i, 0) + static_cast<int>(sig > 0.0)) % cs.out_dim);
+          for (int oc = 0; oc < cs.out_dim; ++oc) base_work(i, oc) = 0.05 * (oc - 1);
+        }
+      }
+
+      tabweave::SubTrunk st_cpu, st_mtl;
+      std::mt19937 wrng1(16100 + cs.out_dim + (cs.use_film ? 10 : 0));
+      std::mt19937 wrng2(16100 + cs.out_dim + (cs.use_film ? 10 : 0));
+      st_cpu.init_weights(K, H, d_st, n_ple, ple_bins, n_per, kf, dp, n_cat, cat_card, cat_dims, d_ctx, cs.out_dim, cs.use_film, wrng1);
+      st_mtl.init_weights(K, H, d_st, n_ple, ple_bins, n_per, kf, dp, n_cat, cat_card, cat_dims, d_ctx, cs.out_dim, cs.use_film, wrng2);
+
+      // Verify zero-training forward eval_rows parity first
+      auto mspec = st_mtl.build_metal_spec(cs.task, N, 64, N);
+      auto mlay = tabweave::metal_backend::MetalParamLayout::build(mspec, 1.0);
+      tabweave::metal_backend::MetalDatasetHostView mview;
+      mview.X_st_rm = X_st.data();
+      mview.ple_m_rm = ple_m.data();
+      mview.ple_f_rm = ple_f.data();
+      mview.X_per_rm = X_per.data();
+      mview.cat_b_rm = cat_b.data();
+      mview.C_ctx_rm = cs.use_film ? C_ctx.data() : nullptr;
+      mview.ple_mean = ple_mean.data();
+      mview.ple_mult = ple_mult.data();
+      mview.y_work = y_work.data();
+      mview.base_work_cm = base_work.data();
+      tabweave::metal_backend::MetalTrunkRunner mrunner(mspec, mlay, mview);
+      check_cond(mrunner.is_valid(), "MetalTrunkRunner initialized cleanly");
+
+      std::vector<float> flat;
+      st_mtl.pack_to_metal_flat(mlay, flat);
+      mrunner.set_theta_and_init_ema(flat.data());
+
+      Eigen::MatrixXd out_cpu = Eigen::MatrixXd::Zero(N, cs.out_dim);
+      Eigen::MatrixXd out_mtl = Eigen::MatrixXd::Zero(N, cs.out_dim);
+      st_cpu.eval_rows(X_st, ple_m, ple_f, X_per, cat_b, C_ctx, ple_mean, ple_mult,
+                       eval_rows, out_cpu, nullptr, nullptr, nullptr, nullptr);
+      mrunner.eval_rows(eval_rows.data(), N, false, out_mtl.data(), N);
+      double fwd_diff = (out_cpu - out_mtl).cwiseAbs().maxCoeff();
+
+      // Now run full SubTrunk::train_fold on CPU vs Metal with dropout enabled
+      tabweave::TrunkConfig tcfg;
+      tcfg.k_folds = 3;
+      tcfg.k_pathways = K;
+      tcfg.hidden_dim = H;
+      tcfg.max_epochs = 12;
+      tcfg.batch_size = 64;
+      tcfg.patience = 6;
+      tcfg.lr = 1.2e-2;
+      tcfg.use_film = cs.use_film;
+      tcfg.use_ts_refinement = (cs.task != tabweave::TaskType::Regression);
+      tcfg.dropout_mult = 1.5;
+
+      st_cpu.train_fold(X_st, ple_m, ple_f, X_per, cat_b, C_ctx, ple_mean, ple_mult,
+                        y_work, base_work, tr_rows, va_rows, cs.task, tcfg,
+                        0.02, 2.5, 1.0, 16200, 0, 1.0, false, nullptr, d_st + n_cat, false);
+      st_mtl.train_fold(X_st, ple_m, ple_f, X_per, cat_b, C_ctx, ple_mean, ple_mult,
+                        y_work, base_work, tr_rows, va_rows, cs.task, tcfg,
+                        0.02, 2.5, 1.0, 16200, 0, 1.0, false, nullptr, d_st + n_cat, true);
+
+      Eigen::MatrixXd p_tr_cpu = Eigen::MatrixXd::Zero(N, cs.out_dim);
+      Eigen::MatrixXd p_tr_mtl = Eigen::MatrixXd::Zero(N, cs.out_dim);
+      st_cpu.eval_rows(X_st, ple_m, ple_f, X_per, cat_b, C_ctx, ple_mean, ple_mult,
+                       eval_rows, p_tr_cpu, nullptr, nullptr, nullptr, nullptr);
+      st_mtl.eval_rows(X_st, ple_m, ple_f, X_per, cat_b, C_ctx, ple_mean, ple_mult,
+                       eval_rows, p_tr_mtl, nullptr, nullptr, nullptr, nullptr);
+      double tr_diff = (p_tr_cpu - p_tr_mtl).cwiseAbs().maxCoeff();
+      double val_diff = std::abs(st_cpu.fold_best_val_loss - st_mtl.fold_best_val_loss);
+
+      std::printf("  Test16a (task=%d, film=%d) -> eval |cpu-mtl|=%.3e, train |cpu-mtl|=%.3e, val_diff=%.3e (used_metal=%d)\n",
+                  static_cast<int>(cs.task), cs.use_film ? 1 : 0, fwd_diff, tr_diff, val_diff,
+                  st_mtl.used_metal_fit ? 1 : 0);
+      check_cond(fwd_diff < 1e-4, "SubTrunk forward eval_rows Metal vs CPU agrees within 1e-4");
+      check_cond(st_mtl.used_metal_fit, "SubTrunk train_fold used Metal path when forced");
+      check_cond(val_diff < 5e-3 && tr_diff < 5e-2, "SubTrunk full training Metal vs CPU maintains tight parity");
+    }
+  }
+
+  // 16b. End-to-End TabWeaveModel Parity (Regression, Binary+Cats, Multiclass) TABWEAVE_METAL=0 vs 1
+  {
+    std::mt19937 rng(16300);
+    std::normal_distribution<double> nf(0.0, 1.0);
+    const int N_tr = 1400, N_te = 400, D = 10;
+    std::vector<double> X_tr(static_cast<size_t>(N_tr) * D), X_te(static_cast<size_t>(N_te) * D);
+    std::vector<double> yr_tr(N_tr), yr_te(N_te), yb_tr(N_tr), yb_te(N_te), ym_tr(N_tr), ym_te(N_te);
+    auto gen = [&](int N, std::vector<double>& X, std::vector<double>& yr,
+                   std::vector<double>& yb, std::vector<double>& ym) {
+      for (int i = 0; i < N; ++i) {
+        int c0 = i % 5;
+        X[0 * N + i] = static_cast<double>(c0);
+        for (int j = 1; j < D; ++j) X[static_cast<size_t>(j) * N + i] = nf(rng);
+        double sig = 1.4 * std::sin(X[1 * N + i]) + 0.9 * X[2 * N + i] * X[3 * N + i] +
+                     ((c0 == 1 || c0 == 3) ? 1.1 : -0.7);
+        yr[i] = sig + 0.25 * nf(rng);
+        yb[i] = (sig + 0.35 * nf(rng) > 0.0) ? 1.0 : 0.0;
+        double s2 = 0.8 * X[4 * N + i] - 0.6 * X[5 * N + i];
+        ym[i] = (sig > 0.5) ? 2.0 : ((s2 > 0.0) ? 1.0 : 0.0);
+      }
+    };
+    gen(N_tr, X_tr, yr_tr, yb_tr, ym_tr);
+    gen(N_te, X_te, yr_te, yb_te, ym_te);
+
+    // Regression
+    tabweave::ModelConfig cfg_r;
+    cfg_r.task = tabweave::TaskType::Regression;
+    cfg_r.stage = tabweave::AblationStage::Stage5_FullBlend;
+    cfg_r.cat_cols = {0};
+    cfg_r.seed = 16301;
+    cfg_r.n_threads = 8;
+
+    setenv("TABWEAVE_METAL", "0", 1);
+    tabweave::TabWeaveModel mr_cpu;
+    mr_cpu.fit(X_tr.data(), yr_tr.data(), N_tr, D, cfg_r);
+    Eigen::MatrixXd pr_cpu = mr_cpu.predict(X_te.data(), N_te, D);
+
+    setenv("TABWEAVE_METAL", "1", 1);
+    tabweave::TabWeaveModel mr_mtl;
+    mr_mtl.fit(X_tr.data(), yr_tr.data(), N_tr, D, cfg_r);
+    Eigen::MatrixXd pr_mtl = mr_mtl.predict(X_te.data(), N_te, D);
+
+    double rmse_cpu = 0.0, rmse_mtl = 0.0;
+    for (int i = 0; i < N_te; ++i) {
+      rmse_cpu += (yr_te[i] - pr_cpu(i, 0)) * (yr_te[i] - pr_cpu(i, 0));
+      rmse_mtl += (yr_te[i] - pr_mtl(i, 0)) * (yr_te[i] - pr_mtl(i, 0));
+    }
+    rmse_cpu = std::sqrt(rmse_cpu / N_te);
+    rmse_mtl = std::sqrt(rmse_mtl / N_te);
+    double rel_r = std::abs(rmse_cpu - rmse_mtl) / std::max(1e-6, rmse_cpu);
+    std::printf("  Test16b (Reg) -> cpu_rmse=%.4f, mtl_rmse=%.4f (rel=%.4f)\n", rmse_cpu, rmse_mtl, rel_r);
+    check_cond(pr_mtl.allFinite() && rel_r < 0.02, "End-to-end Regression CPU vs Metal within 2%");
+
+    // Binary
+    tabweave::ModelConfig cfg_b = cfg_r;
+    cfg_b.task = tabweave::TaskType::Binary;
+    setenv("TABWEAVE_METAL", "0", 1);
+    tabweave::TabWeaveModel mb_cpu;
+    mb_cpu.fit(X_tr.data(), yb_tr.data(), N_tr, D, cfg_b);
+    Eigen::MatrixXd pb_cpu = mb_cpu.predict(X_te.data(), N_te, D);
+
+    setenv("TABWEAVE_METAL", "1", 1);
+    tabweave::TabWeaveModel mb_mtl;
+    mb_mtl.fit(X_tr.data(), yb_tr.data(), N_tr, D, cfg_b);
+    Eigen::MatrixXd pb_mtl = mb_mtl.predict(X_te.data(), N_te, D);
+
+    auto bin_ll = [&](const Eigen::MatrixXd& p) {
+      double s = 0.0;
+      for (int i = 0; i < N_te; ++i) {
+        double pr = std::clamp(p(i, 0), 1e-7, 1.0 - 1e-7);
+        s -= yb_te[i] * std::log(pr) + (1.0 - yb_te[i]) * std::log(1.0 - pr);
+      }
+      return s / N_te;
+    };
+    double llb_cpu = bin_ll(pb_cpu), llb_mtl = bin_ll(pb_mtl);
+    double rel_b = std::abs(llb_cpu - llb_mtl) / std::max(1e-6, llb_cpu);
+    std::printf("  Test16b (Bin) -> cpu_ll=%.4f, mtl_ll=%.4f (rel=%.4f)\n", llb_cpu, llb_mtl, rel_b);
+    check_cond(pb_mtl.allFinite() && rel_b < 0.02, "End-to-end Binary CPU vs Metal within 2%");
+
+    // Multiclass
+    tabweave::ModelConfig cfg_m = cfg_r;
+    cfg_m.task = tabweave::TaskType::Multiclass;
+    cfg_m.num_classes = 3;
+    setenv("TABWEAVE_METAL", "0", 1);
+    tabweave::TabWeaveModel mm_cpu;
+    mm_cpu.fit(X_tr.data(), ym_tr.data(), N_tr, D, cfg_m);
+    Eigen::MatrixXd pm_cpu = mm_cpu.predict(X_te.data(), N_te, D);
+
+    setenv("TABWEAVE_METAL", "1", 1);
+    tabweave::TabWeaveModel mm_mtl;
+    mm_mtl.fit(X_tr.data(), ym_tr.data(), N_tr, D, cfg_m);
+    Eigen::MatrixXd pm_mtl = mm_mtl.predict(X_te.data(), N_te, D);
+
+    auto mc_ll = [&](const Eigen::MatrixXd& p) {
+      double s = 0.0;
+      for (int i = 0; i < N_te; ++i) {
+        int c = std::clamp(static_cast<int>(std::llround(ym_te[i])), 0, 2);
+        s -= std::log(std::clamp(p(i, c), 1e-7, 1.0));
+      }
+      return s / N_te;
+    };
+    double llm_cpu = mc_ll(pm_cpu), llm_mtl = mc_ll(pm_mtl);
+    double rel_m = std::abs(llm_cpu - llm_mtl) / std::max(1e-6, llm_cpu);
+    std::printf("  Test16b (MC)  -> cpu_ll=%.4f, mtl_ll=%.4f (rel=%.4f)\n", llm_cpu, llm_mtl, rel_m);
+    check_cond(pm_mtl.allFinite() && rel_m < 0.02, "End-to-end Multiclass CPU vs Metal within 2%");
+  }
+
+  // 16c. M2 Max GPU vs CPU Speedup Benchmark on DirectTabM (N=20,000, D=32, H=256, K=16)
+  {
+    std::mt19937 rng(16400);
+    std::normal_distribution<double> nf(0.0, 1.0);
+    const int N_tr = 20000, N_te = 2000, D = 32;
+    std::vector<double> X_tr(static_cast<size_t>(N_tr) * D), y_tr(N_tr);
+    std::vector<double> X_te(static_cast<size_t>(N_te) * D), y_te(N_te);
+    auto gen = [&](int N, std::vector<double>& X, std::vector<double>& y) {
+      for (int i = 0; i < N; ++i) {
+        for (int j = 0; j < D; ++j) X[static_cast<size_t>(j) * N + i] = nf(rng);
+        y[i] = 1.5 * std::sin(X[0 * N + i]) + 0.8 * X[1 * N + i] * X[2 * N + i] -
+               0.5 * X[3 * N + i] * X[3 * N + i] + 0.25 * nf(rng);
+      }
+    };
+    gen(N_tr, X_tr, y_tr);
+    gen(N_te, X_te, y_te);
+
+    tabweave::ModelConfig cfg_bm;
+    cfg_bm.task = tabweave::TaskType::Regression;
+    cfg_bm.stage = tabweave::AblationStage::Stage4_ResidualMLP;
+    cfg_bm.direct_hidden_dim = 256;
+    cfg_bm.k_pathways = 16;
+    cfg_bm.k_folds = 3;
+    cfg_bm.n_rounds = 40;
+    cfg_bm.seed = 16401;
+    cfg_bm.n_threads = 12;
+
+    setenv("TABWEAVE_METAL", "0", 1);
+    auto t0_c = std::chrono::steady_clock::now();
+    tabweave::TabWeaveModel bm_cpu;
+    bm_cpu.fit(X_tr.data(), y_tr.data(), N_tr, D, cfg_bm);
+    double t_cpu = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0_c).count();
+    Eigen::MatrixXd p_cpu = bm_cpu.predict(X_te.data(), N_te, D);
+
+    setenv("TABWEAVE_METAL", "1", 1);
+    auto t0_m = std::chrono::steady_clock::now();
+    tabweave::TabWeaveModel bm_mtl;
+    bm_mtl.fit(X_tr.data(), y_tr.data(), N_tr, D, cfg_bm);
+    double t_mtl = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0_m).count();
+    Eigen::MatrixXd p_mtl = bm_mtl.predict(X_te.data(), N_te, D);
+
+    double rmse_c = 0.0, rmse_m = 0.0;
+    for (int i = 0; i < N_te; ++i) {
+      rmse_c += (y_te[i] - p_cpu(i, 0)) * (y_te[i] - p_cpu(i, 0));
+      rmse_m += (y_te[i] - p_mtl(i, 0)) * (y_te[i] - p_mtl(i, 0));
+    }
+    rmse_c = std::sqrt(rmse_c / N_te);
+    rmse_m = std::sqrt(rmse_m / N_te);
+    double speedup = t_cpu / std::max(1e-6, t_mtl);
+    std::printf("  Test16c (N=20k, D=32, H=256, K=16) -> CPU(12T)=%.3fs (RMSE=%.4f) | Metal=%.3fs (RMSE=%.4f) | Speedup=%.2fx\n",
+                t_cpu, rmse_c, t_mtl, rmse_m, speedup);
+    check_cond(p_mtl.allFinite() && rmse_m < 0.55, "Metal Stage 4 benchmark achieves strong RMSE cleanly");
+    check_cond(speedup >= 1.5, "Metal GPU achieves meaningful speedup over 12T CPU on large DirectTabM");
+  }
+
+  restore_env();
+}
+#endif
+
 } // namespace
 
 int main() {
@@ -1982,6 +2301,9 @@ int main() {
   run_test13_wave6a_hpo_and_cooldown();
   run_test14_wave6b_explicit_categoricals_and_qnorm();
   run_test15_wave6c_runtime_se_and_surrogate();
+#ifdef TABWEAVE_USE_METAL
+  run_test16_metal_parity_and_benchmark();
+#endif
   std::printf("=== ALL TESTS PASSED ===\n");
   return 0;
 }

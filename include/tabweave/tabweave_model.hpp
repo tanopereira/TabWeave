@@ -784,9 +784,10 @@ public:
                        "    [TabWeave C++ %s] Step 3/%d (TabM-Dual) | skipped-saturated | OOB %s: %.4f (%.3fs)\n",
                        tname, total_steps, mname, s4_m, t_trunk);
       } else {
+        const char* mtl_tag = (tr_res.used_metal || dir_res.used_metal) ? " [Metal]" : "";
         math::log_line(cfg.log_fn,
-                       "    [TabWeave C++ %s] Step 3/%d (TabM-Dual) | res=%d/%d(ep=%d), dir=%d/%d(ep=%d, w_dir=%.2f), d_in=%d, H=%d/%d | OOB %s: %.4f (%.3fs)\n",
-                       tname, total_steps,
+                       "    [TabWeave C++ %s] Step 3/%d (TabM-Dual%s) | res=%d/%d(ep=%d), dir=%d/%d(ep=%d, w_dir=%.2f), d_in=%d, H=%d/%d | OOB %s: %.4f (%.3fs)\n",
+                       tname, total_steps, mtl_tag,
                        tr_res.active_folds, trunk.k_folds, tr_res.avg_best_epoch,
                        dir_res.active_folds, direct_trunk.k_folds, dir_res.avg_best_epoch,
                        s3_dir_blend, trunk.d_in, trunk.H, direct_trunk.H, mname, s4_m, t_trunk);
