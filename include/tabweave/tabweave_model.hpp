@@ -865,25 +865,25 @@ public:
       obv_cfg.lambda_l1 = 0.0;
       if (n_train >= 250000) {
         obv_cfg.max_depth = 6;
-        obv_cfg.n_rounds = 800;
+        obv_cfg.n_rounds = 2000;
         obv_cfg.subsample = 0.72;
-        obv_cfg.learning_rate = 0.065;
+        obv_cfg.learning_rate = 0.085;
         obv_cfg.patience = 24;
       } else if (n_train >= 100000) {
         obv_cfg.max_depth = 6;
-        obv_cfg.n_rounds = 1000;
+        obv_cfg.n_rounds = 2500;
         obv_cfg.subsample = 0.80;
-        obv_cfg.learning_rate = 0.06;
+        obv_cfg.learning_rate = 0.08;
         obv_cfg.patience = 24;
       } else if (n_train >= 12000) {
         obv_cfg.max_depth = 6;
-        obv_cfg.n_rounds = 1000;
-        obv_cfg.learning_rate = 0.055;
+        obv_cfg.n_rounds = 2500;
+        obv_cfg.learning_rate = 0.075;
         obv_cfg.patience = 24;
       } else {
         obv_cfg.max_depth = (n_train >= 500) ? 6 : 4;
-        obv_cfg.n_rounds = (cfg.task == TaskType::Regression) ? 800 : 600;
-        obv_cfg.learning_rate = 0.055;
+        obv_cfg.n_rounds = (cfg.task == TaskType::Regression) ? 2000 : 1600;
+        obv_cfg.learning_rate = 0.075;
         obv_cfg.patience = 22;
       }
       if (eff_preset == 1) {
@@ -899,9 +899,9 @@ public:
         w2a.train_oob_eta = w1_aligned_oob;
       } else {
         if (cfg.obv_rounds > 0) {
-          obv_cfg.n_rounds = std::clamp(cfg.obv_rounds, 10, 3000);
+          obv_cfg.n_rounds = std::clamp(cfg.obv_rounds, 10, 4000);
         }
-        obv_cfg.lr_decay_floor = 0.35;
+        obv_cfg.lr_decay_floor = 1.0;
         obv_cfg.fold_perm_seed = cfg.seed + 701;
         obv_cfg.lambda_level = (cfg.task == TaskType::Regression) ? 1.5 : ((n_train < 500) ? 4.0 : 2.5);
         w2a = wave1_obv.fit(grid_spec, train_grid, y_train, anchor.train_loo_eta,
