@@ -2282,6 +2282,237 @@ void run_test16_metal_parity_and_benchmark() {
 }
 #endif
 
+// Test 17: Wave 8 Beast Mode (3-Layer K=32 Metal Parity + >2600 Hi-Card + Pairwise Cat TE + Freq + TWV4)
+void run_test17_wave8_beast_mode() {
+  std::printf("\n[Test 17] Wave 8 Beast Mode (3-Layer K=32 Parity, >2600 Hi-Card, Pairwise Cat TE & Freq)...\n");
+
+#ifdef TABWEAVE_USE_METAL
+  const char* prev_env_raw = std::getenv("TABWEAVE_METAL");
+  std::string prev_env = prev_env_raw ? std::string(prev_env_raw) : std::string();
+  bool had_prev_env = (prev_env_raw != nullptr);
+  auto restore_env = [&]() {
+    if (had_prev_env) setenv("TABWEAVE_METAL", prev_env.c_str(), 1);
+    else unsetenv("TABWEAVE_METAL");
+  };
+  setenv("TABWEAVE_METAL", "1", 1);
+
+  // 17a. 3-layer (n_layers=3) + K=32 SubTrunk forward & training CPU vs Metal parity
+  {
+    const int N = 320, K = 32, H = 64, d_st = 6, n_ple = 2, ple_bins = 8;
+    const int n_per = 2, kf = 4, dp = 2, n_cat = 2, d_ctx = 4;
+    std::vector<int> cat_card = {5, 4};
+    std::vector<int> cat_dims = {3, 2};
+    std::mt19937 rng(17001);
+    std::normal_distribution<float> nf(0.0f, 1.0f);
+    std::uniform_real_distribution<float> uf(0.0f, 1.0f);
+
+    tabweave::RowMatXf X_st(N, d_st), ple_f(N, n_ple), X_per(N, n_per), C_ctx(N, d_ctx);
+    tabweave::RowMatU8 ple_m(N, n_ple), cat_b(N, n_cat);
+    for (int i = 0; i < N; ++i) {
+      for (int c = 0; c < d_st; ++c) X_st(i, c) = nf(rng);
+      for (int c = 0; c < d_ctx; ++c) C_ctx(i, c) = std::clamp(nf(rng), -3.0f, 3.0f);
+      for (int p = 0; p < n_ple; ++p) {
+        ple_m(i, p) = static_cast<uint8_t>((i + p) % (ple_bins + 1));
+        ple_f(i, p) = uf(rng);
+      }
+      for (int u = 0; u < n_per; ++u) X_per(i, u) = nf(rng);
+      for (int c = 0; c < n_cat; ++c) cat_b(i, c) = static_cast<uint8_t>((i * 5 + c) % cat_card[c]);
+    }
+    std::vector<float> ple_mean(n_ple * ple_bins, 0.30f), ple_mult(n_ple * ple_bins, 1.10f);
+    std::vector<int> eval_rows(N);
+    std::iota(eval_rows.begin(), eval_rows.end(), 0);
+    std::vector<int> tr_rows, va_rows;
+    for (int i = 0; i < N; ++i) {
+      if (i % 5 == 0) va_rows.push_back(i);
+      else tr_rows.push_back(i);
+    }
+
+    struct Case17a {
+      tabweave::TaskType task;
+      int out_dim;
+      bool use_film;
+    };
+    const Case17a cases[4] = {
+        {tabweave::TaskType::Regression, 1, false},
+        {tabweave::TaskType::Regression, 1, true},
+        {tabweave::TaskType::Binary, 1, false},
+        {tabweave::TaskType::Multiclass, 3, true},
+    };
+    for (const auto& cs : cases) {
+      std::vector<double> y_work(N, 0.0);
+      Eigen::MatrixXd base_work = Eigen::MatrixXd::Zero(N, cs.out_dim);
+      for (int i = 0; i < N; ++i) {
+        double sig = 0.7 * X_st(i, 0) - 0.5 * X_st(i, 1) * X_per(i, 0) + ((cat_b(i, 0) % 2 == 0) ? 0.4 : -0.4);
+        if (cs.task == tabweave::TaskType::Regression) {
+          y_work[i] = sig;
+          base_work(i, 0) = 0.1 * X_st(i, 2);
+        } else if (cs.task == tabweave::TaskType::Binary) {
+          y_work[i] = (sig > 0.0) ? 1.0 : 0.0;
+          base_work(i, 0) = -0.15;
+        } else {
+          y_work[i] = static_cast<double>(std::abs(cat_b(i, 0) + static_cast<int>(sig > 0.0)) % cs.out_dim);
+          for (int oc = 0; oc < cs.out_dim; ++oc) base_work(i, oc) = 0.05 * (oc - 1);
+        }
+      }
+
+      tabweave::SubTrunk st_cpu, st_mtl;
+      std::mt19937 wrng1(17100 + cs.out_dim + (cs.use_film ? 10 : 0));
+      std::mt19937 wrng2(17100 + cs.out_dim + (cs.use_film ? 10 : 0));
+      st_cpu.init_weights(K, H, d_st, n_ple, ple_bins, n_per, kf, dp, n_cat, cat_card, cat_dims, d_ctx, cs.out_dim, cs.use_film, wrng1, 3);
+      st_mtl.init_weights(K, H, d_st, n_ple, ple_bins, n_per, kf, dp, n_cat, cat_card, cat_dims, d_ctx, cs.out_dim, cs.use_film, wrng2, 3);
+
+      auto mspec = st_mtl.build_metal_spec(cs.task, N, 64, N);
+      auto mlay = tabweave::metal_backend::MetalParamLayout::build(mspec, 1.0);
+      tabweave::metal_backend::MetalDatasetHostView mview;
+      mview.X_st_rm = X_st.data();
+      mview.ple_m_rm = ple_m.data();
+      mview.ple_f_rm = ple_f.data();
+      mview.X_per_rm = X_per.data();
+      mview.cat_b_rm = cat_b.data();
+      mview.C_ctx_rm = cs.use_film ? C_ctx.data() : nullptr;
+      mview.ple_mean = ple_mean.data();
+      mview.ple_mult = ple_mult.data();
+      mview.y_work = y_work.data();
+      mview.base_work_cm = base_work.data();
+      tabweave::metal_backend::MetalTrunkRunner mrunner(mspec, mlay, mview);
+      check_cond(mrunner.is_valid(), "Test17a 3-layer K=32 MetalTrunkRunner initialized");
+
+      std::vector<float> flat;
+      st_mtl.pack_to_metal_flat(mlay, flat);
+      mrunner.set_theta_and_init_ema(flat.data());
+
+      Eigen::MatrixXd out_cpu = Eigen::MatrixXd::Zero(N, cs.out_dim);
+      Eigen::MatrixXd out_mtl = Eigen::MatrixXd::Zero(N, cs.out_dim);
+      st_cpu.eval_rows(X_st, ple_m, ple_f, X_per, cat_b, C_ctx, ple_mean, ple_mult,
+                       eval_rows, out_cpu, nullptr, nullptr, nullptr, nullptr);
+      mrunner.eval_rows(eval_rows.data(), N, false, out_mtl.data(), N);
+      double fwd_diff = (out_cpu - out_mtl).cwiseAbs().maxCoeff();
+
+      tabweave::TrunkConfig tcfg;
+      tcfg.k_folds = 3;
+      tcfg.k_pathways = K;
+      tcfg.hidden_dim = H;
+      tcfg.n_layers = 3;
+      tcfg.max_epochs = 10;
+      tcfg.batch_size = 64;
+      tcfg.patience = 6;
+      tcfg.lr = 1.0e-2;
+      tcfg.use_film = cs.use_film;
+      tcfg.use_ts_refinement = (cs.task != tabweave::TaskType::Regression);
+      tcfg.dropout_mult = 1.4;
+
+      st_cpu.train_fold(X_st, ple_m, ple_f, X_per, cat_b, C_ctx, ple_mean, ple_mult,
+                        y_work, base_work, tr_rows, va_rows, cs.task, tcfg,
+                        0.02, 2.5, 1.0, 17200, 0, 1.0, false, nullptr, d_st + n_cat, false);
+      st_mtl.train_fold(X_st, ple_m, ple_f, X_per, cat_b, C_ctx, ple_mean, ple_mult,
+                        y_work, base_work, tr_rows, va_rows, cs.task, tcfg,
+                        0.02, 2.5, 1.0, 17200, 0, 1.0, false, nullptr, d_st + n_cat, true);
+
+      Eigen::MatrixXd p_tr_cpu = Eigen::MatrixXd::Zero(N, cs.out_dim);
+      Eigen::MatrixXd p_tr_mtl = Eigen::MatrixXd::Zero(N, cs.out_dim);
+      st_cpu.eval_rows(X_st, ple_m, ple_f, X_per, cat_b, C_ctx, ple_mean, ple_mult,
+                       eval_rows, p_tr_cpu, nullptr, nullptr, nullptr, nullptr);
+      st_mtl.eval_rows(X_st, ple_m, ple_f, X_per, cat_b, C_ctx, ple_mean, ple_mult,
+                       eval_rows, p_tr_mtl, nullptr, nullptr, nullptr, nullptr);
+      double tr_diff = (p_tr_cpu - p_tr_mtl).cwiseAbs().maxCoeff();
+      double val_diff = std::abs(st_cpu.fold_best_val_loss - st_mtl.fold_best_val_loss);
+
+      std::printf("  Test17a (3L K=32, task=%d, film=%d) -> eval |cpu-mtl|=%.3e, train |cpu-mtl|=%.3e, val_diff=%.3e\n",
+                  static_cast<int>(cs.task), cs.use_film ? 1 : 0, fwd_diff, tr_diff, val_diff);
+      check_cond(fwd_diff < 1e-4, "Test17a 3-layer K=32 forward Metal vs CPU within 1e-4");
+      check_cond(st_mtl.used_metal_fit, "Test17a 3-layer K=32 used Metal path");
+      check_cond(val_diff < 5e-3 && tr_diff < 5e-2, "Test17a 3-layer K=32 training parity within tolerance");
+    }
+  }
+  restore_env();
+#endif
+
+  // 17b. >2,600 unique integer category levels + Pairwise Cat TE + Log-Freq + 1T==8T + TWV4 Serialization
+  {
+    std::mt19937 rng(17300);
+    std::normal_distribution<double> nf(0.0, 1.0);
+    const int N_tr = 4500, N_te = 600, D = 6;
+    const int kHiCardLevels = 2700;
+    std::vector<double> X_tr(static_cast<size_t>(N_tr) * D), y_tr(N_tr);
+    std::vector<double> X_te(static_cast<size_t>(N_te) * D), y_te(N_te);
+
+    auto pair_signal = [](int c1, int c2) -> double {
+      uint32_t h = static_cast<uint32_t>(c1 * 73856093) ^ static_cast<uint32_t>(c2 * 19349663);
+      h ^= (h >> 13);
+      h *= 0x5bd1e995u;
+      return ((h & 3u) == 0u) ? 2.6 : (((h & 1u) == 0u) ? -2.2 : 1.1);
+    };
+    auto gen = [&](int N, std::vector<double>& X, std::vector<double>& y, bool is_train) {
+      for (int i = 0; i < N; ++i) {
+        // Ensure all 2700 levels appear in train while leaving repeatable frequent levels for TE
+        int c0 = (is_train && i < kHiCardLevels) ? i : static_cast<int>((i * 17 + (rng() % 450)) % kHiCardLevels);
+        int c1 = static_cast<int>(rng() % 14);
+        int c2 = static_cast<int>(rng() % 14);
+        X[0 * N + i] = static_cast<double>(10000 + c0);
+        X[1 * N + i] = static_cast<double>(c1);
+        X[2 * N + i] = static_cast<double>(c2);
+        for (int j = 3; j < D; ++j) X[static_cast<size_t>(j) * N + i] = nf(rng);
+        double s_hi = ((c0 % 5) < 2) ? 1.4 : -1.2;
+        double s_pair = pair_signal(c1, c2);
+        double logit = 0.55 * s_hi + 1.35 * s_pair + 0.5 * X[3 * N + i];
+        double p = 1.0 / (1.0 + std::exp(-logit));
+        y[i] = (static_cast<double>(rng()) / static_cast<double>(rng.max()) < p) ? 1.0 : 0.0;
+      }
+    };
+    gen(N_tr, X_tr, y_tr, true);
+    gen(N_te, X_te, y_te, false);
+
+    tabweave::ModelConfig cfg;
+    cfg.task = tabweave::TaskType::Binary;
+    cfg.stage = tabweave::AblationStage::Stage5_FullBlend;
+    cfg.cat_cols = {0, 1, 2};
+    cfg.preset = 1; // keep test runtime fast while testing Wave 8 categorical + TWV4 path
+    cfg.seed = 17301;
+    cfg.n_threads = 1;
+
+    tabweave::TabWeaveModel m1;
+    m1.fit(X_tr.data(), y_tr.data(), N_tr, D, cfg);
+    Eigen::MatrixXd p1 = m1.predict(X_te.data(), N_te, D);
+
+    cfg.n_threads = 8;
+    tabweave::TabWeaveModel m8;
+    m8.fit(X_tr.data(), y_tr.data(), N_tr, D, cfg);
+    Eigen::MatrixXd p8 = m8.predict(X_te.data(), N_te, D);
+
+    std::vector<uint8_t> blob = m8.serialize();
+    tabweave::TabWeaveModel m_des = tabweave::TabWeaveModel::deserialize(blob.data(), blob.size());
+    Eigen::MatrixXd p_des = m_des.predict(X_te.data(), N_te, D);
+
+    bool has_freq = false;
+    for (uint8_t f : m8.anchor.disc_te.is_freq_col) {
+      if (f != 0u) has_freq = true;
+    }
+    int correct = 0;
+    double ll = 0.0;
+    for (int i = 0; i < N_te; ++i) {
+      double pr = std::clamp(p8(i, 0), 1e-7, 1.0 - 1e-7);
+      if ((pr >= 0.5 ? 1 : 0) == static_cast<int>(y_te[i])) correct++;
+      ll -= y_te[i] * std::log(pr) + (1.0 - y_te[i]) * std::log(1.0 - pr);
+    }
+    double acc = static_cast<double>(correct) / static_cast<double>(N_te);
+    ll /= static_cast<double>(N_te);
+    double max_diff_thr = (p1 - p8).cwiseAbs().maxCoeff();
+    double max_diff_ser = (p8 - p_des).cwiseAbs().maxCoeff();
+
+    std::printf("  Test17b (hi_card=%zu, n_1d=%d, n_pair=%d, has_freq=%d) -> acc=%.3f, ll=%.4f, |t1-t8|=%.3e, |ser|=%.3e\n",
+                m8.grid_spec.cols[0].hi_card_keys.size(), m8.anchor.disc_te.n_1d_cols,
+                m8.anchor.disc_te.n_pair_cols, has_freq ? 1 : 0, acc, ll, max_diff_thr, max_diff_ser);
+    check_cond(m8.grid_spec.cols[0].is_hi_card_int && m8.grid_spec.cols[0].hi_card_keys.size() >= 2600,
+               "DualFeatureGrid captures >2600 integer categorical keys cleanly");
+    check_cond(m8.anchor.disc_te.n_pair_cols > 0, "DiscreteTargetEncoder extracts pairwise categorical TE");
+    check_cond(has_freq, "DiscreteTargetEncoder includes unsupervised log-frequency features");
+    check_cond(acc > 0.78 && ll < 0.48, "Wave 8 pairwise + hi-card categorical model achieves strong generalization");
+    check_cond(max_diff_thr == 0.0, "Wave 8 hi-card + pairwise TE is bitwise identical 1T vs 8T (0.0)");
+    check_cond(max_diff_ser == 0.0 && m_des.direct_trunk.n_layers == m8.direct_trunk.n_layers,
+               "Wave 8 TWV4 serialization round-trip is exact (0.0)");
+  }
+}
+
 } // namespace
 
 int main() {
@@ -2304,6 +2535,7 @@ int main() {
 #ifdef TABWEAVE_USE_METAL
   run_test16_metal_parity_and_benchmark();
 #endif
+  run_test17_wave8_beast_mode();
   std::printf("=== ALL TESTS PASSED ===\n");
   return 0;
 }

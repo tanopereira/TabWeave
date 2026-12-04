@@ -20,7 +20,7 @@ class TabWeaveModel;
 
 namespace detail {
 
-constexpr uint32_t kSerializationVersion = 3u;
+constexpr uint32_t kSerializationVersion = 4u;
 constexpr uint8_t kSerializationMagic[4] = {'T', 'W', 'V', '1'};
 
 inline uint64_t fnv1a_64(const uint8_t* data, size_t len) noexcept {
@@ -351,9 +351,22 @@ inline void write_disc_te(BinWriter& w, const DiscreteTargetEncoder& te) {
   for (const auto& lv : te.slot_lookup) w.write_pod_vec(lv);
   w.write_vec_xd(te.te_mean);
   w.write_vec_xd(te.te_inv_std);
+  w.write_i32(te.n_1d_cols);
+  w.write_i32(te.n_pair_cols);
+  w.write_pod_vec(te.is_freq_col);
+  w.write_pod_vec(te.pair_col_a);
+  w.write_pod_vec(te.pair_col_b);
+  w.write_pod_vec(te.pair_hi_a);
+  w.write_pod_vec(te.pair_hi_b);
+  w.write_pod_vec(te.pair_nb_a);
+  w.write_pod_vec(te.pair_nb_b);
+  w.write_u64(static_cast<uint64_t>(te.pair_keys.size()));
+  for (const auto& kv : te.pair_keys) w.write_pod_vec(kv);
+  w.write_u64(static_cast<uint64_t>(te.pair_lookup.size()));
+  for (const auto& lv : te.pair_lookup) w.write_pod_vec(lv);
 }
 
-inline void read_disc_te(BinReader& r, DiscreteTargetEncoder& te) {
+inline void read_disc_te(BinReader& r, DiscreteTargetEncoder& te, uint32_t ver) {
   te.n_te_cols = r.read_i32();
   te.n_channels = r.read_i32();
   r.read_pod_vec(te.source_cols);
@@ -364,6 +377,35 @@ inline void read_disc_te(BinReader& r, DiscreteTargetEncoder& te) {
   for (size_t i = 0; i < nl; ++i) r.read_pod_vec(te.slot_lookup[i]);
   r.read_vec_xd(te.te_mean);
   r.read_vec_xd(te.te_inv_std);
+  if (ver >= 4u) {
+    te.n_1d_cols = r.read_i32();
+    te.n_pair_cols = r.read_i32();
+    r.read_pod_vec(te.is_freq_col);
+    r.read_pod_vec(te.pair_col_a);
+    r.read_pod_vec(te.pair_col_b);
+    r.read_pod_vec(te.pair_hi_a);
+    r.read_pod_vec(te.pair_hi_b);
+    r.read_pod_vec(te.pair_nb_a);
+    r.read_pod_vec(te.pair_nb_b);
+    size_t npk = r.read_checked_count(sizeof(uint64_t));
+    te.pair_keys.resize(npk);
+    for (size_t i = 0; i < npk; ++i) r.read_pod_vec(te.pair_keys[i]);
+    size_t npl = r.read_checked_count(sizeof(uint64_t));
+    te.pair_lookup.resize(npl);
+    for (size_t i = 0; i < npl; ++i) r.read_pod_vec(te.pair_lookup[i]);
+  } else {
+    te.n_1d_cols = te.n_te_cols;
+    te.n_pair_cols = 0;
+    te.is_freq_col.assign(std::max(0, te.n_1d_cols), 0u);
+    te.pair_col_a.clear();
+    te.pair_col_b.clear();
+    te.pair_hi_a.clear();
+    te.pair_hi_b.clear();
+    te.pair_nb_a.clear();
+    te.pair_nb_b.clear();
+    te.pair_keys.clear();
+    te.pair_lookup.clear();
+  }
   te.clear_train_cache();
 }
 
@@ -430,7 +472,7 @@ inline void write_spectral_anchor(BinWriter& w, const SpectralAnchor& a) {
   w.write_vec_xd(a.psi_inv_std);
 }
 
-inline void read_spectral_anchor(BinReader& r, SpectralAnchor& a) {
+inline void read_spectral_anchor(BinReader& r, SpectralAnchor& a, uint32_t ver) {
   a.task = read_task(r);
   a.n_cols = r.read_i32();
   a.n_miss_cols = r.read_i32();
@@ -451,7 +493,7 @@ inline void read_spectral_anchor(BinReader& r, SpectralAnchor& a) {
   r.read_pod_vec(a.z_col_sd);
   r.read_vec_xd(a.eb_gate);
   a.eb_g_min = r.read_f64();
-  read_disc_te(r, a.disc_te);
+  read_disc_te(r, a.disc_te, ver);
 
   r.read_pod_vec(a.poly_cols);
   a.sigma_bw = r.read_f64();
@@ -732,6 +774,12 @@ inline void write_sub_trunk(BinWriter& w, const SubTrunk& st) {
   w.write_mat_xf(st.R2.val);
   w.write_mat_xf(st.W2.val);
   w.write_mat_xf(st.B2.val);
+  w.write_i32(st.n_layers);
+  if (st.n_layers >= 3) {
+    w.write_mat_xf(st.R3.val);
+    w.write_mat_xf(st.W3.val);
+    w.write_mat_xf(st.B3.val);
+  }
   w.write_mat_xf(st.Gamma_film.val);
   w.write_mat_xf(st.Beta_film.val);
   w.write_u64(static_cast<uint64_t>(st.W_out.size()));
@@ -802,6 +850,16 @@ inline void read_sub_trunk(BinReader& r, SubTrunk& st, uint32_t ver) {
   read_adam_val_only(r, st.R2);
   read_adam_val_only(r, st.W2);
   read_adam_val_only(r, st.B2);
+  if (ver >= 4u) {
+    st.n_layers = r.read_i32();
+    if (st.n_layers >= 3) {
+      read_adam_val_only(r, st.R3);
+      read_adam_val_only(r, st.W3);
+      read_adam_val_only(r, st.B3);
+    }
+  } else {
+    st.n_layers = 2;
+  }
   read_adam_val_only(r, st.Gamma_film);
   read_adam_val_only(r, st.Beta_film);
 
@@ -869,6 +927,7 @@ inline void write_modulated_trunk(BinWriter& w, const ModulatedTrunk& mt) {
 
   w.write_bool(mt.active_model);
   w.write_bool(mt.use_film_cfg);
+  w.write_i32(mt.n_layers);
 }
 
 inline void read_modulated_trunk(BinReader& r, ModulatedTrunk& mt, uint32_t ver) {
@@ -890,7 +949,7 @@ inline void read_modulated_trunk(BinReader& r, ModulatedTrunk& mt, uint32_t ver)
   mt.y_std = r.read_f64();
 
   r.read_vec_xd(mt.eb_gate);
-  read_disc_te(r, mt.disc_te);
+  read_disc_te(r, mt.disc_te, ver);
   size_t nk = r.read_checked_count(sizeof(int32_t));
   mt.knots.resize(nk);
   for (size_t i = 0; i < nk; ++i) read_split_knot(r, mt.knots[i]);
@@ -943,6 +1002,7 @@ inline void read_modulated_trunk(BinReader& r, ModulatedTrunk& mt, uint32_t ver)
 
   mt.active_model = r.read_bool();
   mt.use_film_cfg = r.read_bool();
+  mt.n_layers = (ver >= 4u) ? r.read_i32() : 2;
 }
 
 inline void write_uncertainty_head(BinWriter& w, const CalibratedUncertaintyHead& uh) {
@@ -1153,7 +1213,7 @@ inline ModelT deserialize_model(const uint8_t* data, size_t len) {
   m.out_dim = r.read_i32();
 
   detail::read_dual_grid(r, m.grid_spec, ver);
-  detail::read_spectral_anchor(r, m.anchor);
+  detail::read_spectral_anchor(r, m.anchor, ver);
   detail::read_regime_forest(r, m.wave1_obv);
   detail::read_regime_forest(r, m.wave1_leaf);
   detail::read_modulated_trunk(r, m.trunk, ver);

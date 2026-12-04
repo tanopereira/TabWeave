@@ -107,6 +107,7 @@ struct TrunkConfig {
   int k_folds = 5;
   int k_pathways = 4;
   int hidden_dim = 48;
+  int n_layers = 2;
   int max_epochs = 16;
   int batch_size = 128;
   int patience = 5;
@@ -142,11 +143,12 @@ struct TrunkFitResult {
 };
 
 struct SubTrunk {
-  static constexpr int kMaxPathways = 16;
+  static constexpr int kMaxPathways = 32;
   static constexpr int kPleEmb = 3;
 
   int K = 4;
   int H = 48;
+  int n_layers = 2;
   int d_static = 1;
   int d_train = 0;
   int d_in = 1;
@@ -188,6 +190,9 @@ struct SubTrunk {
   math::AdamParam R2;          // H x K (Layer-2 TabM Rademacher adapter)
   math::AdamParam W2;          // H x H
   math::AdamParam B2;          // H x K
+  math::AdamParam R3;          // H x K (Layer-3 TabM Rademacher adapter when n_layers >= 3)
+  math::AdamParam W3;          // H x H (when n_layers >= 3)
+  math::AdamParam B3;          // H x K (when n_layers >= 3)
   math::AdamParam Gamma_film;  // d_ctx x H
   math::AdamParam Beta_film;   // d_ctx x H
   std::vector<math::AdamParam> W_out;  // K x (H x out_dim)
@@ -206,6 +211,11 @@ struct SubTrunk {
     R2.reset_first_moment();
     W2.reset_first_moment();
     B2.reset_first_moment();
+    if (n_layers >= 3) {
+      R3.reset_first_moment();
+      W3.reset_first_moment();
+      B3.reset_first_moment();
+    }
     Gamma_film.reset_first_moment();
     Beta_film.reset_first_moment();
     for (auto& wo : W_out) wo.reset_first_moment();
@@ -218,7 +228,7 @@ struct SubTrunk {
     Eigen::MatrixXf per_omega, per_bias;
     std::vector<Eigen::MatrixXf> per_W;
     std::vector<Eigen::MatrixXf> cat_E;
-    Eigen::MatrixXf R_in, W1, B1, R2, W2, B2, Gamma_film, Beta_film, b_out;
+    Eigen::MatrixXf R_in, W1, B1, R2, W2, B2, R3, W3, B3, Gamma_film, Beta_film, b_out;
     std::vector<Eigen::MatrixXf> W_out;
 
     void capture(const SubTrunk& m) {
@@ -237,6 +247,11 @@ struct SubTrunk {
       R2 = m.R2.val;
       W2 = m.W2.val;
       B2 = m.B2.val;
+      if (m.n_layers >= 3) {
+        R3 = m.R3.val;
+        W3 = m.W3.val;
+        B3 = m.B3.val;
+      }
       Gamma_film = m.Gamma_film.val;
       Beta_film = m.Beta_film.val;
       b_out = m.b_out.val;
@@ -257,6 +272,11 @@ struct SubTrunk {
       m.R2.val = R2;
       m.W2.val = W2;
       m.B2.val = B2;
+      if (m.n_layers >= 3) {
+        m.R3.val = R3;
+        m.W3.val = W3;
+        m.B3.val = B3;
+      }
       m.Gamma_film.val = Gamma_film;
       m.Beta_film.val = Beta_film;
       m.b_out.val = b_out;
@@ -277,6 +297,11 @@ struct SubTrunk {
       m.R2.val.noalias() = lam_a * a.R2 + lam_b * b.R2;
       m.W2.val.noalias() = lam_a * a.W2 + lam_b * b.W2;
       m.B2.val.noalias() = lam_a * a.B2 + lam_b * b.B2;
+      if (m.n_layers >= 3) {
+        m.R3.val.noalias() = lam_a * a.R3 + lam_b * b.R3;
+        m.W3.val.noalias() = lam_a * a.W3 + lam_b * b.W3;
+        m.B3.val.noalias() = lam_a * a.B3 + lam_b * b.B3;
+      }
       m.Gamma_film.val.noalias() = lam_a * a.Gamma_film + lam_b * b.Gamma_film;
       m.Beta_film.val.noalias() = lam_a * a.Beta_film + lam_b * b.Beta_film;
       m.b_out.val.noalias() = lam_a * a.b_out + lam_b * b.b_out;
@@ -290,6 +315,7 @@ struct SubTrunk {
     metal_backend::MetalTrunkSpec sp;
     sp.K = K;
     sp.H = H;
+    sp.n_layers = n_layers;
     sp.d_static = d_static;
     sp.d_train = d_train;
     sp.d_in = d_in;
@@ -341,6 +367,10 @@ struct SubTrunk {
         flat[lay.off_B1 + kh] = B1.val(h, k);
         flat[lay.off_R2 + kh] = R2.val(h, k);
         flat[lay.off_B2 + kh] = B2.val(h, k);
+        if (n_layers >= 3) {
+          flat[lay.off_R3 + kh] = R3.val(h, k);
+          flat[lay.off_B3 + kh] = B3.val(h, k);
+        }
       }
       for (int oc = 0; oc < out_dim; ++oc) {
         flat[lay.off_b_out + static_cast<size_t>(k) * out_dim + oc] = b_out.val(oc, k);
@@ -352,6 +382,9 @@ struct SubTrunk {
     for (int r = 0; r < H; ++r) {
       for (int c = 0; c < H; ++c) {
         flat[lay.off_W2 + static_cast<size_t>(r) * H + c] = W2.val(r, c);
+        if (n_layers >= 3) {
+          flat[lay.off_W3 + static_cast<size_t>(r) * H + c] = W3.val(r, c);
+        }
       }
     }
     if (use_film) {
@@ -410,6 +443,10 @@ struct SubTrunk {
         B1.val(h, k) = flat[lay.off_B1 + kh];
         R2.val(h, k) = flat[lay.off_R2 + kh];
         B2.val(h, k) = flat[lay.off_B2 + kh];
+        if (n_layers >= 3) {
+          R3.val(h, k) = flat[lay.off_R3 + kh];
+          B3.val(h, k) = flat[lay.off_B3 + kh];
+        }
       }
       for (int oc = 0; oc < out_dim; ++oc) {
         b_out.val(oc, k) = flat[lay.off_b_out + static_cast<size_t>(k) * out_dim + oc];
@@ -421,6 +458,9 @@ struct SubTrunk {
     for (int r = 0; r < H; ++r) {
       for (int c = 0; c < H; ++c) {
         W2.val(r, c) = flat[lay.off_W2 + static_cast<size_t>(r) * H + c];
+        if (n_layers >= 3) {
+          W3.val(r, c) = flat[lay.off_W3 + static_cast<size_t>(r) * H + c];
+        }
       }
     }
     if (use_film) {
@@ -467,8 +507,10 @@ struct SubTrunk {
   void init_weights(int k_path, int h_dim, int d_st, int n_ple_arg, int pb_arg,
                     int n_periodic, int kf, int dp,
                     int n_cat_arg, const std::vector<int>& cat_card_arg, const std::vector<int>& cat_dims_arg,
-                    int d_context, int out_d, bool use_film_arg, std::mt19937& rng) {
+                    int d_context, int out_d, bool use_film_arg, std::mt19937& rng,
+                    int n_layers_arg = 2) {
     use_film = use_film_arg;
+    n_layers = std::clamp(n_layers_arg, 2, 3);
     K = std::clamp(k_path, 1, kMaxPathways);
     H = h_dim;
     d_static = std::max(0, d_st);
@@ -563,6 +605,18 @@ struct SubTrunk {
     B2.init(H, K);
     for (int i = 0; i < B2.val.size(); ++i) B2.val.data()[i] = static_cast<float>(norm_b(rng));
 
+    if (n_layers >= 3) {
+      R3.init(H, K, 1.0f);
+      std::uniform_int_distribution<int> rad_d3(0, 1);
+      for (int c = 0; c < H; ++c) {
+        for (int k = 0; k < K; ++k) R3.val(c, k) = rad_d3(rng) ? 1.0f : -1.0f;
+      }
+      W3.init(H, H);
+      for (int i = 0; i < W3.val.size(); ++i) W3.val.data()[i] = static_cast<float>(norm_w(rng));
+      B3.init(H, K);
+      for (int i = 0; i < B3.val.size(); ++i) B3.val.data()[i] = static_cast<float>(norm_b(rng));
+    }
+
     Gamma_film.init(d_ctx, H, 0.0f);
     Beta_film.init(d_ctx, H, 0.0f);
     W_out.resize(K);
@@ -653,8 +707,9 @@ struct SubTrunk {
     Eigen::MatrixXf Ctx_out, Gamma_b, dCtx_out; // max_rows x (2*H + K)
     Eigen::MatrixXf A1_all, H1_all, H1_norm, H1_drop;
     Eigen::MatrixXf A2_all, S2_all, H2_all, H2_drop;
-    Eigen::MatrixXf dH2_all, dA2_all, dH1_norm, dH1_all, dA1_all;
-    std::vector<float> rms_inv1, ms_buf;   // k * max_rows, max_rows
+    Eigen::MatrixXf H2_norm, H2_r3_drop, A3_all, S3_all, H3_all, H3_drop;
+    Eigen::MatrixXf dH3_all, dA3_all, dH2_norm, dH2_all, dA2_all, dH1_norm, dH1_all, dA1_all;
+    std::vector<float> rms_inv1, rms_inv2, ms_buf;   // k * max_rows, max_rows
     std::vector<Eigen::MatrixXf> Eta_k, dEta_k;
     Eigen::MatrixXf grad_W1_eff, grad_ctx_pack;
     Eigen::MatrixXf grad_CS, per_pre;
@@ -663,7 +718,8 @@ struct SubTrunk {
 
     void allocate(int max_b, int k_arg, int h_arg, int d_in_arg, int d_train_arg,
                   int d_ctx_arg, int out_dim_arg, int n_ple_arg, int pb_arg,
-                  int n_per_arg, int k_freq_arg, int d_proj_arg, bool use_film_arg) {
+                  int n_per_arg, int k_freq_arg, int d_proj_arg, bool use_film_arg,
+                  int n_layers_arg = 2) {
       max_rows = std::max(1, max_b);
       int k_max = k_arg * max_rows;
       int dt = std::max(1, d_train_arg);
@@ -692,6 +748,29 @@ struct SubTrunk {
       S2_all.resize(k_max, h_arg);
       H2_all.resize(k_max, h_arg);
       H2_drop.resize(k_max, h_arg);
+      if (n_layers_arg >= 3) {
+        H2_norm.resize(k_max, h_arg);
+        H2_r3_drop.resize(k_max, h_arg);
+        A3_all.resize(k_max, h_arg);
+        S3_all.resize(k_max, h_arg);
+        H3_all.resize(k_max, h_arg);
+        H3_drop.resize(k_max, h_arg);
+        dH3_all.resize(k_max, h_arg);
+        dA3_all.resize(k_max, h_arg);
+        dH2_norm.resize(k_max, h_arg);
+        rms_inv2.resize(k_max);
+      } else {
+        H2_norm.resize(0, 0);
+        H2_r3_drop.resize(0, 0);
+        A3_all.resize(0, 0);
+        S3_all.resize(0, 0);
+        H3_all.resize(0, 0);
+        H3_drop.resize(0, 0);
+        dH3_all.resize(0, 0);
+        dA3_all.resize(0, 0);
+        dH2_norm.resize(0, 0);
+        rms_inv2.clear();
+      }
       dH2_all.resize(k_max, h_arg);
       dA2_all.resize(k_max, h_arg);
       dH1_norm.resize(k_max, h_arg);
@@ -717,14 +796,14 @@ struct SubTrunk {
     Eigen::MatrixXf grad_per_om, grad_per_bias;
     std::vector<Eigen::MatrixXf> grad_per_W;
     std::vector<Eigen::MatrixXf> grad_cat_E;
-    Eigen::MatrixXf grad_R_in, grad_W1, grad_B1, grad_R2, grad_W2, grad_B2, grad_Gamma, grad_Beta;
+    Eigen::MatrixXf grad_R_in, grad_W1, grad_B1, grad_R2, grad_W2, grad_B2, grad_R3, grad_W3, grad_B3, grad_Gamma, grad_Beta;
     Eigen::MatrixXf grad_b_out;
     std::vector<Eigen::MatrixXf> grad_W_out;
 
     void allocate(int k_arg, int h_arg, int d_in_arg, int d_ctx_arg, int out_dim_arg,
                   int n_ple_arg, int pb_arg, int n_per_arg, int k_freq_arg, int d_proj_arg,
                   int n_cat_arg, const std::vector<int>& cat_card_arg, const std::vector<int>& cat_dims_arg,
-                  bool use_film_arg) {
+                  bool use_film_arg, int n_layers_arg = 2) {
       grad_ple_W.assign(n_ple_arg, Eigen::MatrixXf(pb_arg, kPleEmb));
       grad_ple_bias.resize(n_ple_arg, kPleEmb);
       grad_per_om.resize(n_per_arg, k_freq_arg);
@@ -742,6 +821,15 @@ struct SubTrunk {
       grad_R2.resize(h_arg, k_arg);
       grad_W2.resize(h_arg, h_arg);
       grad_B2.resize(h_arg, k_arg);
+      if (n_layers_arg >= 3) {
+        grad_R3.resize(h_arg, k_arg);
+        grad_W3.resize(h_arg, h_arg);
+        grad_B3.resize(h_arg, k_arg);
+      } else {
+        grad_R3.resize(0, 0);
+        grad_W3.resize(0, 0);
+        grad_B3.resize(0, 0);
+      }
       if (use_film_arg) {
         grad_Gamma.resize(d_ctx_arg, h_arg);
         grad_Beta.resize(d_ctx_arg, h_arg);
@@ -1011,63 +1099,202 @@ struct SubTrunk {
       }
     }
     math::vexp_f32(n_act, neg2_buf, s2_base_all);
-    for (int c = 0; c < H; ++c) {
-      const float* g_col = use_film ? (sw.Gamma_b.data() + static_cast<size_t>(c) * B) : nullptr;
-      const float* b_col = use_film ? (sw.Ctx_out.data() + static_cast<size_t>(H + c) * B) : nullptr;
-      float* a2_cbase = a2_base_all + static_cast<size_t>(c) * KB;
-      float* s2_cbase = s2_base_all + static_cast<size_t>(c) * KB;
-      float* h2_cbase = sw.H2_all.data() + static_cast<size_t>(c) * KB;
-      float* hd_cbase = sw.H2_drop.data() + static_cast<size_t>(c) * KB;
-      for (int k = 0; k < K; ++k) {
-        size_t off = static_cast<size_t>(k) * B;
-        size_t off_h1 = static_cast<size_t>(k * H + c) * B;
-        float* a2_col = a2_cbase + off;
-        float* s2_col = s2_cbase + off;
-        float* h2_col = h2_cbase + off;
-        float* hd_col = hd_cbase + off;
-        const float* h1_col = h1_base + off_h1;
-        if (hid_thresh_u24 == 0u) {
-          if (use_film) {
-            for (int bi = 0; bi < B; ++bi) {
-              float sig = 1.0f / (1.0f + s2_col[bi]);
-              float s2 = a2_col[bi] * sig;
-              a2_col[bi] = sig;
-              s2_col[bi] = s2;
-              float h2v = s2 * (1.0f + g_col[bi]) + b_col[bi] + 0.5f * h1_col[bi];
-              h2_col[bi] = h2v;
-              hd_col[bi] = h2v;
-            }
-          } else {
-            for (int bi = 0; bi < B; ++bi) {
-              float sig = 1.0f / (1.0f + s2_col[bi]);
-              float s2 = a2_col[bi] * sig;
-              a2_col[bi] = sig;
-              s2_col[bi] = s2;
-              float h2v = s2 + 0.5f * h1_col[bi];
-              h2_col[bi] = h2v;
-              hd_col[bi] = h2v;
-            }
-          }
-        } else {
-          uint64_t cid = static_cast<uint64_t>(k) * 1024ULL + static_cast<uint64_t>(c);
+    if (n_layers >= 3) {
+      for (int c = 0; c < H; ++c) {
+        float* a2_cbase = a2_base_all + static_cast<size_t>(c) * KB;
+        float* s2_cbase = s2_base_all + static_cast<size_t>(c) * KB;
+        float* h2_cbase = sw.H2_all.data() + static_cast<size_t>(c) * KB;
+        for (int k = 0; k < K; ++k) {
+          size_t off = static_cast<size_t>(k) * B;
+          size_t off_h1 = static_cast<size_t>(k * H + c) * B;
+          float* a2_col = a2_cbase + off;
+          float* s2_col = s2_cbase + off;
+          float* h2_col = h2_cbase + off;
+          const float* h1_col = h1_base + off_h1;
           for (int bi = 0; bi < B; ++bi) {
             float sig = 1.0f / (1.0f + s2_col[bi]);
             float s2 = a2_col[bi] * sig;
             a2_col[bi] = sig;
             s2_col[bi] = s2;
-            float h2v = use_film ? (s2 * (1.0f + g_col[bi]) + b_col[bi] + 0.5f * h1_col[bi])
-                                 : (s2 + 0.5f * h1_col[bi]);
-            h2_col[bi] = h2v;
-            hd_col[bi] = h2v * det_drop_scale(batch_salt, row_ids[bi], 3ULL, cid, hid_thresh_u24, inv_keep_hid);
+            h2_col[bi] = s2 + 0.5f * h1_col[bi];
           }
         }
       }
-    }
-    for (int k = 0; k < K; ++k) {
-      const float* h2_k = sw.H2_drop.data() + static_cast<size_t>(k) * B;
-      math::gemm_f32_raw(false, false, B, out_dim, H,
-                         h2_k, KB, W_out[k].val.data(), H,
-                         sw.Eta_k[k].data(), B, inv_sqrt_H, 0.0f);
+
+      // Pre-Layer-3 RMSNorm + Dropout(tag=3UL) + R3 adapter
+      for (int k = 0; k < K; ++k) {
+        float* ms = sw.ms_buf.data();
+        std::memset(ms, 0, static_cast<size_t>(B) * sizeof(float));
+        for (int c = 0; c < H; ++c) {
+          const float* h2_c = sw.H2_all.data() + static_cast<size_t>(c) * KB + static_cast<size_t>(k) * B;
+          for (int bi = 0; bi < B; ++bi) ms[bi] += h2_c[bi] * h2_c[bi];
+        }
+        float* inv_r2_k = sw.rms_inv2.data() + static_cast<size_t>(k) * B;
+        for (int bi = 0; bi < B; ++bi) inv_r2_k[bi] = 1.0f / std::sqrt(ms[bi] * inv_H_f + 1e-5f);
+
+        for (int c = 0; c < H; ++c) {
+          const float* h2_c = sw.H2_all.data() + static_cast<size_t>(c) * KB + static_cast<size_t>(k) * B;
+          float* hn2_c = sw.H2_norm.data() + static_cast<size_t>(c) * KB + static_cast<size_t>(k) * B;
+          float* hr3_c = sw.H2_r3_drop.data() + static_cast<size_t>(c) * KB + static_cast<size_t>(k) * B;
+          float r3v = R3.val(c, k);
+          if (hid_thresh_u24 == 0u) {
+            for (int bi = 0; bi < B; ++bi) {
+              float yn = h2_c[bi] * inv_r2_k[bi];
+              hn2_c[bi] = yn;
+              hr3_c[bi] = yn * r3v;
+            }
+          } else {
+            uint64_t cid = static_cast<uint64_t>(k) * 1024ULL + static_cast<uint64_t>(c);
+            for (int bi = 0; bi < B; ++bi) {
+              float yn = h2_c[bi] * inv_r2_k[bi];
+              hn2_c[bi] = yn;
+              float ds = det_drop_scale(batch_salt, row_ids[bi], 3ULL, cid, hid_thresh_u24, inv_keep_hid);
+              hr3_c[bi] = yn * ds * r3v;
+            }
+          }
+        }
+      }
+
+      // Layer 3 GEMM + SiLU + FiLM + Skip(0.5*H2) + Drop(tag=4UL)
+      math::gemm_f32_raw(false, false, KB, H, H,
+                         sw.H2_r3_drop.data(), KB, W3.val.data(), H,
+                         sw.A3_all.data(), KB, w2_scale, 0.0f);
+      float* a3_base_all = sw.A3_all.data();
+      float* neg3_buf = sw.dA3_all.data();
+      float* s3_base_all = sw.S3_all.data();
+      for (int c = 0; c < H; ++c) {
+        float* a3_cbase = a3_base_all + static_cast<size_t>(c) * KB;
+        float* n3_cbase = neg3_buf + static_cast<size_t>(c) * KB;
+        for (int k = 0; k < K; ++k) {
+          float bk = B3.val(c, k);
+          size_t off = static_cast<size_t>(k) * B;
+          float* a3_col = a3_cbase + off;
+          float* n3_col = n3_cbase + off;
+          for (int bi = 0; bi < B; ++bi) {
+            float z = a3_col[bi] + bk;
+            a3_col[bi] = z;
+            n3_col[bi] = std::clamp(-z, -20.0f, 20.0f);
+          }
+        }
+      }
+      math::vexp_f32(n_act, neg3_buf, s3_base_all);
+      for (int c = 0; c < H; ++c) {
+        const float* g_col = use_film ? (sw.Gamma_b.data() + static_cast<size_t>(c) * B) : nullptr;
+        const float* b_col = use_film ? (sw.Ctx_out.data() + static_cast<size_t>(H + c) * B) : nullptr;
+        float* a3_cbase = a3_base_all + static_cast<size_t>(c) * KB;
+        float* s3_cbase = s3_base_all + static_cast<size_t>(c) * KB;
+        const float* h2_cbase = sw.H2_all.data() + static_cast<size_t>(c) * KB;
+        float* h3_cbase = sw.H3_all.data() + static_cast<size_t>(c) * KB;
+        float* hd3_cbase = sw.H3_drop.data() + static_cast<size_t>(c) * KB;
+        for (int k = 0; k < K; ++k) {
+          size_t off = static_cast<size_t>(k) * B;
+          float* a3_col = a3_cbase + off;
+          float* s3_col = s3_cbase + off;
+          const float* h2_col = h2_cbase + off;
+          float* h3_col = h3_cbase + off;
+          float* hd3_col = hd3_cbase + off;
+          if (hid_thresh_u24 == 0u) {
+            if (use_film) {
+              for (int bi = 0; bi < B; ++bi) {
+                float sig = 1.0f / (1.0f + s3_col[bi]);
+                float s3 = a3_col[bi] * sig;
+                a3_col[bi] = sig;
+                s3_col[bi] = s3;
+                float h3v = s3 * (1.0f + g_col[bi]) + b_col[bi] + 0.5f * h2_col[bi];
+                h3_col[bi] = h3v;
+                hd3_col[bi] = h3v;
+              }
+            } else {
+              for (int bi = 0; bi < B; ++bi) {
+                float sig = 1.0f / (1.0f + s3_col[bi]);
+                float s3 = a3_col[bi] * sig;
+                a3_col[bi] = sig;
+                s3_col[bi] = s3;
+                float h3v = s3 + 0.5f * h2_col[bi];
+                h3_col[bi] = h3v;
+                hd3_col[bi] = h3v;
+              }
+            }
+          } else {
+            uint64_t cid = static_cast<uint64_t>(k) * 1024ULL + static_cast<uint64_t>(c);
+            for (int bi = 0; bi < B; ++bi) {
+              float sig = 1.0f / (1.0f + s3_col[bi]);
+              float s3 = a3_col[bi] * sig;
+              a3_col[bi] = sig;
+              s3_col[bi] = s3;
+              float h3v = use_film ? (s3 * (1.0f + g_col[bi]) + b_col[bi] + 0.5f * h2_col[bi])
+                                   : (s3 + 0.5f * h2_col[bi]);
+              h3_col[bi] = h3v;
+              hd3_col[bi] = h3v * det_drop_scale(batch_salt, row_ids[bi], 4ULL, cid, hid_thresh_u24, inv_keep_hid);
+            }
+          }
+        }
+      }
+      for (int k = 0; k < K; ++k) {
+        const float* h3_k = sw.H3_drop.data() + static_cast<size_t>(k) * B;
+        math::gemm_f32_raw(false, false, B, out_dim, H,
+                           h3_k, KB, W_out[k].val.data(), H,
+                           sw.Eta_k[k].data(), B, inv_sqrt_H, 0.0f);
+      }
+    } else {
+      for (int c = 0; c < H; ++c) {
+        const float* g_col = use_film ? (sw.Gamma_b.data() + static_cast<size_t>(c) * B) : nullptr;
+        const float* b_col = use_film ? (sw.Ctx_out.data() + static_cast<size_t>(H + c) * B) : nullptr;
+        float* a2_cbase = a2_base_all + static_cast<size_t>(c) * KB;
+        float* s2_cbase = s2_base_all + static_cast<size_t>(c) * KB;
+        float* h2_cbase = sw.H2_all.data() + static_cast<size_t>(c) * KB;
+        float* hd_cbase = sw.H2_drop.data() + static_cast<size_t>(c) * KB;
+        for (int k = 0; k < K; ++k) {
+          size_t off = static_cast<size_t>(k) * B;
+          size_t off_h1 = static_cast<size_t>(k * H + c) * B;
+          float* a2_col = a2_cbase + off;
+          float* s2_col = s2_cbase + off;
+          float* h2_col = h2_cbase + off;
+          float* hd_col = hd_cbase + off;
+          const float* h1_col = h1_base + off_h1;
+          if (hid_thresh_u24 == 0u) {
+            if (use_film) {
+              for (int bi = 0; bi < B; ++bi) {
+                float sig = 1.0f / (1.0f + s2_col[bi]);
+                float s2 = a2_col[bi] * sig;
+                a2_col[bi] = sig;
+                s2_col[bi] = s2;
+                float h2v = s2 * (1.0f + g_col[bi]) + b_col[bi] + 0.5f * h1_col[bi];
+                h2_col[bi] = h2v;
+                hd_col[bi] = h2v;
+              }
+            } else {
+              for (int bi = 0; bi < B; ++bi) {
+                float sig = 1.0f / (1.0f + s2_col[bi]);
+                float s2 = a2_col[bi] * sig;
+                a2_col[bi] = sig;
+                s2_col[bi] = s2;
+                float h2v = s2 + 0.5f * h1_col[bi];
+                h2_col[bi] = h2v;
+                hd_col[bi] = h2v;
+              }
+            }
+          } else {
+            uint64_t cid = static_cast<uint64_t>(k) * 1024ULL + static_cast<uint64_t>(c);
+            for (int bi = 0; bi < B; ++bi) {
+              float sig = 1.0f / (1.0f + s2_col[bi]);
+              float s2 = a2_col[bi] * sig;
+              a2_col[bi] = sig;
+              s2_col[bi] = s2;
+              float h2v = use_film ? (s2 * (1.0f + g_col[bi]) + b_col[bi] + 0.5f * h1_col[bi])
+                                   : (s2 + 0.5f * h1_col[bi]);
+              h2_col[bi] = h2v;
+              hd_col[bi] = h2v * det_drop_scale(batch_salt, row_ids[bi], 3ULL, cid, hid_thresh_u24, inv_keep_hid);
+            }
+          }
+        }
+      }
+      for (int k = 0; k < K; ++k) {
+        const float* h2_k = sw.H2_drop.data() + static_cast<size_t>(k) * B;
+        math::gemm_f32_raw(false, false, B, out_dim, H,
+                           h2_k, KB, W_out[k].val.data(), H,
+                           sw.Eta_k[k].data(), B, inv_sqrt_H, 0.0f);
+      }
     }
 
     // 2. Output Loss: Independent TabM per-pathway loss
@@ -1114,67 +1341,198 @@ struct SubTrunk {
       std::memset(sw.dCtx_out.data(), 0, static_cast<size_t>(2 * H) * B * sizeof(float));
     }
 
-    for (int k = 0; k < K; ++k) {
-      const float* h2_k = sw.H2_drop.data() + static_cast<size_t>(k) * B;
-      float* dh2_k = sw.dH2_all.data() + static_cast<size_t>(k) * B;
+    if (n_layers >= 3) {
+      for (int k = 0; k < K; ++k) {
+        const float* h3_k = sw.H3_drop.data() + static_cast<size_t>(k) * B;
+        float* dh3_k = sw.dH3_all.data() + static_cast<size_t>(k) * B;
 
-      math::gemm_f32_raw(true, false, H, out_dim, B,
-                         h2_k, KB, sw.dEta_k[k].data(), B,
-                         sg.grad_W_out[k].data(), H, inv_sqrt_H, 0.0f);
-      for (int oc = 0; oc < out_dim; ++oc) {
-        float s = 0.0f;
-        const float* de = sw.dEta_k[k].data() + static_cast<size_t>(oc) * B;
-        for (int bi = 0; bi < B; ++bi) s += de[bi];
-        sg.grad_b_out(oc, k) = s;
-      }
-      math::gemm_f32_raw(false, true, B, H, out_dim,
-                         sw.dEta_k[k].data(), B, W_out[k].val.data(), H,
-                         dh2_k, KB, inv_sqrt_H, 0.0f);
-      if (hid_thresh_u24 > 0u) {
+        math::gemm_f32_raw(true, false, H, out_dim, B,
+                           h3_k, KB, sw.dEta_k[k].data(), B,
+                           sg.grad_W_out[k].data(), H, inv_sqrt_H, 0.0f);
+        for (int oc = 0; oc < out_dim; ++oc) {
+          float s = 0.0f;
+          const float* de = sw.dEta_k[k].data() + static_cast<size_t>(oc) * B;
+          for (int bi = 0; bi < B; ++bi) s += de[bi];
+          sg.grad_b_out(oc, k) = s;
+        }
+        math::gemm_f32_raw(false, true, B, H, out_dim,
+                           sw.dEta_k[k].data(), B, W_out[k].val.data(), H,
+                           dh3_k, KB, inv_sqrt_H, 0.0f);
+        if (hid_thresh_u24 > 0u) {
+          for (int c = 0; c < H; ++c) {
+            float* dh3_c = dh3_k + static_cast<size_t>(c) * KB;
+            uint64_t cid = static_cast<uint64_t>(k) * 1024ULL + static_cast<uint64_t>(c);
+            for (int bi = 0; bi < B; ++bi) {
+              dh3_c[bi] *= det_drop_scale(batch_salt, row_ids[bi], 4ULL, cid, hid_thresh_u24, inv_keep_hid);
+            }
+          }
+        }
+
         for (int c = 0; c < H; ++c) {
-          float* dh2_c = dh2_k + static_cast<size_t>(c) * KB;
-          uint64_t cid = static_cast<uint64_t>(k) * 1024ULL + static_cast<uint64_t>(c);
-          for (int bi = 0; bi < B; ++bi) {
-            dh2_c[bi] *= det_drop_scale(batch_salt, row_ids[bi], 3ULL, cid, hid_thresh_u24, inv_keep_hid);
+          float gb3 = 0.0f;
+          size_t col_off = static_cast<size_t>(c) * KB + static_cast<size_t>(k) * B;
+          const float* dh3_c = sw.dH3_all.data() + col_off;
+          const float* s3_c = sw.S3_all.data() + col_off;
+          const float* a3_c = sw.A3_all.data() + col_off;
+          float* da3_c = sw.dA3_all.data() + col_off;
+          if (use_film) {
+            const float* g_c = sw.Gamma_b.data() + static_cast<size_t>(c) * B;
+            float* dg_c = sw.dCtx_out.data() + static_cast<size_t>(c) * B;
+            float* db_c = sw.dCtx_out.data() + static_cast<size_t>(H + c) * B;
+            for (int bi = 0; bi < B; ++bi) {
+              float dh3v = dh3_c[bi];
+              float gv = g_c[bi];
+              float s3v = s3_c[bi];
+              float sig = a3_c[bi];
+              dg_c[bi] += dh3v * s3v * (1.0f - gv * gv);
+              db_c[bi] += dh3v;
+              float ds3 = dh3v * (1.0f + gv);
+              float dsilu = sig + s3v * (1.0f - sig);
+              float da3 = ds3 * dsilu;
+              da3_c[bi] = da3;
+              gb3 += da3;
+            }
+          } else {
+            for (int bi = 0; bi < B; ++bi) {
+              float dh3v = dh3_c[bi];
+              float s3v = s3_c[bi];
+              float sig = a3_c[bi];
+              float da3 = dh3v * (sig + s3v * (1.0f - sig));
+              da3_c[bi] = da3;
+              gb3 += da3;
+            }
           }
+          sg.grad_B3(c, k) = gb3;
         }
       }
 
-      for (int c = 0; c < H; ++c) {
-        float gb2 = 0.0f;
-        size_t col_off = static_cast<size_t>(c) * KB + static_cast<size_t>(k) * B;
-        const float* dh2_c = sw.dH2_all.data() + col_off;
-        const float* s2_c = sw.S2_all.data() + col_off;
-        const float* a2_c = sw.A2_all.data() + col_off;
-        float* da2_c = sw.dA2_all.data() + col_off;
-        if (use_film) {
-          const float* g_c = sw.Gamma_b.data() + static_cast<size_t>(c) * B;
-          float* dg_c = sw.dCtx_out.data() + static_cast<size_t>(c) * B;
-          float* db_c = sw.dCtx_out.data() + static_cast<size_t>(H + c) * B;
+      math::gemm_f32_raw(true, false, H, H, KB,
+                         sw.H2_r3_drop.data(), KB, sw.dA3_all.data(), KB,
+                         sg.grad_W3.data(), H, w2_scale, 0.0f);
+      math::gemm_f32_raw(false, true, KB, H, H,
+                         sw.dA3_all.data(), KB, W3.val.data(), H,
+                         sw.dH2_norm.data(), KB, w2_scale, 0.0f);
+
+      sg.grad_R3.setZero();
+      for (int k = 0; k < K; ++k) {
+        float* ms = sw.ms_buf.data();
+        std::memset(ms, 0, static_cast<size_t>(B) * sizeof(float));
+        for (int c = 0; c < H; ++c) {
+          size_t col_l3 = static_cast<size_t>(c) * KB + static_cast<size_t>(k) * B;
+          float* dhn_c = sw.dH2_norm.data() + col_l3;
+          const float* hn_c = sw.H2_norm.data() + col_l3;
+          float r3v = R3.val(c, k);
+          float gr3 = 0.0f;
+          if (hid_thresh_u24 == 0u) {
+            for (int bi = 0; bi < B; ++bi) {
+              float d_v = dhn_c[bi];
+              float yn = hn_c[bi];
+              gr3 += d_v * yn;
+              float g_yn = d_v * r3v;
+              dhn_c[bi] = g_yn;
+              ms[bi] += g_yn * yn;
+            }
+          } else {
+            uint64_t cid = static_cast<uint64_t>(k) * 1024ULL + static_cast<uint64_t>(c);
+            for (int bi = 0; bi < B; ++bi) {
+              float ds = det_drop_scale(batch_salt, row_ids[bi], 3ULL, cid, hid_thresh_u24, inv_keep_hid);
+              float d_v = dhn_c[bi];
+              float yn = hn_c[bi];
+              gr3 += d_v * (yn * ds);
+              float g_yn = d_v * r3v * ds;
+              dhn_c[bi] = g_yn;
+              ms[bi] += g_yn * yn;
+            }
+          }
+          sg.grad_R3(c, k) = gr3;
+        }
+        for (int bi = 0; bi < B; ++bi) ms[bi] *= inv_H_f;
+        const float* inv_r2_k = sw.rms_inv2.data() + static_cast<size_t>(k) * B;
+        for (int c = 0; c < H; ++c) {
+          size_t col_l2 = static_cast<size_t>(c) * KB + static_cast<size_t>(k) * B;
+          const float* dhn_c = sw.dH2_norm.data() + col_l2;
+          const float* hn_c = sw.H2_norm.data() + col_l2;
+          const float* dh3_c = sw.dH3_all.data() + col_l2;
+          const float* sig2_c = sw.A2_all.data() + col_l2;
+          const float* s2_c = sw.S2_all.data() + col_l2;
+          float* dh2_c = sw.dH2_all.data() + col_l2;
+          float* da2_c = sw.dA2_all.data() + col_l2;
+          float gb2 = 0.0f;
           for (int bi = 0; bi < B; ++bi) {
-            float dh2v = dh2_c[bi];
-            float gv = g_c[bi];
-            float s2v = s2_c[bi];
-            float sig = a2_c[bi];
-            dg_c[bi] += dh2v * s2v * (1.0f - gv * gv);
-            db_c[bi] += dh2v;
-            float ds2 = dh2v * (1.0f + gv);
-            float dsilu = sig + s2v * (1.0f - sig);
-            float da2 = ds2 * dsilu;
+            float dnorm = inv_r2_k[bi] * (dhn_c[bi] - hn_c[bi] * ms[bi]);
+            float dh2 = dnorm + 0.5f * dh3_c[bi];
+            dh2_c[bi] = dh2;
+            float sig = sig2_c[bi];
+            float da2 = dh2 * (sig + s2_c[bi] * (1.0f - sig));
             da2_c[bi] = da2;
             gb2 += da2;
           }
-        } else {
-          for (int bi = 0; bi < B; ++bi) {
-            float dh2v = dh2_c[bi];
-            float s2v = s2_c[bi];
-            float sig = a2_c[bi];
-            float da2 = dh2v * (sig + s2v * (1.0f - sig));
-            da2_c[bi] = da2;
-            gb2 += da2;
+          sg.grad_B2(c, k) = gb2;
+        }
+      }
+    } else {
+      for (int k = 0; k < K; ++k) {
+        const float* h2_k = sw.H2_drop.data() + static_cast<size_t>(k) * B;
+        float* dh2_k = sw.dH2_all.data() + static_cast<size_t>(k) * B;
+
+        math::gemm_f32_raw(true, false, H, out_dim, B,
+                           h2_k, KB, sw.dEta_k[k].data(), B,
+                           sg.grad_W_out[k].data(), H, inv_sqrt_H, 0.0f);
+        for (int oc = 0; oc < out_dim; ++oc) {
+          float s = 0.0f;
+          const float* de = sw.dEta_k[k].data() + static_cast<size_t>(oc) * B;
+          for (int bi = 0; bi < B; ++bi) s += de[bi];
+          sg.grad_b_out(oc, k) = s;
+        }
+        math::gemm_f32_raw(false, true, B, H, out_dim,
+                           sw.dEta_k[k].data(), B, W_out[k].val.data(), H,
+                           dh2_k, KB, inv_sqrt_H, 0.0f);
+        if (hid_thresh_u24 > 0u) {
+          for (int c = 0; c < H; ++c) {
+            float* dh2_c = dh2_k + static_cast<size_t>(c) * KB;
+            uint64_t cid = static_cast<uint64_t>(k) * 1024ULL + static_cast<uint64_t>(c);
+            for (int bi = 0; bi < B; ++bi) {
+              dh2_c[bi] *= det_drop_scale(batch_salt, row_ids[bi], 3ULL, cid, hid_thresh_u24, inv_keep_hid);
+            }
           }
         }
-        sg.grad_B2(c, k) = gb2;
+
+        for (int c = 0; c < H; ++c) {
+          float gb2 = 0.0f;
+          size_t col_off = static_cast<size_t>(c) * KB + static_cast<size_t>(k) * B;
+          const float* dh2_c = sw.dH2_all.data() + col_off;
+          const float* s2_c = sw.S2_all.data() + col_off;
+          const float* a2_c = sw.A2_all.data() + col_off;
+          float* da2_c = sw.dA2_all.data() + col_off;
+          if (use_film) {
+            const float* g_c = sw.Gamma_b.data() + static_cast<size_t>(c) * B;
+            float* dg_c = sw.dCtx_out.data() + static_cast<size_t>(c) * B;
+            float* db_c = sw.dCtx_out.data() + static_cast<size_t>(H + c) * B;
+            for (int bi = 0; bi < B; ++bi) {
+              float dh2v = dh2_c[bi];
+              float gv = g_c[bi];
+              float s2v = s2_c[bi];
+              float sig = a2_c[bi];
+              dg_c[bi] += dh2v * s2v * (1.0f - gv * gv);
+              db_c[bi] += dh2v;
+              float ds2 = dh2v * (1.0f + gv);
+              float dsilu = sig + s2v * (1.0f - sig);
+              float da2 = ds2 * dsilu;
+              da2_c[bi] = da2;
+              gb2 += da2;
+            }
+          } else {
+            for (int bi = 0; bi < B; ++bi) {
+              float dh2v = dh2_c[bi];
+              float s2v = s2_c[bi];
+              float sig = a2_c[bi];
+              float da2 = dh2v * (sig + s2v * (1.0f - sig));
+              da2_c[bi] = da2;
+              gb2 += da2;
+            }
+          }
+          sg.grad_B2(c, k) = gb2;
+        }
       }
     }
 
@@ -1464,6 +1822,12 @@ struct SubTrunk {
       Eigen::MatrixXf Gamma_c(use_film ? chunk : 0, use_film ? H : 0);
       Eigen::MatrixXf A1_all(K * chunk, H), H1_all(K * chunk, H), H1_norm(K * chunk, H);
       Eigen::MatrixXf A2_all(K * chunk, H), H2_all(K * chunk, H);
+      Eigen::MatrixXf H2_norm, A3_all, H3_all;
+      if (n_layers >= 3) {
+        H2_norm.resize(K * chunk, H);
+        A3_all.resize(K * chunk, H);
+        H3_all.resize(K * chunk, H);
+      }
       std::vector<Eigen::MatrixXf> Eta_all(K, Eigen::MatrixXf(chunk, out_dim));
       Eigen::MatrixXd Hc_chunk;
       Eigen::MatrixXd Z_chunk;
@@ -1637,33 +2001,112 @@ struct SubTrunk {
           }
         }
         math::vexp_f32(n_act, neg2_buf, exp2_buf);
-        for (int c = 0; c < H; ++c) {
-          const float* g_col = use_film ? (Gamma_c.data() + static_cast<size_t>(c) * B) : nullptr;
-          const float* b_col = use_film ? (Ctx_out.data() + static_cast<size_t>(H + c) * B) : nullptr;
-          const float* a2_cbase = a2_base + static_cast<size_t>(c) * KB;
-          float* h2_cbase = exp2_buf + static_cast<size_t>(c) * KB;
-          for (int k = 0; k < K; ++k) {
-            size_t off = static_cast<size_t>(k) * B;
-            const float* a2_col = a2_cbase + off;
-            const float* h1_col = neg1_buf + static_cast<size_t>(k * H + c) * B;
-            float* h2_col = h2_cbase + off;
-            if (use_film) {
-              for (int bi = 0; bi < B; ++bi) {
-                float s2 = a2_col[bi] / (1.0f + h2_col[bi]);
-                h2_col[bi] = s2 * (1.0f + g_col[bi]) + b_col[bi] + 0.5f * h1_col[bi];
-              }
-            } else {
+        const Eigen::MatrixXf* H_last = &H2_all;
+        if (n_layers >= 3) {
+          for (int c = 0; c < H; ++c) {
+            const float* a2_cbase = a2_base + static_cast<size_t>(c) * KB;
+            float* h2_cbase = exp2_buf + static_cast<size_t>(c) * KB;
+            for (int k = 0; k < K; ++k) {
+              size_t off = static_cast<size_t>(k) * B;
+              const float* a2_col = a2_cbase + off;
+              const float* h1_col = neg1_buf + static_cast<size_t>(k * H + c) * B;
+              float* h2_col = h2_cbase + off;
               for (int bi = 0; bi < B; ++bi) {
                 float s2 = a2_col[bi] / (1.0f + h2_col[bi]);
                 h2_col[bi] = s2 + 0.5f * h1_col[bi];
               }
             }
           }
+          for (int k = 0; k < K; ++k) {
+            std::memset(ms_buf.data(), 0, static_cast<size_t>(B) * sizeof(float));
+            for (int c = 0; c < H; ++c) {
+              const float* h2_c = H2_all.data() + static_cast<size_t>(c) * KB + static_cast<size_t>(k) * B;
+              for (int bi = 0; bi < B; ++bi) ms_buf[bi] += h2_c[bi] * h2_c[bi];
+            }
+            for (int bi = 0; bi < B; ++bi) inv_r_buf[bi] = 1.0f / std::sqrt(ms_buf[bi] * inv_H_f + 1e-5f);
+            for (int c = 0; c < H; ++c) {
+              const float* h2_c = H2_all.data() + static_cast<size_t>(c) * KB + static_cast<size_t>(k) * B;
+              float* hn2_c = H2_norm.data() + static_cast<size_t>(c) * KB + static_cast<size_t>(k) * B;
+              float r3v = R3.val(c, k);
+              for (int bi = 0; bi < B; ++bi) hn2_c[bi] = h2_c[bi] * inv_r_buf[bi] * r3v;
+            }
+          }
+          math::gemm_f32_raw(false, false, KB, H, H,
+                             H2_norm.data(), KB, W3.val.data(), H,
+                             A3_all.data(), KB, w2_scale, 0.0f);
+          float* a3_base = A3_all.data();
+          float* neg3_buf = A1_all.data();
+          float* exp3_buf = H3_all.data();
+          for (int c = 0; c < H; ++c) {
+            float* a3_cbase = a3_base + static_cast<size_t>(c) * KB;
+            float* n3_cbase = neg3_buf + static_cast<size_t>(c) * KB;
+            for (int k = 0; k < K; ++k) {
+              float bk = B3.val(c, k);
+              size_t off = static_cast<size_t>(k) * B;
+              float* a3_col = a3_cbase + off;
+              float* n3_col = n3_cbase + off;
+              for (int bi = 0; bi < B; ++bi) {
+                float z = a3_col[bi] + bk;
+                a3_col[bi] = z;
+                n3_col[bi] = std::clamp(-z, -20.0f, 20.0f);
+              }
+            }
+          }
+          math::vexp_f32(n_act, neg3_buf, exp3_buf);
+          for (int c = 0; c < H; ++c) {
+            const float* g_col = use_film ? (Gamma_c.data() + static_cast<size_t>(c) * B) : nullptr;
+            const float* b_col = use_film ? (Ctx_out.data() + static_cast<size_t>(H + c) * B) : nullptr;
+            const float* a3_cbase = a3_base + static_cast<size_t>(c) * KB;
+            const float* h2_cbase = H2_all.data() + static_cast<size_t>(c) * KB;
+            float* h3_cbase = exp3_buf + static_cast<size_t>(c) * KB;
+            for (int k = 0; k < K; ++k) {
+              size_t off = static_cast<size_t>(k) * B;
+              const float* a3_col = a3_cbase + off;
+              const float* h2_col = h2_cbase + off;
+              float* h3_col = h3_cbase + off;
+              if (use_film) {
+                for (int bi = 0; bi < B; ++bi) {
+                  float s3 = a3_col[bi] / (1.0f + h3_col[bi]);
+                  h3_col[bi] = s3 * (1.0f + g_col[bi]) + b_col[bi] + 0.5f * h2_col[bi];
+                }
+              } else {
+                for (int bi = 0; bi < B; ++bi) {
+                  float s3 = a3_col[bi] / (1.0f + h3_col[bi]);
+                  h3_col[bi] = s3 + 0.5f * h2_col[bi];
+                }
+              }
+            }
+          }
+          H_last = &H3_all;
+        } else {
+          for (int c = 0; c < H; ++c) {
+            const float* g_col = use_film ? (Gamma_c.data() + static_cast<size_t>(c) * B) : nullptr;
+            const float* b_col = use_film ? (Ctx_out.data() + static_cast<size_t>(H + c) * B) : nullptr;
+            const float* a2_cbase = a2_base + static_cast<size_t>(c) * KB;
+            float* h2_cbase = exp2_buf + static_cast<size_t>(c) * KB;
+            for (int k = 0; k < K; ++k) {
+              size_t off = static_cast<size_t>(k) * B;
+              const float* a2_col = a2_cbase + off;
+              const float* h1_col = neg1_buf + static_cast<size_t>(k * H + c) * B;
+              float* h2_col = h2_cbase + off;
+              if (use_film) {
+                for (int bi = 0; bi < B; ++bi) {
+                  float s2 = a2_col[bi] / (1.0f + h2_col[bi]);
+                  h2_col[bi] = s2 * (1.0f + g_col[bi]) + b_col[bi] + 0.5f * h1_col[bi];
+                }
+              } else {
+                for (int bi = 0; bi < B; ++bi) {
+                  float s2 = a2_col[bi] / (1.0f + h2_col[bi]);
+                  h2_col[bi] = s2 + 0.5f * h1_col[bi];
+                }
+              }
+            }
+          }
         }
         for (int k = 0; k < K; ++k) {
-          const float* h2_k = H2_all.data() + static_cast<size_t>(k) * B;
+          const float* h_k = H_last->data() + static_cast<size_t>(k) * B;
           math::gemm_f32_raw(false, false, B, out_dim, H,
-                             h2_k, KB, W_out[k].val.data(), H,
+                             h_k, KB, W_out[k].val.data(), H,
                              Eta_all[k].data(), B, inv_sqrt_H, 0.0f);
         }
 
@@ -1692,9 +2135,9 @@ struct SubTrunk {
           if (out_h_raw || q_nn_use > 0) {
             for (int c = 0; c < H; ++c) {
               double hv = 0.0;
-              const float* h2_col = H2_all.data() + static_cast<size_t>(c) * KB + bi;
+              const float* h_col = H_last->data() + static_cast<size_t>(c) * KB + bi;
               for (int k = 0; k < K; ++k) {
-                hv += static_cast<double>(h2_col[static_cast<size_t>(k) * B]);
+                hv += static_cast<double>(h_col[static_cast<size_t>(k) * B]);
               }
               hv *= inv_K;
               if (out_h_raw) (*out_h_raw)(st + bi, c) = hv;
@@ -2083,7 +2526,7 @@ struct SubTrunk {
     std::vector<SliceGrad> slice_grads(max_slices);
     for (int si = 0; si < max_slices; ++si) {
       slice_grads[si].allocate(K, H, d_in, d_ctx, out_dim, n_ple, ple_bins, n_per, k_freq, d_proj,
-                               n_cat, cat_card, cat_dims, use_film);
+                               n_cat, cat_card, cat_dims, use_film, n_layers);
     }
 
     // Build flat descriptor table for parallel SliceGrad reduce + global clip + AdamW + EMA
@@ -2103,6 +2546,11 @@ struct SubTrunk {
     push_slot(&R2, [](SliceGrad& sg) { return &sg.grad_R2; }, 1.0f, use_film ? 0.15f : 0.0f);
     push_slot(&W2, [](SliceGrad& sg) { return &sg.grad_W2; }, 1.0f, 1.0f);
     push_slot(&B2, [](SliceGrad& sg) { return &sg.grad_B2; }, 1.0f, 0.0f);
+    if (n_layers >= 3) {
+      push_slot(&R3, [](SliceGrad& sg) { return &sg.grad_R3; }, 1.0f, use_film ? 0.15f : 0.0f);
+      push_slot(&W3, [](SliceGrad& sg) { return &sg.grad_W3; }, 1.0f, 1.0f);
+      push_slot(&B3, [](SliceGrad& sg) { return &sg.grad_B3; }, 1.0f, 0.0f);
+    }
     push_slot(&R_in, [](SliceGrad& sg) { return &sg.grad_R_in; }, use_film ? 0.5f : 1.0f, use_film ? 0.5f : 0.0f);
     if (use_film) {
       push_slot(&Gamma_film, [](SliceGrad& sg) { return &sg.grad_Gamma; }, 0.5f, 1.0f);
@@ -2142,7 +2590,7 @@ struct SubTrunk {
 #endif
     std::vector<SliceWork> sw_pool(parallel_slices ? n_thr_pool : 1);
     for (auto& sw_i : sw_pool) {
-      sw_i.allocate(max_slice, K, H, d_in, d_train, d_ctx, out_dim, n_ple, ple_bins, n_per, k_freq, d_proj, use_film);
+      sw_i.allocate(max_slice, K, H, d_in, d_train, d_ctx, out_dim, n_ple, ple_bins, n_per, k_freq, d_proj, use_film, n_layers);
     }
     BatchPrecomp bp_shared;
 
@@ -2566,6 +3014,7 @@ public:
   int k_folds = 5;
   int K = 4;
   int H = 48;
+  int n_layers = 2;
   int d_ctx = 1;
   int d_static = 1;
   int d_train = 0;
@@ -3158,6 +3607,7 @@ public:
     k_folds = std::clamp(cfg.k_folds, 2, std::max(2, std::min(10, N / 8)));
     K = std::clamp(cfg.k_pathways, 2, SubTrunk::kMaxPathways);
     H = std::max(8, cfg.hidden_dim);
+    n_layers = std::clamp(cfg.n_layers, 2, 3);
 
     eb_gate = bundle.eb_gate;
     disc_te = bundle.disc_te;
@@ -3325,7 +3775,7 @@ public:
       std::mt19937 rng_f(static_cast<uint32_t>(seed + 907 + f * 131));
       fold_trunks[f].init_weights(K, H, d_static, bundle.n_ple, ple_bins, bundle.n_per, k_freq, d_proj,
                                   bundle.n_cat, cat_card, cat_dims,
-                                  d_ctx, out_dim, use_film_cfg, rng_f);
+                                  d_ctx, out_dim, use_film_cfg, rng_f, n_layers);
     }
     return st;
   }
@@ -3532,10 +3982,10 @@ public:
 #ifdef TABWEAVE_USE_METAL
     {
       int n_tr_res = N - N / std::max(2, res_trunk.k_folds);
-      use_metal_res = metal_backend::metal_should_use_trunk(n_tr_res, res_trunk.K, res_trunk.H, res_trunk.d_in);
+      use_metal_res = metal_backend::metal_should_use_trunk(n_tr_res, res_trunk.K, res_trunk.H, res_trunk.d_in, res_trunk.n_layers);
       if (has_dir) {
         int n_tr_dir = N - N / std::max(2, dir_trunk->k_folds);
-        use_metal_dir = metal_backend::metal_should_use_trunk(n_tr_dir, dir_trunk->K, dir_trunk->H, dir_trunk->d_in);
+        use_metal_dir = metal_backend::metal_should_use_trunk(n_tr_dir, dir_trunk->K, dir_trunk->H, dir_trunk->d_in, dir_trunk->n_layers);
       }
     }
 #endif

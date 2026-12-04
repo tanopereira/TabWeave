@@ -22,7 +22,7 @@ TABWEAVE_METAL_API bool metal_is_available();
 
 TABWEAVE_METAL_API const char* metal_device_name();
 
-TABWEAVE_METAL_API bool metal_should_use_trunk(int n_tr, int K, int H, int d_in);
+TABWEAVE_METAL_API bool metal_should_use_trunk(int n_tr, int K, int H, int d_in, int n_layers = 2);
 
 struct MetalCatColSpec {
   int card = 2;
@@ -34,6 +34,7 @@ struct MetalCatColSpec {
 struct MetalTrunkSpec {
   int K = 4;
   int H = 48;
+  int n_layers = 2;
   int d_static = 1;
   int d_train = 0;
   int d_in = 1;
@@ -63,6 +64,9 @@ struct MetalParamLayout {
   size_t off_R2 = 0;         // K x H
   size_t off_W2 = 0;         // H x H
   size_t off_B2 = 0;         // K x H
+  size_t off_R3 = 0;         // (n_layers >= 3) ? (K x H) : 0
+  size_t off_W3 = 0;         // (n_layers >= 3) ? (H x H) : 0
+  size_t off_B3 = 0;         // (n_layers >= 3) ? (K x H) : 0
   size_t off_W_out = 0;      // K x (H x out_dim)
   size_t off_b_out = 0;      // K x out_dim
   size_t off_W_ctx_pack = 0; // use_film ? (d_ctx x 2*H) : 0
@@ -100,6 +104,15 @@ struct MetalParamLayout {
     l.off_R2 = push_block(K * H, 1.0f, spec.use_film ? 0.15f : 0.0f);
     l.off_W2 = push_block(H * H, 1.0f, 1.0f);
     l.off_B2 = push_block(K * H, 1.0f, 0.0f);
+    if (spec.n_layers >= 3) {
+      l.off_R3 = push_block(K * H, 1.0f, spec.use_film ? 0.15f : 0.0f);
+      l.off_W3 = push_block(H * H, 1.0f, 1.0f);
+      l.off_B3 = push_block(K * H, 1.0f, 0.0f);
+    } else {
+      l.off_R3 = pos;
+      l.off_W3 = pos;
+      l.off_B3 = pos;
+    }
     l.off_W_out = push_block(K * H * O,
                              spec.use_film ? static_cast<float>(0.65 * out_lr_scale) : 1.0f,
                              spec.use_film ? 1.5f : 0.5f);

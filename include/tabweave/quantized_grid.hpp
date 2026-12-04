@@ -269,15 +269,33 @@ public:
           }
           const int k_runs = static_cast<int>(runs.size());
           cs.n_unique = k_runs;
-          if (all_int && (cs.is_categorical || N >= 1000) && k_runs > max_bins && k_runs <= 2048 &&
-              (cs.is_categorical || nf >= 5 * k_runs)) {
+          constexpr int kMaxHiCardKeys = 30000;
+          if (all_int && (cs.is_categorical || N >= 1000) && k_runs > max_bins &&
+              (cs.is_categorical || (k_runs <= 8192 && nf >= 5 * k_runs))) {
             cs.is_hi_card_int = true;
-            cs.hi_card_keys.reserve(k_runs);
-            for (int r = 0; r < k_runs; ++r) {
-              int64_t kv = static_cast<int64_t>(std::llround(runs[r].v));
-              if (cs.hi_card_keys.empty() || kv != cs.hi_card_keys.back()) {
-                cs.hi_card_keys.push_back(kv);
+            if (k_runs <= kMaxHiCardKeys) {
+              cs.hi_card_keys.reserve(k_runs);
+              for (int r = 0; r < k_runs; ++r) {
+                int64_t kv = static_cast<int64_t>(std::llround(runs[r].v));
+                if (cs.hi_card_keys.empty() || kv != cs.hi_card_keys.back()) {
+                  cs.hi_card_keys.push_back(kv);
+                }
               }
+            } else {
+              std::vector<int> top_idx(k_runs);
+              std::iota(top_idx.begin(), top_idx.end(), 0);
+              std::partial_sort(top_idx.begin(), top_idx.begin() + kMaxHiCardKeys, top_idx.end(),
+                                [&](int a, int b) {
+                                  if (runs[a].cnt != runs[b].cnt) return runs[a].cnt > runs[b].cnt;
+                                  return runs[a].v < runs[b].v;
+                                });
+              cs.hi_card_keys.reserve(kMaxHiCardKeys);
+              for (int i = 0; i < kMaxHiCardKeys; ++i) {
+                cs.hi_card_keys.push_back(static_cast<int64_t>(std::llround(runs[top_idx[i]].v)));
+              }
+              std::sort(cs.hi_card_keys.begin(), cs.hi_card_keys.end());
+              cs.hi_card_keys.erase(std::unique(cs.hi_card_keys.begin(), cs.hi_card_keys.end()),
+                                    cs.hi_card_keys.end());
             }
             cs.n_unique = static_cast<int>(cs.hi_card_keys.size());
           }
@@ -553,14 +571,28 @@ public:
   }
 };
 
-// Strictly out-of-fold Empirical-Bayes target statistics for low, medium, and high-cardinality discrete columns
+// Strictly out-of-fold Empirical-Bayes target statistics + log-frequency + pairwise categorical combinations
 struct DiscreteTargetEncoder {
   int n_te_cols = 0;
   int n_channels = 1;
+  int n_1d_cols = 0;
+  int n_pair_cols = 0;
+
   std::vector<int> source_cols;
   std::vector<int> hi_card_slot_idx; // -1 for bin_col-backed columns, else index in EncodedGrid::hi_card_slots
   std::vector<int> num_slots;
+  std::vector<uint8_t> is_freq_col;  // 1 for unsupervised log-frequency features, 0 for TE features
   std::vector<std::vector<double>> slot_lookup;
+
+  std::vector<int> pair_col_a;
+  std::vector<int> pair_col_b;
+  std::vector<int> pair_hi_a;
+  std::vector<int> pair_hi_b;
+  std::vector<int> pair_nb_a;
+  std::vector<int> pair_nb_b;
+  std::vector<std::vector<uint64_t>> pair_keys;
+  std::vector<std::vector<double>> pair_lookup;
+
   Eigen::VectorXd te_mean;
   Eigen::VectorXd te_inv_std;
   Eigen::MatrixXf train_oof_te;
@@ -574,10 +606,21 @@ struct DiscreteTargetEncoder {
            const std::vector<int>* shared_fold = nullptr, int shared_k = 0,
            const double* sample_weight = nullptr) {
     n_te_cols = 0;
+    n_1d_cols = 0;
+    n_pair_cols = 0;
     source_cols.clear();
     hi_card_slot_idx.clear();
     num_slots.clear();
+    is_freq_col.clear();
     slot_lookup.clear();
+    pair_col_a.clear();
+    pair_col_b.clear();
+    pair_hi_a.clear();
+    pair_hi_b.clear();
+    pair_nb_a.clear();
+    pair_nb_b.clear();
+    pair_keys.clear();
+    pair_lookup.clear();
     te_mean.resize(0);
     te_inv_std.resize(0);
     train_oof_te.resize(0, 0);
@@ -652,6 +695,7 @@ struct DiscreteTargetEncoder {
       int hi_idx = -1;
       int ch = 0;
       int n_slots = 1;
+      bool is_freq = false;
       double r2_oof = 0.0;
       std::vector<double> oof_vals;
       std::vector<double> lookup;
@@ -664,6 +708,8 @@ struct DiscreteTargetEncoder {
     const bool bin_log_odds = (task == TaskType::Binary);
     const int n_scan_cols = std::min(D, static_cast<int>(grid_spec.cols.size()));
     std::vector<std::vector<Candidate>> col_cands(n_scan_cols);
+    std::vector<std::vector<Candidate>> freq_cands(n_scan_cols);
+    std::vector<double> col_best_r2(n_scan_cols, 0.0);
 
     auto map_te_val = [&](double tr_s, double tr_c, double prior, double pw_eff) noexcept -> double {
       if (bin_log_odds) {
@@ -712,7 +758,7 @@ struct DiscreteTargetEncoder {
         }
       }
 
-      const double prior_w = (nb > 32) ? 20.0 : 12.0;
+      const double prior_w = (nb > 32) ? 10.0 : 8.0;
       const bool is_nom_cat = (cs.is_categorical && cs.n_unique >= 3);
       const double col_r2_thresh = is_nom_cat
                                        ? (1.0 / static_cast<double>(N))
@@ -743,7 +789,7 @@ struct DiscreteTargetEncoder {
           if (bin_log_odds) {
             double cp = std::clamp(prior, 1e-4, 1.0 - 1e-4);
             double pvar = std::max(1e-4, cp * (1.0 - cp));
-            pw_eff = prior_w * std::clamp(0.25 / pvar, 1.0, 20.0);
+            pw_eff = prior_w * std::clamp(0.25 / pvar, 1.0, 6.0);
           }
           const size_t fbase = static_cast<size_t>(f) * ns;
           for (int s = 0; s < ns; ++s) {
@@ -773,12 +819,14 @@ struct DiscreteTargetEncoder {
         if (cov <= 0.0 || var_o <= 1e-12) continue;
         double r2 = (cov * cov) / (var_o * y_var[ch]);
         if (!std::isfinite(r2) || r2 <= col_r2_thresh) continue;
+        if (r2 > col_best_r2[j]) col_best_r2[j] = r2;
 
         Candidate cd;
         cd.col = j;
         cd.hi_idx = hi_idx;
         cd.ch = ch;
         cd.n_slots = ns;
+        cd.is_freq = false;
         cd.r2_oof = r2;
         cd.oof_vals = oof_buf;
         cd.lookup.resize(ns, 0.0);
@@ -788,7 +836,7 @@ struct DiscreteTargetEncoder {
         if (bin_log_odds) {
           double cp = std::clamp(full_prior, 1e-4, 1.0 - 1e-4);
           double pvar = std::max(1e-4, cp * (1.0 - cp));
-          pw_full = prior_w * std::clamp(0.25 / pvar, 1.0, 20.0);
+          pw_full = prior_w * std::clamp(0.25 / pvar, 1.0, 6.0);
         }
         for (int s = 0; s < ns; ++s) {
           if (tot_cnt[s] > 1e-12) {
@@ -796,6 +844,30 @@ struct DiscreteTargetEncoder {
           }
         }
         col_cands[j].push_back(std::move(cd));
+      }
+
+      // Unsupervised OOF log-frequency encoding for medium/high-cardinality nominal or integer IDs
+      if ((is_nom_cat && nb >= 6) || (use_hi && nb >= 6)) {
+        Candidate fc;
+        fc.col = j;
+        fc.hi_idx = hi_idx;
+        fc.ch = -1;
+        fc.n_slots = ns;
+        fc.is_freq = true;
+        fc.r2_oof = (is_nom_cat ? 1e6 : 0.0) + static_cast<double>(nb);
+        fc.oof_vals.resize(N, 0.0);
+        fc.lookup.resize(ns, 0.0);
+        for (int i = 0; i < N; ++i) {
+          int f = row_fold[i];
+          int s = slots[i];
+          double tr_n = std::max(1.0, tot_w_n - fold_w_n[f]);
+          double tr_c = std::max(0.0, tot_cnt[s] - fold_cnt[static_cast<size_t>(f) * ns + s]);
+          fc.oof_vals[i] = std::log1p(tr_c * (tot_w_n / tr_n));
+        }
+        for (int s = 0; s < ns; ++s) {
+          fc.lookup[s] = std::log1p(std::max(0.0, tot_cnt[s]));
+        }
+        freq_cands[j].push_back(std::move(fc));
       }
     }
 
@@ -805,28 +877,283 @@ struct DiscreteTargetEncoder {
         cands.push_back(std::move(cd));
       }
     }
-    if (cands.empty()) return;
-    std::sort(cands.begin(), cands.end(), cand_better);
-    const int max_te_keep = any_nom_cat ? 24 : 12;
-    if (static_cast<int>(cands.size()) > max_te_keep) cands.resize(max_te_keep);
+    if (!cands.empty()) {
+      std::sort(cands.begin(), cands.end(), cand_better);
+      const int max_te_keep = any_nom_cat ? 32 : 16;
+      if (static_cast<int>(cands.size()) > max_te_keep) cands.resize(max_te_keep);
+    }
 
-    const int keep = std::min(max_te_keep, static_cast<int>(cands.size()));
-    n_te_cols = keep;
-    source_cols.resize(keep);
-    hi_card_slot_idx.resize(keep);
-    num_slots.resize(keep);
-    slot_lookup.resize(keep);
-    te_mean = Eigen::VectorXd::Zero(keep);
-    te_inv_std = Eigen::VectorXd::Ones(keep);
-    train_oof_te.resize(N, keep);
+    std::vector<Candidate> f_kept;
+    for (int j = 0; j < n_scan_cols; ++j) {
+      for (auto& fc : freq_cands[j]) {
+        f_kept.push_back(std::move(fc));
+      }
+    }
+    if (!f_kept.empty()) {
+      std::sort(f_kept.begin(), f_kept.end(), cand_better);
+      constexpr int kMaxFreqKeep = 12;
+      if (static_cast<int>(f_kept.size()) > kMaxFreqKeep) f_kept.resize(kMaxFreqKeep);
+      for (auto& fc : f_kept) cands.push_back(std::move(fc));
+    }
 
-    for (int u = 0; u < keep; ++u) {
-      source_cols[u] = cands[u].col;
-      hi_card_slot_idx[u] = cands[u].hi_idx;
-      num_slots[u] = cands[u].n_slots;
-      slot_lookup[u] = std::move(cands[u].lookup);
+    // Out-of-fold pairwise categorical target statistics (CatBoost-style 2nd-order combinations)
+    struct PairCand {
+      int col_a = 0;
+      int col_b = 0;
+      int hi_a = -1;
+      int hi_b = -1;
+      int nb_a = 1;
+      int nb_b = 1;
+      int ch = 0;
+      double r2_oof = 0.0;
+      std::vector<uint64_t> keys;
+      std::vector<double> lookup;
+      std::vector<double> oof_vals;
+    };
+    struct PairSrcInfo {
+      int col;
+      int hi_idx;
+      int nb;
+      bool is_cat;
+      double r2;
+    };
+    std::vector<PairSrcInfo> pair_srcs;
+    for (int j = 0; j < n_scan_cols; ++j) {
+      const ColumnSummary& cs = grid_spec.cols[j];
+      const bool use_bin = (cs.is_discrete && cs.n_bins >= 3);
+      const bool use_hi = (cs.is_hi_card_int && cs.hi_card_idx >= 0 && !cs.hi_card_keys.empty());
+      if (!use_bin && !use_hi) continue;
+      int nb = use_hi ? static_cast<int>(cs.hi_card_keys.size()) : std::min(cs.n_bins, 254);
+      if ((cs.is_categorical && nb >= 3) || (use_hi && nb >= 4)) {
+        pair_srcs.push_back({j, use_hi ? cs.hi_card_idx : -1, nb, cs.is_categorical, col_best_r2[j]});
+      }
+    }
+    std::sort(pair_srcs.begin(), pair_srcs.end(), [](const PairSrcInfo& a, const PairSrcInfo& b) {
+      if (a.is_cat != b.is_cat) return a.is_cat > b.is_cat;
+      if (a.r2 != b.r2) return a.r2 > b.r2;
+      if (a.nb != b.nb) return a.nb > b.nb;
+      return a.col < b.col;
+    });
+    if (pair_srcs.size() > 8u) pair_srcs.resize(8u);
 
-      const auto& ov = cands[u].oof_vals;
+    std::vector<PairCand> p_kept;
+    if (pair_srcs.size() >= 2u && N >= 100) {
+      std::vector<std::vector<uint32_t>> src_slots(pair_srcs.size(), std::vector<uint32_t>(N));
+      for (size_t s_i = 0; s_i < pair_srcs.size(); ++s_i) {
+        const auto& ps = pair_srcs[s_i];
+        uint32_t* dst_s = src_slots[s_i].data();
+        if (ps.hi_idx >= 0) {
+          const int16_t* hcol = grid.hi_card_col(ps.hi_idx);
+          for (int i = 0; i < N; ++i) {
+            int16_t hv = hcol[i];
+            dst_s[i] = (hv >= 0 && hv < ps.nb) ? static_cast<uint32_t>(hv) : static_cast<uint32_t>(ps.nb);
+          }
+        } else {
+          const uint8_t* bcol = grid.bin_col(ps.col);
+          for (int i = 0; i < N; ++i) {
+            uint8_t b = bcol[i];
+            dst_s[i] = (b == kMissingBin) ? static_cast<uint32_t>(ps.nb)
+                                          : static_cast<uint32_t>(std::min<int>(b, ps.nb - 1));
+          }
+        }
+      }
+
+      std::vector<std::pair<size_t, size_t>> pair_idx_list;
+      for (size_t a = 0; a < pair_srcs.size(); ++a) {
+        for (size_t b = a + 1; b < pair_srcs.size(); ++b) {
+          pair_idx_list.emplace_back(a, b);
+        }
+      }
+      const int n_pairs = static_cast<int>(pair_idx_list.size());
+      std::vector<std::vector<PairCand>> pair_cands(n_pairs);
+      const double pair_r2_thresh = std::max(1.5 / static_cast<double>(N), 0.0005);
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1) if (n_pairs >= 2 && N >= 512)
+#endif
+      for (int pi = 0; pi < n_pairs; ++pi) {
+        const size_t ia = pair_idx_list[pi].first;
+        const size_t ib = pair_idx_list[pi].second;
+        const PairSrcInfo& pa = pair_srcs[ia];
+        const PairSrcInfo& pb = pair_srcs[ib];
+        const uint32_t* sa = src_slots[ia].data();
+        const uint32_t* sb = src_slots[ib].data();
+
+        std::vector<std::pair<uint64_t, int>> items(N);
+        for (int i = 0; i < N; ++i) {
+          items[i].first = (static_cast<uint64_t>(sa[i]) << 32) | static_cast<uint64_t>(sb[i]);
+          items[i].second = i;
+        }
+        std::sort(items.begin(), items.end());
+
+        struct KeyRun {
+          uint64_t key;
+          int beg;
+          int end;
+          double tot_c;
+        };
+        std::vector<KeyRun> runs;
+        runs.reserve(std::min(N / 2, 16384));
+        for (int p = 0; p < N; ) {
+          uint64_t k = items[p].first;
+          int q = p + 1;
+          while (q < N && items[q].first == k) ++q;
+          if (q - p >= 2) {
+            double tc = 0.0;
+            for (int r = p; r < q; ++r) tc += sample_weight ? sample_weight[items[r].second] : 1.0;
+            runs.push_back({k, p, q, tc});
+          }
+          p = q;
+        }
+        if (runs.empty()) continue;
+
+        constexpr size_t kMaxPairKeys = 32768u;
+        if (runs.size() > kMaxPairKeys) {
+          std::partial_sort(runs.begin(), runs.begin() + kMaxPairKeys, runs.end(),
+                            [](const KeyRun& u, const KeyRun& v) {
+                              if (u.tot_c != v.tot_c) return u.tot_c > v.tot_c;
+                              return u.key < v.key;
+                            });
+          runs.resize(kMaxPairKeys);
+          std::sort(runs.begin(), runs.end(), [](const KeyRun& u, const KeyRun& v) { return u.key < v.key; });
+        }
+
+        const int n_runs = static_cast<int>(runs.size());
+        std::vector<uint64_t> run_keys(n_runs);
+        for (int r = 0; r < n_runs; ++r) run_keys[r] = runs[r].key;
+
+        constexpr double pair_pw = 12.0;
+        std::vector<double> oof_buf(N, 0.0);
+        for (int ch = 0; ch < n_channels; ++ch) {
+          if (y_var[ch] < 1e-12) continue;
+          const double* yc = Y_ch.col(ch).data();
+          std::fill(oof_buf.begin(), oof_buf.end(), 0.0);
+
+          double fold_prior[5] = {};
+          double fold_pw[5] = {};
+          for (int f = 0; f < k_cv_use; ++f) {
+            double tr_n = tot_w_n - fold_w_n[f];
+            double pr = (tr_n > 1e-12) ? ((tot_y_sum[ch] - fold_y_sum[f][ch]) / tr_n) : y_mean_ch[ch];
+            fold_prior[f] = pr;
+            double pe = pair_pw;
+            if (bin_log_odds) {
+              double cp = std::clamp(pr, 1e-4, 1.0 - 1e-4);
+              double pvar = std::max(1e-4, cp * (1.0 - cp));
+              pe = pair_pw * std::clamp(0.25 / pvar, 1.0, 6.0);
+            }
+            fold_pw[f] = pe;
+          }
+          double full_prior = y_mean_ch[ch];
+          double pw_full = pair_pw;
+          if (bin_log_odds) {
+            double cp = std::clamp(full_prior, 1e-4, 1.0 - 1e-4);
+            double pvar = std::max(1e-4, cp * (1.0 - cp));
+            pw_full = pair_pw * std::clamp(0.25 / pvar, 1.0, 6.0);
+          }
+
+          std::vector<double> p_lookup(n_runs, 0.0);
+          for (int r = 0; r < n_runs; ++r) {
+            double fc[5] = {}, fs[5] = {};
+            double ts = 0.0;
+            const double tc = runs[r].tot_c;
+            for (int pos = runs[r].beg; pos < runs[r].end; ++pos) {
+              int idx = items[pos].second;
+              int f = row_fold[idx];
+              double wi = sample_weight ? sample_weight[idx] : 1.0;
+              double v = wi * yc[idx];
+              ts += v;
+              fc[f] += wi;
+              fs[f] += v;
+            }
+            double fv[5] = {};
+            for (int f = 0; f < k_cv_use; ++f) {
+              double tr_c = tc - fc[f];
+              if (tr_c > 1e-12) {
+                fv[f] = map_te_val(ts - fs[f], tr_c, fold_prior[f], fold_pw[f]);
+              }
+            }
+            for (int pos = runs[r].beg; pos < runs[r].end; ++pos) {
+              int idx = items[pos].second;
+              oof_buf[idx] = fv[row_fold[idx]];
+            }
+            p_lookup[r] = (tc > 1e-12) ? map_te_val(ts, tc, full_prior, pw_full) : 0.0;
+          }
+
+          double sum_o = 0.0;
+          for (int i = 0; i < N; ++i) {
+            double wi = sample_weight ? sample_weight[i] : 1.0;
+            sum_o += wi * oof_buf[i];
+          }
+          double mean_o = sum_o / tot_w_n;
+          double var_o = 0.0, cov = 0.0;
+          double ym = y_mean_ch[ch];
+          for (int i = 0; i < N; ++i) {
+            double wi = sample_weight ? sample_weight[i] : 1.0;
+            double do_i = oof_buf[i] - mean_o;
+            var_o += wi * do_i * do_i;
+            cov += wi * do_i * (yc[i] - ym);
+          }
+          if (cov <= 0.0 || var_o <= 1e-12) continue;
+          double r2 = (cov * cov) / (var_o * y_var[ch]);
+          if (!std::isfinite(r2) || r2 <= pair_r2_thresh) continue;
+
+          PairCand pc;
+          pc.col_a = pa.col;
+          pc.col_b = pb.col;
+          pc.hi_a = pa.hi_idx;
+          pc.hi_b = pb.hi_idx;
+          pc.nb_a = pa.nb;
+          pc.nb_b = pb.nb;
+          pc.ch = ch;
+          pc.r2_oof = r2;
+          pc.keys = run_keys;
+          pc.lookup = std::move(p_lookup);
+          pc.oof_vals = oof_buf;
+          pair_cands[pi].push_back(std::move(pc));
+        }
+      }
+
+      for (int pi = 0; pi < n_pairs; ++pi) {
+        for (auto& pc : pair_cands[pi]) p_kept.push_back(std::move(pc));
+      }
+      if (!p_kept.empty()) {
+        std::sort(p_kept.begin(), p_kept.end(), [](const PairCand& u, const PairCand& v) {
+          if (u.r2_oof != v.r2_oof) return u.r2_oof > v.r2_oof;
+          if (u.col_a != v.col_a) return u.col_a < v.col_a;
+          if (u.col_b != v.col_b) return u.col_b < v.col_b;
+          return u.ch < v.ch;
+        });
+        constexpr int kMaxPairKeep = 12;
+        if (static_cast<int>(p_kept.size()) > kMaxPairKeep) p_kept.resize(kMaxPairKeep);
+      }
+    }
+
+    if (cands.empty() && p_kept.empty()) return;
+
+    n_1d_cols = static_cast<int>(cands.size());
+    n_pair_cols = static_cast<int>(p_kept.size());
+    n_te_cols = n_1d_cols + n_pair_cols;
+
+    source_cols.resize(n_1d_cols);
+    hi_card_slot_idx.resize(n_1d_cols);
+    num_slots.resize(n_1d_cols);
+    is_freq_col.resize(n_1d_cols);
+    slot_lookup.resize(n_1d_cols);
+
+    pair_col_a.resize(n_pair_cols);
+    pair_col_b.resize(n_pair_cols);
+    pair_hi_a.resize(n_pair_cols);
+    pair_hi_b.resize(n_pair_cols);
+    pair_nb_a.resize(n_pair_cols);
+    pair_nb_b.resize(n_pair_cols);
+    pair_keys.resize(n_pair_cols);
+    pair_lookup.resize(n_pair_cols);
+
+    te_mean = Eigen::VectorXd::Zero(n_te_cols);
+    te_inv_std = Eigen::VectorXd::Ones(n_te_cols);
+    train_oof_te.resize(N, n_te_cols);
+
+    auto finalize_col = [&](int u, const std::vector<double>& ov) {
       double s = 0.0;
       for (int i = 0; i < N; ++i) {
         double wi = sample_weight ? sample_weight[i] : 1.0;
@@ -844,11 +1171,30 @@ struct DiscreteTargetEncoder {
       double inv_s = (sd > 1e-6 && std::isfinite(sd)) ? (1.0 / sd) : 1.0;
       te_mean(u) = mu;
       te_inv_std(u) = inv_s;
-
       float* dst = train_oof_te.col(u).data();
       for (int i = 0; i < N; ++i) {
         dst[i] = math::soft_clip_f(static_cast<float>((ov[i] - mu) * inv_s), 6.0f);
       }
+    };
+
+    for (int u = 0; u < n_1d_cols; ++u) {
+      source_cols[u] = cands[u].col;
+      hi_card_slot_idx[u] = cands[u].hi_idx;
+      num_slots[u] = cands[u].n_slots;
+      is_freq_col[u] = cands[u].is_freq ? 1u : 0u;
+      slot_lookup[u] = std::move(cands[u].lookup);
+      finalize_col(u, cands[u].oof_vals);
+    }
+    for (int p = 0; p < n_pair_cols; ++p) {
+      pair_col_a[p] = p_kept[p].col_a;
+      pair_col_b[p] = p_kept[p].col_b;
+      pair_hi_a[p] = p_kept[p].hi_a;
+      pair_hi_b[p] = p_kept[p].hi_b;
+      pair_nb_a[p] = p_kept[p].nb_a;
+      pair_nb_b[p] = p_kept[p].nb_b;
+      pair_keys[p] = std::move(p_kept[p].keys);
+      pair_lookup[p] = std::move(p_kept[p].lookup);
+      finalize_col(n_1d_cols + p, p_kept[p].oof_vals);
     }
   }
 
@@ -864,31 +1210,87 @@ struct DiscreteTargetEncoder {
 #pragma omp parallel for schedule(static) if (n_te_cols >= 2 && N >= 256)
 #endif
     for (int u = 0; u < n_te_cols; ++u) {
-      const int hi_idx = (u < static_cast<int>(hi_card_slot_idx.size())) ? hi_card_slot_idx[u] : -1;
-      const int ns = num_slots[u];
-      const double* lk = slot_lookup[u].data();
       const double mu = te_mean(u);
       const double inv_s = te_inv_std(u);
       float* dst = out.col(u).data();
-      if (hi_idx >= 0 && hi_idx < grid.n_hi_card_cols) {
-        const int16_t* hcol = grid.hi_card_col(hi_idx);
-        for (int i = 0; i < N; ++i) {
-          int16_t hv = hcol[i];
-          double raw_v;
-          if (hv == -2) {
-            raw_v = 0.0;
-          } else {
-            int slot = (hv >= 0 && hv < ns - 1) ? static_cast<int>(hv) : (ns - 1);
-            raw_v = lk[slot];
+      if (u < n_1d_cols) {
+        const int hi_idx = (u < static_cast<int>(hi_card_slot_idx.size())) ? hi_card_slot_idx[u] : -1;
+        const int ns = num_slots[u];
+        const double* lk = slot_lookup[u].data();
+        if (hi_idx >= 0 && hi_idx < grid.n_hi_card_cols) {
+          const int16_t* hcol = grid.hi_card_col(hi_idx);
+          for (int i = 0; i < N; ++i) {
+            int16_t hv = hcol[i];
+            double raw_v;
+            if (hv == -2) {
+              raw_v = 0.0;
+            } else {
+              int slot = (hv >= 0 && hv < ns - 1) ? static_cast<int>(hv) : (ns - 1);
+              raw_v = lk[slot];
+            }
+            dst[i] = math::soft_clip_f(static_cast<float>((raw_v - mu) * inv_s), 6.0f);
           }
-          dst[i] = math::soft_clip_f(static_cast<float>((raw_v - mu) * inv_s), 6.0f);
+        } else {
+          const uint8_t* bcol = grid.bin_col(source_cols[u]);
+          for (int i = 0; i < N; ++i) {
+            uint8_t b = bcol[i];
+            int slot = (b == kMissingBin) ? (ns - 1) : std::min(static_cast<int>(b), ns - 2);
+            dst[i] = math::soft_clip_f(static_cast<float>((lk[slot] - mu) * inv_s), 6.0f);
+          }
         }
       } else {
-        const uint8_t* bcol = grid.bin_col(source_cols[u]);
+        const int p = u - n_1d_cols;
+        const int ha = pair_hi_a[p];
+        const int hb = pair_hi_b[p];
+        const int nba = pair_nb_a[p];
+        const int nbb = pair_nb_b[p];
+        const int16_t* hcol_a = (ha >= 0 && ha < grid.n_hi_card_cols) ? grid.hi_card_col(ha) : nullptr;
+        const int16_t* hcol_b = (hb >= 0 && hb < grid.n_hi_card_cols) ? grid.hi_card_col(hb) : nullptr;
+        const uint8_t* bcol_a = hcol_a ? nullptr : grid.bin_col(pair_col_a[p]);
+        const uint8_t* bcol_b = hcol_b ? nullptr : grid.bin_col(pair_col_b[p]);
+        const auto& keys = pair_keys[p];
+        const auto& lk = pair_lookup[p];
+        const size_t nk = keys.size();
         for (int i = 0; i < N; ++i) {
-          uint8_t b = bcol[i];
-          int slot = (b == kMissingBin) ? (ns - 1) : std::min(static_cast<int>(b), ns - 2);
-          dst[i] = math::soft_clip_f(static_cast<float>((lk[slot] - mu) * inv_s), 6.0f);
+          bool ok = (nk > 0u);
+          uint32_t sa = 0u, sb = 0u;
+          if (hcol_a) {
+            int16_t hv = hcol_a[i];
+            if (hv == -2) {
+              ok = false;
+            } else {
+              sa = (hv >= 0 && hv < nba) ? static_cast<uint32_t>(hv) : static_cast<uint32_t>(nba);
+            }
+          } else if (bcol_a) {
+            uint8_t b = bcol_a[i];
+            sa = (b == kMissingBin) ? static_cast<uint32_t>(nba) : static_cast<uint32_t>(std::min<int>(b, nba - 1));
+          } else {
+            ok = false;
+          }
+          if (ok) {
+            if (hcol_b) {
+              int16_t hv = hcol_b[i];
+              if (hv == -2) {
+                ok = false;
+              } else {
+                sb = (hv >= 0 && hv < nbb) ? static_cast<uint32_t>(hv) : static_cast<uint32_t>(nbb);
+              }
+            } else if (bcol_b) {
+              uint8_t b = bcol_b[i];
+              sb = (b == kMissingBin) ? static_cast<uint32_t>(nbb) : static_cast<uint32_t>(std::min<int>(b, nbb - 1));
+            } else {
+              ok = false;
+            }
+          }
+          double raw_v = 0.0;
+          if (ok) {
+            uint64_t key = (static_cast<uint64_t>(sa) << 32) | static_cast<uint64_t>(sb);
+            auto it = std::lower_bound(keys.begin(), keys.end(), key);
+            if (it != keys.end() && *it == key) {
+              raw_v = lk[static_cast<size_t>(it - keys.begin())];
+            }
+          }
+          dst[i] = math::soft_clip_f(static_cast<float>((raw_v - mu) * inv_s), 6.0f);
         }
       }
     }

@@ -45,6 +45,7 @@ struct alignas(16) MetalBatchArgs {
   uint32_t total_params;
   uint32_t n_cat_slots;
   uint32_t n_norm_groups;
+  uint32_t n_layers;
 
   uint32_t off_W1;
   uint32_t off_R_in;
@@ -52,6 +53,9 @@ struct alignas(16) MetalBatchArgs {
   uint32_t off_R2;
   uint32_t off_W2;
   uint32_t off_B2;
+  uint32_t off_R3;
+  uint32_t off_W3;
+  uint32_t off_B3;
   uint32_t off_W_out;
   uint32_t off_b_out;
   uint32_t off_W_ctx_pack;
@@ -132,6 +136,7 @@ struct MetalBatchArgs {
   uint total_params;
   uint n_cat_slots;
   uint n_norm_groups;
+  uint n_layers;
 
   uint off_W1;
   uint off_R_in;
@@ -139,6 +144,9 @@ struct MetalBatchArgs {
   uint off_R2;
   uint off_W2;
   uint off_B2;
+  uint off_R3;
+  uint off_W3;
+  uint off_B3;
   uint off_W_out;
   uint off_b_out;
   uint off_W_ctx_pack;
@@ -453,17 +461,77 @@ kernel void k_silu1_rmsnorm_r2_fwd(
   }
 }
 
+kernel void k_silu2_rmsnorm_r3_fwd(
+    constant MetalBatchArgs& a [[buffer(0)]],
+    const device int* row_ids [[buffer(1)]],
+    const device float* params [[buffer(2)]],
+    const device float* H1 [[buffer(3)]],
+    const device float* A2 [[buffer(4)]],
+    device float* A2_sig [[buffer(5)]],
+    device float* S2 [[buffer(6)]],
+    device float* H2 [[buffer(7)]],
+    device float* H2_norm [[buffer(8)]],
+    device float* H2_r3_drop [[buffer(9)]],
+    device float* rms_inv2 [[buffer(10)]],
+    uint kb_tg [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]]) {
+  uint k = kb_tg / a.B;
+  uint b = kb_tg % a.B;
+  int r = row_ids[a.st + b];
+  uint kbh_base = kb_tg * a.H;
+  uint b2_base = a.off_B2 + k * a.H;
+  uint r3_base = a.off_R3 + k * a.H;
+
+  float sq = 0.0f;
+  for (uint h = lid; h < a.H; h += tg_size) {
+    float z = A2[kbh_base + h] + params[b2_base + h];
+    float sig = 1.0f / (1.0f + exp(-clamp(z, -20.0f, 20.0f)));
+    float s2v = z * sig;
+    float h2v = s2v + 0.5f * H1[kbh_base + h];
+    A2_sig[kbh_base + h] = sig;
+    S2[kbh_base + h] = s2v;
+    H2[kbh_base + h] = h2v;
+    sq += h2v * h2v;
+  }
+
+  threadgroup float tg_sq[16];
+  float s_sq = simd_sum(sq);
+  if (simd_lane == 0u) tg_sq[simd_id] = s_sq;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint n_sg = (tg_size + 31u) / 32u;
+  if (simd_id == 0u) {
+    float v = (simd_lane < n_sg) ? tg_sq[simd_lane] : 0.0f;
+    float tot_sq = simd_sum(v);
+    if (simd_lane == 0u) tg_sq[0] = rsqrt(tot_sq * a.inv_H_f + 1e-5f);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float inv_r = tg_sq[0];
+  if (lid == 0u) rms_inv2[kb_tg] = inv_r;
+
+  for (uint h = lid; h < a.H; h += tg_size) {
+    float yn = H2[kbh_base + h] * inv_r;
+    H2_norm[kbh_base + h] = yn;
+    float ds = (a.hid_thresh_u24 > 0u)
+                   ? det_drop_scale_dev(a.batch_salt, r, 3UL, ulong(k) * 1024UL + ulong(h), a.hid_thresh_u24, a.inv_keep_hid)
+                   : 1.0f;
+    H2_r3_drop[kbh_base + h] = yn * ds * params[r3_base + h];
+  }
+}
+
 kernel void k_silu2_film_skip_fwd(
     constant MetalBatchArgs& a [[buffer(0)]],
     const device int* row_ids [[buffer(1)]],
     const device float* params [[buffer(2)]],
     const device float* Gamma_b [[buffer(3)]],
     const device float* Ctx_out [[buffer(4)]],
-    const device float* H1 [[buffer(5)]],
-    const device float* A2 [[buffer(6)]],
-    device float* A2_sig [[buffer(7)]],
-    device float* S2 [[buffer(8)]],
-    device float* H2_drop [[buffer(9)]],
+    const device float* H_prev [[buffer(5)]],
+    const device float* A_cur [[buffer(6)]],
+    device float* A_cur_sig [[buffer(7)]],
+    device float* S_cur [[buffer(8)]],
+    device float* H_drop [[buffer(9)]],
     uint tid [[thread_position_in_grid]]) {
   uint KB = a.K * a.B;
   uint tot = KB * a.H;
@@ -474,23 +542,26 @@ kernel void k_silu2_film_skip_fwd(
   uint b = kb % a.B;
   int r = row_ids[a.st + b];
 
-  float z = A2[tid] + params[a.off_B2 + k * a.H + h];
-  float sig = 1.0f / (1.0f + exp(-clamp(z, -20.0f, 20.0f)));
-  float s2 = z * sig;
-  A2_sig[tid] = sig;
-  S2[tid] = s2;
+  uint off_B = (a.n_layers >= 3u) ? a.off_B3 : a.off_B2;
+  ulong dtag = (a.n_layers >= 3u) ? 4UL : 3UL;
 
-  float h2v = s2;
+  float z = A_cur[tid] + params[off_B + k * a.H + h];
+  float sig = 1.0f / (1.0f + exp(-clamp(z, -20.0f, 20.0f)));
+  float s_val = z * sig;
+  A_cur_sig[tid] = sig;
+  S_cur[tid] = s_val;
+
+  float hv = s_val;
   if (a.use_film > 0u) {
     float gv = Gamma_b[b * a.H + h];
     float bv = Ctx_out[b * (2u * a.H) + a.H + h];
-    h2v = s2 * (1.0f + gv) + bv;
+    hv = s_val * (1.0f + gv) + bv;
   }
-  h2v += 0.5f * H1[tid];
+  hv += 0.5f * H_prev[tid];
   if (a.hid_thresh_u24 > 0u) {
-    h2v *= det_drop_scale_dev(a.batch_salt, r, 3UL, ulong(k) * 1024UL + ulong(h), a.hid_thresh_u24, a.inv_keep_hid);
+    hv *= det_drop_scale_dev(a.batch_salt, r, dtag, ulong(k) * 1024UL + ulong(h), a.hid_thresh_u24, a.inv_keep_hid);
   }
-  H2_drop[tid] = h2v;
+  H_drop[tid] = hv;
 }
 
 kernel void k_head_fwd_loss_bwd(
@@ -604,11 +675,12 @@ kernel void k_silu2_film_bwd(
   float gv = (a.use_film > 0u) ? Gamma_b[b * a.H + h] : 0.0f;
   float dg_acc = 0.0f;
   float db_acc = 0.0f;
+  ulong dtag = (a.n_layers >= 3u) ? 4UL : 3UL;
   for (uint k = 0; k < a.K; ++k) {
     uint idx = (k * a.B + b) * a.H + h;
     float dh2v = dH2[idx];
     if (a.hid_thresh_u24 > 0u) {
-      dh2v *= det_drop_scale_dev(a.batch_salt, r, 3UL, ulong(k) * 1024UL + ulong(h), a.hid_thresh_u24, a.inv_keep_hid);
+      dh2v *= det_drop_scale_dev(a.batch_salt, r, dtag, ulong(k) * 1024UL + ulong(h), a.hid_thresh_u24, a.inv_keep_hid);
       dH2[idx] = dh2v;
     }
     float s2v = S2[idx];
@@ -630,7 +702,7 @@ kernel void k_silu2_film_bwd(
 
 kernel void k_reduce_b2(
     constant MetalBatchArgs& a [[buffer(0)]],
-    const device float* dA2 [[buffer(1)]],
+    const device float* dA_cur [[buffer(1)]],
     device float* grad [[buffer(2)]],
     uint tg_id [[threadgroup_position_in_grid]],
     uint simd_lane [[thread_index_in_simdgroup]]) {
@@ -640,10 +712,100 @@ kernel void k_reduce_b2(
   uint h = kh % a.H;
   float s = 0.0f;
   for (uint b = simd_lane; b < a.B; b += 32u) {
-    s += dA2[(k * a.B + b) * a.H + h];
+    s += dA_cur[(k * a.B + b) * a.H + h];
   }
   s = simd_sum(s);
-  if (simd_lane == 0u) grad[a.off_B2 + kh] = s;
+  uint off_B = (a.n_layers >= 3u) ? a.off_B3 : a.off_B2;
+  if (simd_lane == 0u) grad[off_B + kh] = s;
+}
+
+kernel void k_rmsnorm_r3_silu2_bwd(
+    constant MetalBatchArgs& a [[buffer(0)]],
+    const device int* row_ids [[buffer(1)]],
+    const device float* params [[buffer(2)]],
+    const device float* dH2_norm [[buffer(3)]],
+    const device float* H2_norm [[buffer(4)]],
+    const device float* dH3 [[buffer(5)]],
+    const device float* A2_sig [[buffer(6)]],
+    const device float* S2 [[buffer(7)]],
+    const device float* rms_inv2 [[buffer(8)]],
+    device float* scratch_gyn [[buffer(9)]],
+    device float* dA2 [[buffer(10)]],
+    device float* dH2 [[buffer(11)]],
+    uint kb_tg [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]]) {
+  uint k = kb_tg / a.B;
+  uint b = kb_tg % a.B;
+  int r = row_ids[a.st + b];
+  uint kbh_base = kb_tg * a.H;
+  uint r3_base = a.off_R3 + k * a.H;
+
+  float ms_acc = 0.0f;
+  for (uint h = lid; h < a.H; h += tg_size) {
+    float ds = (a.hid_thresh_u24 > 0u)
+                   ? det_drop_scale_dev(a.batch_salt, r, 3UL, ulong(k) * 1024UL + ulong(h), a.hid_thresh_u24, a.inv_keep_hid)
+                   : 1.0f;
+    float g_yn = dH2_norm[kbh_base + h] * params[r3_base + h] * ds;
+    scratch_gyn[kbh_base + h] = g_yn;
+    ms_acc += g_yn * H2_norm[kbh_base + h];
+  }
+
+  threadgroup float tg_ms[16];
+  float s_ms = simd_sum(ms_acc);
+  if (simd_lane == 0u) tg_ms[simd_id] = s_ms;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint n_sg = (tg_size + 31u) / 32u;
+  if (simd_id == 0u) {
+    float v = (simd_lane < n_sg) ? tg_ms[simd_lane] : 0.0f;
+    float tot_ms = simd_sum(v);
+    if (simd_lane == 0u) tg_ms[0] = tot_ms * a.inv_H_f;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float ms_val = tg_ms[0];
+  float inv_r = rms_inv2[kb_tg];
+
+  for (uint h = lid; h < a.H; h += tg_size) {
+    float dnorm = inv_r * (scratch_gyn[kbh_base + h] - H2_norm[kbh_base + h] * ms_val);
+    float dh2 = dnorm + 0.5f * dH3[kbh_base + h];
+    dH2[kbh_base + h] = dh2;
+    float sig = A2_sig[kbh_base + h];
+    float s2v = S2[kbh_base + h];
+    dA2[kbh_base + h] = dh2 * (sig + s2v * (1.0f - sig));
+  }
+}
+
+kernel void k_reduce_r3_b2(
+    constant MetalBatchArgs& a [[buffer(0)]],
+    const device int* row_ids [[buffer(1)]],
+    const device float* dH2_norm [[buffer(2)]],
+    const device float* H2_norm [[buffer(3)]],
+    const device float* dA2 [[buffer(4)]],
+    device float* grad [[buffer(5)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]]) {
+  uint kh = tg_id;
+  if (kh >= a.K * a.H) return;
+  uint k = kh / a.H;
+  uint h = kh % a.H;
+  float gr3 = 0.0f;
+  float gb2 = 0.0f;
+  for (uint b = simd_lane; b < a.B; b += 32u) {
+    uint kb_idx = (k * a.B + b) * a.H + h;
+    float ds = (a.hid_thresh_u24 > 0u)
+                   ? det_drop_scale_dev(a.batch_salt, row_ids[a.st + b], 3UL, ulong(k) * 1024UL + ulong(h), a.hid_thresh_u24, a.inv_keep_hid)
+                   : 1.0f;
+    gr3 += dH2_norm[kb_idx] * H2_norm[kb_idx] * ds;
+    gb2 += dA2[kb_idx];
+  }
+  gr3 = simd_sum(gr3);
+  gb2 = simd_sum(gb2);
+  if (simd_lane == 0u) {
+    grad[a.off_R3 + kh] = gr3;
+    grad[a.off_B2 + kh] = gb2;
+  }
 }
 
 kernel void k_rmsnorm_r2_silu1_bwd(
@@ -1070,12 +1232,15 @@ struct MetalSingleton {
   id<MTLComputePipelineState> p_periodic_fwd = nil;
   id<MTLComputePipelineState> p_cat_fwd = nil;
   id<MTLComputePipelineState> p_silu1_fwd = nil;
+  id<MTLComputePipelineState> p_silu2_rms_fwd = nil;
   id<MTLComputePipelineState> p_silu2_fwd = nil;
   id<MTLComputePipelineState> p_head_loss_bwd = nil;
   id<MTLComputePipelineState> p_eval_head_avg = nil;
   id<MTLComputePipelineState> p_head_bwd_b_out = nil;
   id<MTLComputePipelineState> p_silu2_bwd = nil;
   id<MTLComputePipelineState> p_reduce_b2 = nil;
+  id<MTLComputePipelineState> p_rmsnorm_r3_bwd = nil;
+  id<MTLComputePipelineState> p_reduce_r3_b2 = nil;
   id<MTLComputePipelineState> p_rmsnorm_bwd = nil;
   id<MTLComputePipelineState> p_reduce_r2_b1 = nil;
   id<MTLComputePipelineState> p_reduce_w1 = nil;
@@ -1148,12 +1313,15 @@ struct MetalSingleton {
       p_periodic_fwd = make_pso("k_periodic_fwd");
       p_cat_fwd = make_pso("k_cat_fwd");
       p_silu1_fwd = make_pso("k_silu1_rmsnorm_r2_fwd");
+      p_silu2_rms_fwd = make_pso("k_silu2_rmsnorm_r3_fwd");
       p_silu2_fwd = make_pso("k_silu2_film_skip_fwd");
       p_head_loss_bwd = make_pso("k_head_fwd_loss_bwd");
       p_eval_head_avg = make_pso("k_eval_head_avg");
       p_head_bwd_b_out = make_pso("k_head_bwd_b_out");
       p_silu2_bwd = make_pso("k_silu2_film_bwd");
       p_reduce_b2 = make_pso("k_reduce_b2");
+      p_rmsnorm_r3_bwd = make_pso("k_rmsnorm_r3_silu2_bwd");
+      p_reduce_r3_b2 = make_pso("k_reduce_r3_b2");
       p_rmsnorm_bwd = make_pso("k_rmsnorm_r2_silu1_bwd");
       p_reduce_r2_b1 = make_pso("k_reduce_r2_b1");
       p_reduce_w1 = make_pso("k_reduce_w1");
@@ -1171,8 +1339,9 @@ struct MetalSingleton {
 
       available = p_build_w1_eff && p_build_ple_prefix && p_gather_static && p_gather_ctx &&
                   p_film_tanh && p_ple_fwd && p_periodic_fwd && p_cat_fwd && p_silu1_fwd &&
-                  p_silu2_fwd && p_head_loss_bwd && p_eval_head_avg && p_head_bwd_b_out &&
-                  p_silu2_bwd && p_reduce_b2 && p_rmsnorm_bwd && p_reduce_r2_b1 &&
+                  p_silu2_rms_fwd && p_silu2_fwd && p_head_loss_bwd && p_eval_head_avg && p_head_bwd_b_out &&
+                  p_silu2_bwd && p_reduce_b2 && p_rmsnorm_r3_bwd && p_reduce_r3_b2 &&
+                  p_rmsnorm_bwd && p_reduce_r2_b1 &&
                   p_reduce_w1 && p_reduce_rin && p_input_drop_bwd && p_ple_bwd_dz &&
                   p_ple_bwd_bins && p_ple_bwd_suffix && p_per_bwd_dpre && p_per_bwd_bias_om &&
                   p_cat_bwd && p_grad_norm_part && p_grad_norm_final && p_adamw_ema;
@@ -1189,6 +1358,15 @@ struct CachedMPSGemm {
   uint32_t batch_size = 1;
   double alpha = 1.0;
   MPSMatrixMultiplication* op = nil;
+};
+
+struct CachedMPSMatrix {
+  const void* buf_ptr = nullptr;
+  size_t elem_offset = 0;
+  uint32_t rows = 0;
+  uint32_t cols = 0;
+  uint32_t n_mats = 0;
+  MPSMatrix* mat = nil;
 };
 
 } // namespace
@@ -1212,17 +1390,17 @@ const char* metal_device_name() {
   return MetalSingleton::get().device_name_str.c_str();
 }
 
-bool metal_should_use_trunk(int n_tr, int K, int H, int d_in) {
+bool metal_should_use_trunk(int n_tr, int K, int H, int d_in, int n_layers) {
   int mode = metal_env_mode();
   if (mode == 0) return false;
   if (!MetalSingleton::get().available) return false;
   if (mode == 2) return (n_tr >= 8);
-  // Empirically calibrated M2 Max CPU vs Metal crossover:
-  // GPU outperforms 12T parallel Accelerate CPU once per-row MLP compute >= ~650k ops.
+  // Empirically calibrated M2 Max CPU vs Metal crossover (with cached MPSMatrix descriptors):
+  int extra_h2 = std::max(1, n_layers - 1);
   int64_t work_per_row = static_cast<int64_t>(K) * static_cast<int64_t>(H) *
-                         static_cast<int64_t>(d_in + H);
+                         static_cast<int64_t>(d_in + extra_h2 * H);
   int64_t ops = static_cast<int64_t>(n_tr) * work_per_row;
-  return (n_tr >= 1000 && work_per_row >= 650000LL && ops >= 80000000LL);
+  return (n_tr >= 800 && work_per_row >= 550000LL && ops >= 45000000LL);
 }
 
 struct MetalTrunkRunner::Impl {
@@ -1296,19 +1474,32 @@ struct MetalTrunkRunner::Impl {
   id<MTLBuffer> buf_A2 = nil;
   id<MTLBuffer> buf_A2_sig = nil;
   id<MTLBuffer> buf_S2 = nil;
+  id<MTLBuffer> buf_H2 = nil;
+  id<MTLBuffer> buf_H2_norm = nil;
+  id<MTLBuffer> buf_H2_r3_drop = nil;
+  id<MTLBuffer> buf_rms_inv2 = nil;
+  id<MTLBuffer> buf_A3 = nil;
+  id<MTLBuffer> buf_A3_sig = nil;
+  id<MTLBuffer> buf_S3 = nil;
   id<MTLBuffer> buf_H2_drop = nil;
+  id<MTLBuffer> buf_H3_drop = nil;
   id<MTLBuffer> buf_Eta = nil;
   id<MTLBuffer> buf_dEta = nil;
+  id<MTLBuffer> buf_dH3 = nil;
+  id<MTLBuffer> buf_dA3 = nil;
+  id<MTLBuffer> buf_dH2_norm = nil;
   id<MTLBuffer> buf_dH2 = nil;
   id<MTLBuffer> buf_dA2 = nil;
   id<MTLBuffer> buf_dH1_norm = nil;
   id<MTLBuffer> buf_dA1 = nil;
+  id<MTLBuffer> buf_scratch_gyn = nil;
 
   uint32_t n_cat_slots = 0;
   uint32_t n_norm_groups = 16;
   bool has_weights = false;
 
   std::vector<CachedMPSGemm> gemm_cache;
+  std::vector<CachedMPSMatrix> mat_cache;
 
   MPSMatrixMultiplication* get_gemm(bool tA, bool tB, uint32_t M, uint32_t N, uint32_t K_dim,
                                     uint32_t batch_size, double alpha) {
@@ -1494,12 +1685,38 @@ struct MetalTrunkRunner::Impl {
       buf_A2_sig = new_shared_buf(MKBH * sizeof(float));
       buf_S2 = new_shared_buf(MKBH * sizeof(float));
       buf_H2_drop = new_shared_buf(MKBH * sizeof(float));
+      if (spec.n_layers >= 3) {
+        buf_H2 = new_shared_buf(MKBH * sizeof(float));
+        buf_H2_norm = new_shared_buf(MKBH * sizeof(float));
+        buf_H2_r3_drop = new_shared_buf(MKBH * sizeof(float));
+        buf_rms_inv2 = new_shared_buf(static_cast<size_t>(spec.K) * MB * sizeof(float));
+        buf_A3 = new_shared_buf(MKBH * sizeof(float));
+        buf_A3_sig = new_shared_buf(MKBH * sizeof(float));
+        buf_S3 = new_shared_buf(MKBH * sizeof(float));
+        buf_H3_drop = new_shared_buf(MKBH * sizeof(float));
+        buf_dH3 = new_shared_buf(MKBH * sizeof(float));
+        buf_dA3 = new_shared_buf(MKBH * sizeof(float));
+        buf_dH2_norm = new_shared_buf(MKBH * sizeof(float));
+      } else {
+        buf_H2 = new_shared_buf(16);
+        buf_H2_norm = new_shared_buf(16);
+        buf_H2_r3_drop = new_shared_buf(16);
+        buf_rms_inv2 = new_shared_buf(16);
+        buf_A3 = new_shared_buf(16);
+        buf_A3_sig = new_shared_buf(16);
+        buf_S3 = new_shared_buf(16);
+        buf_H3_drop = new_shared_buf(16);
+        buf_dH3 = new_shared_buf(16);
+        buf_dA3 = new_shared_buf(16);
+        buf_dH2_norm = new_shared_buf(16);
+      }
       buf_Eta = new_shared_buf(MKBO * sizeof(float));
       buf_dEta = new_shared_buf(MKBO * sizeof(float));
       buf_dH2 = new_shared_buf(MKBH * sizeof(float));
       buf_dA2 = new_shared_buf(MKBH * sizeof(float));
       buf_dH1_norm = new_shared_buf(MKBH * sizeof(float));
       buf_dA1 = new_shared_buf(MKBH * sizeof(float));
+      buf_scratch_gyn = new_shared_buf(MKBH * sizeof(float));
 
       cap_train_row_ids = N;
       buf_train_row_ids = new_shared_buf(N * sizeof(int));
@@ -1508,7 +1725,9 @@ struct MetalTrunkRunner::Impl {
       cap_eval_out = N * spec.out_dim;
       buf_eval_out = new_shared_buf(cap_eval_out * sizeof(float));
 
-      valid = buf_theta && buf_ema && buf_m && buf_v && buf_grad && buf_A1 && buf_dA1 && buf_Eta && buf_dEta;
+      valid = buf_theta && buf_ema && buf_m && buf_v && buf_grad && buf_A1 && buf_dA1 &&
+              buf_Eta && buf_dEta && buf_scratch_gyn &&
+              (spec.n_layers < 3 || (buf_A3 && buf_dH3 && buf_dA3 && buf_H2_r3_drop));
     }
   }
 
@@ -1533,6 +1752,7 @@ struct MetalTrunkRunner::Impl {
     a.total_params = static_cast<uint32_t>(layout.total_params);
     a.n_cat_slots = n_cat_slots;
     a.n_norm_groups = n_norm_groups;
+    a.n_layers = static_cast<uint32_t>(std::max(2, spec.n_layers));
 
     a.off_W1 = static_cast<uint32_t>(layout.off_W1);
     a.off_R_in = static_cast<uint32_t>(layout.off_R_in);
@@ -1540,6 +1760,9 @@ struct MetalTrunkRunner::Impl {
     a.off_R2 = static_cast<uint32_t>(layout.off_R2);
     a.off_W2 = static_cast<uint32_t>(layout.off_W2);
     a.off_B2 = static_cast<uint32_t>(layout.off_B2);
+    a.off_R3 = static_cast<uint32_t>(layout.off_R3);
+    a.off_W3 = static_cast<uint32_t>(layout.off_W3);
+    a.off_B3 = static_cast<uint32_t>(layout.off_B3);
     a.off_W_out = static_cast<uint32_t>(layout.off_W_out);
     a.off_b_out = static_cast<uint32_t>(layout.off_b_out);
     a.off_W_ctx_pack = static_cast<uint32_t>(layout.off_W_ctx_pack);
@@ -1576,21 +1799,37 @@ struct MetalTrunkRunner::Impl {
   }
 
   MPSMatrix* wrap_mat(id<MTLBuffer> buf, size_t elem_offset, uint32_t rows, uint32_t cols) {
+    const void* bp = (__bridge const void*)buf;
+    for (const auto& c : mat_cache) {
+      if (c.n_mats == 0u && c.buf_ptr == bp && c.elem_offset == elem_offset && c.rows == rows && c.cols == cols) {
+        return c.mat;
+      }
+    }
     MPSMatrixDescriptor* d = [MPSMatrixDescriptor matrixDescriptorWithRows:rows
                                                                    columns:cols
                                                                   rowBytes:cols * sizeof(float)
                                                                   dataType:MPSDataTypeFloat32];
-    return [[MPSMatrix alloc] initWithBuffer:buf offset:elem_offset * sizeof(float) descriptor:d];
+    MPSMatrix* m = [[MPSMatrix alloc] initWithBuffer:buf offset:elem_offset * sizeof(float) descriptor:d];
+    mat_cache.push_back({bp, elem_offset, rows, cols, 0u, m});
+    return m;
   }
 
   MPSMatrix* wrap_batched(id<MTLBuffer> buf, size_t elem_offset, uint32_t rows, uint32_t cols, uint32_t n_mats) {
+    const void* bp = (__bridge const void*)buf;
+    for (const auto& c : mat_cache) {
+      if (c.n_mats == n_mats && c.buf_ptr == bp && c.elem_offset == elem_offset && c.rows == rows && c.cols == cols) {
+        return c.mat;
+      }
+    }
     MPSMatrixDescriptor* d = [MPSMatrixDescriptor matrixDescriptorWithRows:rows
                                                                    columns:cols
                                                                   matrices:n_mats
                                                                   rowBytes:cols * sizeof(float)
                                                                matrixBytes:static_cast<size_t>(rows) * cols * sizeof(float)
                                                                   dataType:MPSDataTypeFloat32];
-    return [[MPSMatrix alloc] initWithBuffer:buf offset:elem_offset * sizeof(float) descriptor:d];
+    MPSMatrix* m = [[MPSMatrix alloc] initWithBuffer:buf offset:elem_offset * sizeof(float) descriptor:d];
+    mat_cache.push_back({bp, elem_offset, rows, cols, n_mats, m});
+    return m;
   }
 
   void encode_forward_inputs_and_trunk(id<MTLCommandBuffer> cb, const MetalBatchArgs& args,
@@ -1714,28 +1953,81 @@ struct MetalTrunkRunner::Impl {
       [op encodeToCommandBuffer:cb leftMatrix:mH1d rightMatrix:mW2 resultMatrix:mA2];
     }
 
-    {
-      id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-      [enc setBytes:&args length:sizeof(args) atIndex:0];
-      [enc setBuffer:buf_rids offset:0 atIndex:1];
-      [enc setBuffer:buf_params offset:0 atIndex:2];
-      [enc setBuffer:buf_Gamma_b offset:0 atIndex:3];
-      [enc setBuffer:buf_Ctx_out offset:0 atIndex:4];
-      [enc setBuffer:buf_H1 offset:0 atIndex:5];
-      [enc setBuffer:buf_A2 offset:0 atIndex:6];
-      [enc setBuffer:buf_A2_sig offset:0 atIndex:7];
-      [enc setBuffer:buf_S2 offset:0 atIndex:8];
-      [enc setBuffer:buf_H2_drop offset:0 atIndex:9];
-      dispatch_1d(enc, ms.p_silu2_fwd, static_cast<size_t>(KB) * args.H);
-      [enc endEncoding];
-    }
+    if (args.n_layers >= 3u) {
+      {
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setBytes:&args length:sizeof(args) atIndex:0];
+        [enc setBuffer:buf_rids offset:0 atIndex:1];
+        [enc setBuffer:buf_params offset:0 atIndex:2];
+        [enc setBuffer:buf_H1 offset:0 atIndex:3];
+        [enc setBuffer:buf_A2 offset:0 atIndex:4];
+        [enc setBuffer:buf_A2_sig offset:0 atIndex:5];
+        [enc setBuffer:buf_S2 offset:0 atIndex:6];
+        [enc setBuffer:buf_H2 offset:0 atIndex:7];
+        [enc setBuffer:buf_H2_norm offset:0 atIndex:8];
+        [enc setBuffer:buf_H2_r3_drop offset:0 atIndex:9];
+        [enc setBuffer:buf_rms_inv2 offset:0 atIndex:10];
+        NSUInteger tg_sz = (args.H <= 64u) ? 64u : ((args.H <= 128u) ? 128u : 256u);
+        tg_sz = std::min<NSUInteger>(tg_sz, ms.p_silu2_rms_fwd.maxTotalThreadsPerThreadgroup);
+        dispatch_tgs(enc, ms.p_silu2_rms_fwd, KB, tg_sz);
+        [enc endEncoding];
+      }
 
-    {
-      MPSMatrix* mH2d = wrap_batched(buf_H2_drop, 0, B, args.H, args.K);
-      MPSMatrix* mWout = wrap_batched(buf_params, args.off_W_out, args.H, args.out_dim, args.K);
-      MPSMatrix* mEta = wrap_batched(buf_Eta, 0, B, args.out_dim, args.K);
-      MPSMatrixMultiplication* op = get_gemm(false, false, B, args.out_dim, args.H, args.K, args.inv_sqrt_H);
-      [op encodeToCommandBuffer:cb leftMatrix:mH2d rightMatrix:mWout resultMatrix:mEta];
+      {
+        MPSMatrix* mH2r = wrap_mat(buf_H2_r3_drop, 0, KB, args.H);
+        MPSMatrix* mW3 = wrap_mat(buf_params, args.off_W3, args.H, args.H);
+        MPSMatrix* mA3 = wrap_mat(buf_A3, 0, KB, args.H);
+        MPSMatrixMultiplication* op = get_gemm(false, false, KB, args.H, args.H, 1, args.w2_scale);
+        [op encodeToCommandBuffer:cb leftMatrix:mH2r rightMatrix:mW3 resultMatrix:mA3];
+      }
+
+      {
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setBytes:&args length:sizeof(args) atIndex:0];
+        [enc setBuffer:buf_rids offset:0 atIndex:1];
+        [enc setBuffer:buf_params offset:0 atIndex:2];
+        [enc setBuffer:buf_Gamma_b offset:0 atIndex:3];
+        [enc setBuffer:buf_Ctx_out offset:0 atIndex:4];
+        [enc setBuffer:buf_H2 offset:0 atIndex:5];
+        [enc setBuffer:buf_A3 offset:0 atIndex:6];
+        [enc setBuffer:buf_A3_sig offset:0 atIndex:7];
+        [enc setBuffer:buf_S3 offset:0 atIndex:8];
+        [enc setBuffer:buf_H3_drop offset:0 atIndex:9];
+        dispatch_1d(enc, ms.p_silu2_fwd, static_cast<size_t>(KB) * args.H);
+        [enc endEncoding];
+      }
+
+      {
+        MPSMatrix* mH3d = wrap_batched(buf_H3_drop, 0, B, args.H, args.K);
+        MPSMatrix* mWout = wrap_batched(buf_params, args.off_W_out, args.H, args.out_dim, args.K);
+        MPSMatrix* mEta = wrap_batched(buf_Eta, 0, B, args.out_dim, args.K);
+        MPSMatrixMultiplication* op = get_gemm(false, false, B, args.out_dim, args.H, args.K, args.inv_sqrt_H);
+        [op encodeToCommandBuffer:cb leftMatrix:mH3d rightMatrix:mWout resultMatrix:mEta];
+      }
+    } else {
+      {
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setBytes:&args length:sizeof(args) atIndex:0];
+        [enc setBuffer:buf_rids offset:0 atIndex:1];
+        [enc setBuffer:buf_params offset:0 atIndex:2];
+        [enc setBuffer:buf_Gamma_b offset:0 atIndex:3];
+        [enc setBuffer:buf_Ctx_out offset:0 atIndex:4];
+        [enc setBuffer:buf_H1 offset:0 atIndex:5];
+        [enc setBuffer:buf_A2 offset:0 atIndex:6];
+        [enc setBuffer:buf_A2_sig offset:0 atIndex:7];
+        [enc setBuffer:buf_S2 offset:0 atIndex:8];
+        [enc setBuffer:buf_H2_drop offset:0 atIndex:9];
+        dispatch_1d(enc, ms.p_silu2_fwd, static_cast<size_t>(KB) * args.H);
+        [enc endEncoding];
+      }
+
+      {
+        MPSMatrix* mH2d = wrap_batched(buf_H2_drop, 0, B, args.H, args.K);
+        MPSMatrix* mWout = wrap_batched(buf_params, args.off_W_out, args.H, args.out_dim, args.K);
+        MPSMatrix* mEta = wrap_batched(buf_Eta, 0, B, args.out_dim, args.K);
+        MPSMatrixMultiplication* op = get_gemm(false, false, B, args.out_dim, args.H, args.K, args.inv_sqrt_H);
+        [op encodeToCommandBuffer:cb leftMatrix:mH2d rightMatrix:mWout resultMatrix:mEta];
+      }
     }
   }
 
@@ -1762,40 +2054,119 @@ struct MetalTrunkRunner::Impl {
       [enc endEncoding];
     }
 
-    // Head backward: grad_W_out, dH2, grad_b_out
-    {
-      MPSMatrix* mH2d = wrap_batched(buf_H2_drop, 0, B, args.H, args.K);
-      MPSMatrix* mDEta = wrap_batched(buf_dEta, 0, B, args.out_dim, args.K);
-      MPSMatrix* mGWout = wrap_batched(buf_grad, args.off_W_out, args.H, args.out_dim, args.K);
-      MPSMatrixMultiplication* op_gw = get_gemm(true, false, args.H, args.out_dim, B, args.K, args.inv_sqrt_H);
-      [op_gw encodeToCommandBuffer:cb leftMatrix:mH2d rightMatrix:mDEta resultMatrix:mGWout];
+    // Head backward: grad_W_out, dH_last, grad_b_out
+    if (args.n_layers >= 3u) {
+      {
+        MPSMatrix* mH3d = wrap_batched(buf_H3_drop, 0, B, args.H, args.K);
+        MPSMatrix* mDEta = wrap_batched(buf_dEta, 0, B, args.out_dim, args.K);
+        MPSMatrix* mGWout = wrap_batched(buf_grad, args.off_W_out, args.H, args.out_dim, args.K);
+        MPSMatrixMultiplication* op_gw = get_gemm(true, false, args.H, args.out_dim, B, args.K, args.inv_sqrt_H);
+        [op_gw encodeToCommandBuffer:cb leftMatrix:mH3d rightMatrix:mDEta resultMatrix:mGWout];
 
-      MPSMatrix* mWout = wrap_batched(buf_theta, args.off_W_out, args.H, args.out_dim, args.K);
-      MPSMatrix* mDH2 = wrap_batched(buf_dH2, 0, B, args.H, args.K);
-      MPSMatrixMultiplication* op_dh = get_gemm(false, true, B, args.H, args.out_dim, args.K, args.inv_sqrt_H);
-      [op_dh encodeToCommandBuffer:cb leftMatrix:mDEta rightMatrix:mWout resultMatrix:mDH2];
-    }
+        MPSMatrix* mWout = wrap_batched(buf_theta, args.off_W_out, args.H, args.out_dim, args.K);
+        MPSMatrix* mDH3 = wrap_batched(buf_dH3, 0, B, args.H, args.K);
+        MPSMatrixMultiplication* op_dh = get_gemm(false, true, B, args.H, args.out_dim, args.K, args.inv_sqrt_H);
+        [op_dh encodeToCommandBuffer:cb leftMatrix:mDEta rightMatrix:mWout resultMatrix:mDH3];
+      }
 
-    {
-      id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-      [enc setBytes:&args length:sizeof(args) atIndex:0];
-      [enc setBuffer:buf_dEta offset:0 atIndex:1];
-      [enc setBuffer:buf_grad offset:0 atIndex:2];
-      dispatch_tgs(enc, ms.p_head_bwd_b_out, static_cast<size_t>(args.K) * args.out_dim, 32u);
+      {
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setBytes:&args length:sizeof(args) atIndex:0];
+        [enc setBuffer:buf_dEta offset:0 atIndex:1];
+        [enc setBuffer:buf_grad offset:0 atIndex:2];
+        dispatch_tgs(enc, ms.p_head_bwd_b_out, static_cast<size_t>(args.K) * args.out_dim, 32u);
 
-      [enc setBuffer:buf_train_row_ids offset:0 atIndex:1];
-      [enc setBuffer:buf_Gamma_b offset:0 atIndex:2];
-      [enc setBuffer:buf_S2 offset:0 atIndex:3];
-      [enc setBuffer:buf_A2_sig offset:0 atIndex:4];
-      [enc setBuffer:buf_dH2 offset:0 atIndex:5];
-      [enc setBuffer:buf_dA2 offset:0 atIndex:6];
-      [enc setBuffer:buf_dCtx_out offset:0 atIndex:7];
-      dispatch_1d(enc, ms.p_silu2_bwd, static_cast<size_t>(B) * args.H);
+        [enc setBuffer:buf_train_row_ids offset:0 atIndex:1];
+        [enc setBuffer:buf_Gamma_b offset:0 atIndex:2];
+        [enc setBuffer:buf_S3 offset:0 atIndex:3];
+        [enc setBuffer:buf_A3_sig offset:0 atIndex:4];
+        [enc setBuffer:buf_dH3 offset:0 atIndex:5];
+        [enc setBuffer:buf_dA3 offset:0 atIndex:6];
+        [enc setBuffer:buf_dCtx_out offset:0 atIndex:7];
+        dispatch_1d(enc, ms.p_silu2_bwd, static_cast<size_t>(B) * args.H);
 
-      [enc setBuffer:buf_dA2 offset:0 atIndex:1];
-      [enc setBuffer:buf_grad offset:0 atIndex:2];
-      dispatch_tgs(enc, ms.p_reduce_b2, KH, 32u);
-      [enc endEncoding];
+        [enc setBuffer:buf_dA3 offset:0 atIndex:1];
+        [enc setBuffer:buf_grad offset:0 atIndex:2];
+        dispatch_tgs(enc, ms.p_reduce_b2, KH, 32u);
+        [enc endEncoding];
+      }
+
+      // Layer 3 backward: grad_W3, dH2_norm
+      {
+        MPSMatrix* mH2r = wrap_mat(buf_H2_r3_drop, 0, KB, args.H);
+        MPSMatrix* mDA3 = wrap_mat(buf_dA3, 0, KB, args.H);
+        MPSMatrix* mGW3 = wrap_mat(buf_grad, args.off_W3, args.H, args.H);
+        MPSMatrixMultiplication* op_gw3 = get_gemm(true, false, args.H, args.H, KB, 1, args.w2_scale);
+        [op_gw3 encodeToCommandBuffer:cb leftMatrix:mH2r rightMatrix:mDA3 resultMatrix:mGW3];
+
+        MPSMatrix* mW3 = wrap_mat(buf_theta, args.off_W3, args.H, args.H);
+        MPSMatrix* mDH2n = wrap_mat(buf_dH2_norm, 0, KB, args.H);
+        MPSMatrixMultiplication* op_dh2 = get_gemm(false, true, KB, args.H, args.H, 1, args.w2_scale);
+        [op_dh2 encodeToCommandBuffer:cb leftMatrix:mDA3 rightMatrix:mW3 resultMatrix:mDH2n];
+      }
+
+      // RMSNorm2 + R3 + SiLU2 backward -> dA2, dH2; reduce grad_R3, grad_B2
+      {
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setBytes:&args length:sizeof(args) atIndex:0];
+        [enc setBuffer:buf_train_row_ids offset:0 atIndex:1];
+        [enc setBuffer:buf_theta offset:0 atIndex:2];
+        [enc setBuffer:buf_dH2_norm offset:0 atIndex:3];
+        [enc setBuffer:buf_H2_norm offset:0 atIndex:4];
+        [enc setBuffer:buf_dH3 offset:0 atIndex:5];
+        [enc setBuffer:buf_A2_sig offset:0 atIndex:6];
+        [enc setBuffer:buf_S2 offset:0 atIndex:7];
+        [enc setBuffer:buf_rms_inv2 offset:0 atIndex:8];
+        [enc setBuffer:buf_scratch_gyn offset:0 atIndex:9];
+        [enc setBuffer:buf_dA2 offset:0 atIndex:10];
+        [enc setBuffer:buf_dH2 offset:0 atIndex:11];
+        NSUInteger tg_sz = (args.H <= 64u) ? 64u : ((args.H <= 128u) ? 128u : 256u);
+        tg_sz = std::min<NSUInteger>(tg_sz, ms.p_rmsnorm_r3_bwd.maxTotalThreadsPerThreadgroup);
+        dispatch_tgs(enc, ms.p_rmsnorm_r3_bwd, KB, tg_sz);
+
+        [enc setBuffer:buf_train_row_ids offset:0 atIndex:1];
+        [enc setBuffer:buf_dH2_norm offset:0 atIndex:2];
+        [enc setBuffer:buf_H2_norm offset:0 atIndex:3];
+        [enc setBuffer:buf_dA2 offset:0 atIndex:4];
+        [enc setBuffer:buf_grad offset:0 atIndex:5];
+        dispatch_tgs(enc, ms.p_reduce_r3_b2, KH, 32u);
+        [enc endEncoding];
+      }
+    } else {
+      {
+        MPSMatrix* mH2d = wrap_batched(buf_H2_drop, 0, B, args.H, args.K);
+        MPSMatrix* mDEta = wrap_batched(buf_dEta, 0, B, args.out_dim, args.K);
+        MPSMatrix* mGWout = wrap_batched(buf_grad, args.off_W_out, args.H, args.out_dim, args.K);
+        MPSMatrixMultiplication* op_gw = get_gemm(true, false, args.H, args.out_dim, B, args.K, args.inv_sqrt_H);
+        [op_gw encodeToCommandBuffer:cb leftMatrix:mH2d rightMatrix:mDEta resultMatrix:mGWout];
+
+        MPSMatrix* mWout = wrap_batched(buf_theta, args.off_W_out, args.H, args.out_dim, args.K);
+        MPSMatrix* mDH2 = wrap_batched(buf_dH2, 0, B, args.H, args.K);
+        MPSMatrixMultiplication* op_dh = get_gemm(false, true, B, args.H, args.out_dim, args.K, args.inv_sqrt_H);
+        [op_dh encodeToCommandBuffer:cb leftMatrix:mDEta rightMatrix:mWout resultMatrix:mDH2];
+      }
+
+      {
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setBytes:&args length:sizeof(args) atIndex:0];
+        [enc setBuffer:buf_dEta offset:0 atIndex:1];
+        [enc setBuffer:buf_grad offset:0 atIndex:2];
+        dispatch_tgs(enc, ms.p_head_bwd_b_out, static_cast<size_t>(args.K) * args.out_dim, 32u);
+
+        [enc setBuffer:buf_train_row_ids offset:0 atIndex:1];
+        [enc setBuffer:buf_Gamma_b offset:0 atIndex:2];
+        [enc setBuffer:buf_S2 offset:0 atIndex:3];
+        [enc setBuffer:buf_A2_sig offset:0 atIndex:4];
+        [enc setBuffer:buf_dH2 offset:0 atIndex:5];
+        [enc setBuffer:buf_dA2 offset:0 atIndex:6];
+        [enc setBuffer:buf_dCtx_out offset:0 atIndex:7];
+        dispatch_1d(enc, ms.p_silu2_bwd, static_cast<size_t>(B) * args.H);
+
+        [enc setBuffer:buf_dA2 offset:0 atIndex:1];
+        [enc setBuffer:buf_grad offset:0 atIndex:2];
+        dispatch_tgs(enc, ms.p_reduce_b2, KH, 32u);
+        [enc endEncoding];
+      }
     }
 
     // Layer 2 backward: grad_W2, dH1_norm
@@ -1824,7 +2195,7 @@ struct MetalTrunkRunner::Impl {
       [enc setBuffer:buf_A1_sig offset:0 atIndex:6];
       [enc setBuffer:buf_H1 offset:0 atIndex:7];
       [enc setBuffer:buf_rms_inv1 offset:0 atIndex:8];
-      [enc setBuffer:buf_A2 offset:0 atIndex:9]; // scratch_gyn reuses A2 safely
+      [enc setBuffer:buf_scratch_gyn offset:0 atIndex:9];
       [enc setBuffer:buf_dA1 offset:0 atIndex:10];
       NSUInteger tg_sz = (args.H <= 64u) ? 64u : ((args.H <= 128u) ? 128u : 256u);
       tg_sz = std::min<NSUInteger>(tg_sz, ms.p_rmsnorm_bwd.maxTotalThreadsPerThreadgroup);
@@ -2134,5 +2505,23 @@ void MetalTrunkRunner::eval_rows(const int* rows, int n_eval, bool use_ema,
   }
 }
 
+struct CachedMPSMatrix {
+  const void* buf_ptr = nullptr;
+  size_t elem_offset = 0;
+  uint32_t rows = 0;
+  uint32_t cols = 0;
+  uint32_t n_mats = 0;
+  MPSMatrix* mat = nil;
+};
+
 } // namespace metal_backend
+struct CachedMPSMatrix {
+  const void* buf_ptr = nullptr;
+  size_t elem_offset = 0;
+  uint32_t rows = 0;
+  uint32_t cols = 0;
+  uint32_t n_mats = 0;
+  MPSMatrix* mat = nil;
+};
+
 } // namespace tabweave
