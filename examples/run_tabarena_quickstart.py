@@ -6,25 +6,33 @@ Supports two official TabArena suites:
   - ``v0.1``: Classic OpenML-backed TabArena-v0.1 benchmark with 75 cached baselines.
 
 Usage:
-    # Diverse 8-dataset BeyondArena-Lite quickstart (1 default + 5 HPO configs = 6 configs/task):
+    # Clean 1-line-per-job 8-dataset BeyondArena-Lite quickstart (1 default + 5 HPO = 6 configs/task):
     .tabarena_venv/bin/python examples/run_tabarena_quickstart.py --n-configs 5
 
-    # Larger 20-dataset BeyondArena-Lite sweep (1 default + 15 HPO configs = 16 configs/task):
+    # Larger 20-dataset BeyondArena-Lite sweep (1 default + 15 HPO = 16 configs/task):
     .tabarena_venv/bin/python examples/run_tabarena_quickstart.py --preset sweep20 --n-configs 15
 
-    # Full BeyondArena-Lite (all Lite datasets, default + 25 HPO configs):
-    .tabarena_venv/bin/python examples/run_tabarena_quickstart.py --lite-all --n-configs 25
+    # Run official BeyondArena core2k slice (e.g. core2k,tiny or full subset):
+    .tabarena_venv/bin/python examples/run_tabarena_quickstart.py --subset core2k,tiny --all-datasets --n-configs 5
 
-    # Classic TabArena-v0.1 (requires working OpenML api_splits):
-    .tabarena_venv/bin/python examples/run_tabarena_quickstart.py --suite v0.1 --n-configs 5
+    # Full BeyondArena-Lite (all 142 Lite datasets):
+    .tabarena_venv/bin/python examples/run_tabarena_quickstart.py --all-datasets --n-configs 25
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
+import logging
 import os
+import re
 import sys
+import time
+import warnings
+from collections import defaultdict
 from pathlib import Path
+from typing import Any, Iterator, Optional, TextIO
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _PY_BINDINGS = _REPO_ROOT / "bindings" / "python"
@@ -37,6 +45,7 @@ from tabweave_tabarena import TabWeaveTabArenaModel  # noqa: E402
 
 from tabarena.benchmark.experiment import (  # noqa: E402
     BeyondArenaExperimentBundle,
+    ExperimentBatchRunner,
     TabArenaV0pt1ExperimentBundle,
 )
 from tabarena.contexts import BeyondArenaContext, TabArenaContext  # noqa: E402
@@ -92,6 +101,8 @@ DEFAULT_V0PT1_DATASETS = [
     "concrete_compressive_strength",
 ]
 
+_HASH_SUFFIX_RE = re.compile(r"-[0-9a-f]{8,}$")
+
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
@@ -104,10 +115,19 @@ def parse_args() -> argparse.Namespace:
         help="Official TabArena benchmark suite to run (default: beyondarena).",
     )
     parser.add_argument(
+        "--subset",
+        type=str,
+        default="lite",
+        help=(
+            "TabArena/BeyondArena subset name or comma-separated predicates "
+            "(e.g. 'lite', 'core', 'core2k', 'core2k,tiny'; default: lite)."
+        ),
+    )
+    parser.add_argument(
         "--preset",
         choices=["quickstart", "sweep20"],
         default="quickstart",
-        help="Dataset preset when --datasets and --lite-all are unset (default: quickstart).",
+        help="Dataset preset when --datasets and --all-datasets/--lite-all are unset (default: quickstart).",
     )
     parser.add_argument(
         "--n-configs",
@@ -122,9 +142,11 @@ def parse_args() -> argparse.Namespace:
         help="Comma-separated TabArena dataset names (overrides --preset).",
     )
     parser.add_argument(
+        "--all-datasets",
         "--lite-all",
+        dest="all_datasets",
         action="store_true",
-        help="Run all Lite datasets in the selected suite instead of a dataset subset.",
+        help="Run all datasets in the selected --subset instead of a preset dataset list.",
     )
     parser.add_argument(
         "--output-dir",
@@ -142,7 +164,7 @@ def parse_args() -> argparse.Namespace:
         "--sequential-folds",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Fit the 8 outer CV folds sequentially in-process (recommended on macOS).",
+        help="Fit the outer CV folds sequentially in-process (recommended on macOS).",
     )
     parser.add_argument(
         "--materialize-only",
@@ -154,7 +176,32 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Run and cache jobs without running context.compare() (useful for parallel shards).",
     )
+    parser.add_argument(
+        "--tabweave-verbose",
+        type=int,
+        choices=[0, 1, 2],
+        default=0,
+        help="Show live TabWeave C++ training stages (0=silent, 1=steps, 2=fold details; default: 0).",
+    )
+    parser.add_argument(
+        "--verbose-ag",
+        action="store_true",
+        help="Print full raw AutoGluon/TabArena Stage 1/Stage 2 transform and fold logs.",
+    )
+    parser.add_argument(
+        "--log-file",
+        type=str,
+        default="",
+        help="Optional path to write full raw AutoGluon/TabArena logs while keeping console output clean.",
+    )
     return parser.parse_args()
+
+
+def _parse_subset(raw_subset: str) -> str | list[str]:
+    parts = [p.strip() for p in raw_subset.split(",") if p.strip()]
+    if not parts:
+        return "lite"
+    return parts[0] if len(parts) == 1 else parts
 
 
 def _resolve_datasets(args: argparse.Namespace) -> list[str]:
@@ -167,8 +214,94 @@ def _resolve_datasets(args: argparse.Namespace) -> list[str]:
     return list(DEFAULT_BEYONDARENA_DATASETS)
 
 
+def _short_dataset_name(name: str) -> str:
+    return _HASH_SUFFIX_RE.sub("", name)
+
+
+def _short_method_name(name: str) -> str:
+    return name[:-7] if name.endswith("_BAG_L1") else name
+
+
+def _fmt_metric(val: Any) -> str:
+    try:
+        fv = float(val)
+    except (TypeError, ValueError):
+        return "n/a"
+    return f"{fv:.5f}"
+
+
+def _job_cache_exists(results_dir: Path, exp_name: str, dataset: str, repeat: int, fold: int) -> bool:
+    base = results_dir / "data" / exp_name / dataset
+    for sub in (f"{fold}_{repeat}", f"{repeat}_{fold}"):
+        if (base / sub / "results.pkl").exists():
+            return True
+    return False
+
+
+def _configure_logging(verbose_ag: bool, log_file: Optional[Path]) -> None:
+    if verbose_ag:
+        return
+    os.environ.setdefault("TQDM_DISABLE", "1")
+    warnings.filterwarnings("ignore", category=FutureWarning)
+    try:
+        import pandas as pd  # type: ignore
+
+        pd.options.mode.chained_assignment = None
+        if hasattr(pd, "errors") and hasattr(pd.errors, "SettingWithCopyWarning"):
+            warnings.filterwarnings("ignore", category=pd.errors.SettingWithCopyWarning)
+    except Exception:
+        pass
+
+    for logger_name in (
+        "autogluon",
+        "autogluon.common",
+        "autogluon.core",
+        "autogluon.features",
+        "autogluon.tabular",
+        "tabarena",
+        "openml",
+        "huggingface_hub",
+    ):
+        logging.getLogger(logger_name).setLevel(logging.WARNING)
+
+    try:
+        from loguru import logger as loguru_logger  # type: ignore
+
+        loguru_logger.remove()
+        if log_file is not None:
+            loguru_logger.add(str(log_file), level="DEBUG")
+        else:
+            loguru_logger.add(sys.stderr, level="WARNING")
+    except Exception:
+        pass
+
+
+@contextlib.contextmanager
+def _quiet_scope(verbose_ag: bool, log_fh: Optional[TextIO], orig_stderr: TextIO) -> Iterator[None]:
+    if verbose_ag:
+        yield
+        return
+    if log_fh is not None:
+        with contextlib.redirect_stdout(log_fh), contextlib.redirect_stderr(log_fh):
+            yield
+        return
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            yield
+    except Exception:
+        captured = buf.getvalue()
+        if captured.strip():
+            orig_stderr.write(captured)
+            orig_stderr.flush()
+        raise
+
+
 def main() -> None:
     args = parse_args()
+    orig_stdout = sys.stdout
+    orig_stderr = sys.stderr
+
     out_dir = Path(args.output_dir).resolve() / args.suite
     results_dir = out_dir / "results"
     eval_dir = out_dir / "eval"
@@ -177,75 +310,214 @@ def main() -> None:
     eval_dir.mkdir(parents=True, exist_ok=True)
     ag_tmp_dir.mkdir(parents=True, exist_ok=True)
 
-    datasets = _resolve_datasets(args)
+    log_path: Optional[Path] = Path(args.log_file).resolve() if args.log_file.strip() else None
+    if log_path is not None:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
 
-    model_cfg = TabWeaveTabArenaModel.config_generator()
-    extra_model_kwargs = {"ag_args_fit": {"num_cpus": int(args.num_cpus)}} if args.num_cpus > 0 else {}
-    model_spec = (
-        (model_cfg, int(args.n_configs), extra_model_kwargs)
-        if extra_model_kwargs
-        else (model_cfg, int(args.n_configs))
-    )
+    _configure_logging(verbose_ag=bool(args.verbose_ag), log_file=log_path)
 
-    bundle_cls = (
-        BeyondArenaExperimentBundle if args.suite == "beyondarena" else TabArenaV0pt1ExperimentBundle
-    )
-    context_cls = BeyondArenaContext if args.suite == "beyondarena" else TabArenaContext
+    log_fh: Optional[TextIO] = open(log_path, "a", encoding="utf-8") if log_path is not None else None
+    try:
+        subset_arg = _parse_subset(args.subset)
+        datasets = _resolve_datasets(args)
 
-    experiments = bundle_cls(
-        models=[model_spec],
-        sequential_local_fold_fitting=bool(args.sequential_folds),
-        model_artifacts_base_path=str(ag_tmp_dir),
-    ).build_experiments()
-
-    context = context_cls(backend="native")
-    build_kwargs = {} if args.lite_all else {"dataset_names": datasets}
-
-    if args.materialize_only:
-        jobs = context.build_jobs(experiments[:1], subset="lite", **build_kwargs)
-        with context._cache_scope():
-            collection = context.task_metadata_collection.subset_to_jobs(jobs)
-            context._check_task_collection_structure(collection)
-            collection.materialize()
-        print(
-            f"[TabArena Materialize | suite={args.suite}] Materialized "
-            f"{len(collection.tasks)} task(s) cleanly."
+        model_cfg = TabWeaveTabArenaModel.config_generator()
+        extra_model_kwargs: dict[str, Any] = {}
+        if args.num_cpus > 0:
+            extra_model_kwargs["ag_args_fit"] = {"num_cpus": int(args.num_cpus)}
+        if args.tabweave_verbose > 0:
+            extra_model_kwargs["verbose"] = int(args.tabweave_verbose)
+        model_spec = (
+            (model_cfg, int(args.n_configs), extra_model_kwargs)
+            if extra_model_kwargs
+            else (model_cfg, int(args.n_configs))
         )
-        return
 
-    print(
-        f"[TabArena Quickstart | suite={args.suite}] Running {len(experiments)} TabWeave configs "
-        f"(1 default + {args.n_configs} HPO) across "
-        f"{'all Lite datasets' if args.lite_all else f'{len(datasets)} datasets: {datasets}'}"
-    )
+        bundle_cls = (
+            BeyondArenaExperimentBundle if args.suite == "beyondarena" else TabArenaV0pt1ExperimentBundle
+        )
+        context_cls = BeyondArenaContext if args.suite == "beyondarena" else TabArenaContext
 
-    raw_results = context.build_and_run_jobs(
-        experiments,
-        expname=str(results_dir),
-        subset="lite",
-        build_kwargs=build_kwargs,
-        new_result_prefix="[New] ",
-        debug_mode=True,
-    )
-    print(f"[TabArena Quickstart] Completed {len(raw_results)} task-config jobs.")
+        with _quiet_scope(bool(args.verbose_ag), log_fh, orig_stderr):
+            experiments = bundle_cls(
+                models=[model_spec],
+                sequential_local_fold_fitting=bool(args.sequential_folds),
+                model_artifacts_base_path=str(ag_tmp_dir),
+                verbosity=2 if args.verbose_ag else 0,
+                model_verbosity=4 if args.verbose_ag else 0,
+            ).build_experiments()
+            context = context_cls(backend="native")
+            build_kwargs = {} if args.all_datasets else {"dataset_names": datasets}
+            jobs = context.build_jobs(experiments, subset=subset_arg, **build_kwargs)
 
-    if args.skip_compare:
-        print("[TabArena Quickstart] --skip-compare set; exiting after caching job results.")
-        return
+        exp_order = {exp.name: idx for idx, exp in enumerate(experiments)}
+        jobs.sort(
+            key=lambda j: (
+                j.task.dataset,
+                j.task.repeat,
+                j.task.fold,
+                exp_order.get(j.experiment.name, 9999),
+            )
+        )
 
-    leaderboard, per_dataset_results = context.compare(
-        output_dir=str(eval_dir),
-        return_results=True,
-    )
-    leaderboard_website = context.leaderboard_to_website_format(leaderboard=leaderboard)
+        if args.materialize_only:
+            with _quiet_scope(bool(args.verbose_ag), log_fh, orig_stderr):
+                with context._cache_scope():
+                    collection = context.task_metadata_collection.subset_to_jobs(jobs[:1] if not jobs else jobs)
+                    context._check_task_collection_structure(collection)
+                    collection.materialize()
+            n_tasks = len(collection.tasks) if jobs else 0
+            print(
+                f"[TabArena Materialize | suite={args.suite} | subset={subset_arg}] "
+                f"Materialized {n_tasks} task(s) cleanly.",
+                file=orig_stdout,
+                flush=True,
+            )
+            return
 
-    leaderboard.to_csv(eval_dir / "leaderboard.csv", index=True)
-    leaderboard_website.to_csv(eval_dir / "leaderboard_website.csv", index=True)
-    per_dataset_results.to_csv(eval_dir / "per_dataset_results.csv", index=False)
+        if not jobs:
+            print(
+                f"[TabArena | suite={args.suite} | subset={subset_arg}] No matching jobs to run.",
+                file=orig_stdout,
+                flush=True,
+            )
+            return
 
-    print("\n=== Official TabArena Leaderboard (Website Format) ===")
-    print(leaderboard_website.to_string())
-    print(f"\nSaved artifacts to: {eval_dir}")
+        n_unique_ds = len({j.task.dataset for j in jobs})
+        print(
+            f"[TabArena | suite={args.suite} | subset={subset_arg}] "
+            f"{len(experiments)} configs (1 default + {args.n_configs} HPO) × "
+            f"{len(jobs) // max(1, len(experiments))} split(s) across {n_unique_ds} dataset(s) "
+            f"= {len(jobs)} jobs",
+            file=orig_stdout,
+            flush=True,
+        )
+
+        print(
+            f"[TabArena | suite={args.suite} | subset={subset_arg}] "
+            f"Materializing {n_unique_ds} dataset(s)...",
+            file=orig_stdout,
+            flush=True,
+        )
+        raw_results: list[dict[str, Any]] = []
+        split_results: dict[tuple[str, int, int], list[dict[str, Any]]] = defaultdict(list)
+
+        with _quiet_scope(bool(args.verbose_ag), log_fh, orig_stderr):
+            context._prepare_experiments(experiments, announce=False)
+            with context._cache_scope():
+                collection = context.task_metadata_collection.subset_to_jobs(jobs)
+                context._check_task_collection_structure(collection)
+                collection = collection.materialize()
+                runner = ExperimentBatchRunner(
+                    expname=str(results_dir),
+                    task_metadata=collection,
+                    debug_mode=True,
+                )
+
+                idx_width = len(str(len(jobs)))
+                for idx, job in enumerate(jobs, start=1):
+                    ds_full, fold, repeat = job.task.as_triple()
+                    ds_short = _short_dataset_name(ds_full)
+                    m_short = _short_method_name(job.experiment.name)
+                    was_cached = _job_cache_exists(results_dir, job.experiment.name, ds_full, repeat, fold)
+                    tag = "cached" if was_cached else "fit   "
+                    prefix = (
+                        f"[{idx:{idx_width}d}/{len(jobs)}] {ds_short:<30s} r{repeat}f{fold} | "
+                        f"{m_short:<13s} [{tag}]"
+                    )
+                    if args.tabweave_verbose > 0 and not was_cached:
+                        print(f"{prefix} START", file=orig_stdout, flush=True)
+                    else:
+                        print(f"{prefix} ... ", end="", file=orig_stdout, flush=True)
+
+                    t0 = time.perf_counter()
+                    res_list = runner.run_jobs([job])
+                    wall_s = time.perf_counter() - t0
+
+                    if not res_list:
+                        done_msg = f"SKIPPED/FAILED ({wall_s:5.1f}s)"
+                        if args.tabweave_verbose > 0 and not was_cached:
+                            print(f"  -> {prefix} | {done_msg}", file=orig_stdout, flush=True)
+                        else:
+                            print(done_msg, file=orig_stdout, flush=True)
+                        continue
+
+                    res = res_list[0]
+                    raw_results.append(res)
+                    split_key = (ds_full, repeat, fold)
+                    split_results[split_key].append(res)
+
+                    metric_name = str(res.get("metric", "?"))
+                    val_str = _fmt_metric(res.get("metric_error_val"))
+                    test_str = _fmt_metric(res.get("metric_error"))
+                    train_s = float(res.get("time_train_s", wall_s) or wall_s)
+                    done_msg = f"{metric_name:<8s} | val={val_str} | test={test_str} | {train_s:5.1f}s"
+                    if args.tabweave_verbose > 0 and not was_cached:
+                        print(f"  -> {prefix} | {done_msg}", file=orig_stdout, flush=True)
+                    else:
+                        print(done_msg, file=orig_stdout, flush=True)
+
+                    # Emit 1-line summary once the last job of this (dataset, repeat, fold) finishes
+                    is_last_in_split = (
+                        idx == len(jobs)
+                        or jobs[idx].task.as_triple() != (ds_full, fold, repeat)
+                    )
+                    if is_last_in_split and len(split_results[split_key]) > 1:
+                        s_res = split_results[split_key]
+                        def_item = next(
+                            (r for r in s_res if "_c1" in str(r.get("framework", ""))),
+                            s_res[0],
+                        )
+                        valid_val = [r for r in s_res if r.get("metric_error_val") is not None]
+                        best_val = (
+                            min(valid_val, key=lambda r: float(r["metric_error_val"]))
+                            if valid_val
+                            else s_res[0]
+                        )
+                        best_test = min(s_res, key=lambda r: float(r["metric_error"]))
+                        print(
+                            f"  -> {ds_short} r{repeat}f{fold} summary ({len(s_res)} cfgs): "
+                            f"default={_fmt_metric(def_item.get('metric_error'))} | "
+                            f"best_val={_short_method_name(str(best_val.get('framework', '?')))} "
+                            f"(val={_fmt_metric(best_val.get('metric_error_val'))}, "
+                            f"test={_fmt_metric(best_val.get('metric_error'))}) | "
+                            f"best_test={_fmt_metric(best_test.get('metric_error'))}",
+                            file=orig_stdout,
+                            flush=True,
+                        )
+
+        print(
+            f"[TabArena] Completed {len(raw_results)}/{len(jobs)} jobs cleanly.",
+            file=orig_stdout,
+            flush=True,
+        )
+
+        if args.skip_compare or not raw_results:
+            return
+
+        print(
+            "[TabArena] Comparing against official cached baselines & generating plots...",
+            file=orig_stdout,
+            flush=True,
+        )
+        with _quiet_scope(bool(args.verbose_ag), log_fh, orig_stderr):
+            context.register(raw_results, new_result_prefix="[New] ")
+            leaderboard, per_dataset_results = context.compare(
+                output_dir=str(eval_dir),
+                return_results=True,
+            )
+            leaderboard_website = context.leaderboard_to_website_format(leaderboard=leaderboard)
+
+        leaderboard.to_csv(eval_dir / "leaderboard.csv", index=True)
+        leaderboard_website.to_csv(eval_dir / "leaderboard_website.csv", index=True)
+        per_dataset_results.to_csv(eval_dir / "per_dataset_results.csv", index=False)
+
+        print("\n=== Official TabArena Leaderboard (Website Format) ===", file=orig_stdout)
+        print(leaderboard_website.to_string(), file=orig_stdout)
+        print(f"\nSaved artifacts to: {eval_dir}", file=orig_stdout, flush=True)
+    finally:
+        if log_fh is not None:
+            log_fh.close()
 
 
 if __name__ == "__main__":
