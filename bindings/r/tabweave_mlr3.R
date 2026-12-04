@@ -45,7 +45,7 @@ if (!exists("tabweave_train", mode = "function")) {
     verbose = paradox::p_int(lower = 0L, upper = 3L, default = 0L, tags = "train"),
     max_depth = paradox::p_int(lower = -1L, upper = 12L, default = -1L, tags = "train"),
     max_leaves = paradox::p_int(lower = -1L, upper = 256L, default = -1L, tags = "train"),
-    n_rounds = paradox::p_int(lower = -1L, upper = 2000L, default = -1L, tags = "train"),
+    n_rounds = paradox::p_int(lower = -1L, upper = 5000L, default = -1L, tags = "train"),
     tree_lr = paradox::p_dbl(lower = -1.0, upper = 1.0, default = -1.0, tags = "train"),
     lambda_level = paradox::p_dbl(lower = -1.0, upper = 1e4, default = -1.0, tags = "train"),
     subsample = paradox::p_dbl(lower = -1.0, upper = 1.0, default = -1.0, tags = "train"),
@@ -65,7 +65,7 @@ if (!exists("tabweave_train", mode = "function")) {
     nn_wd_mult = paradox::p_dbl(lower = -1.0, upper = 10.0, default = -1.0, tags = "train"),
     nn_dropout_mult = paradox::p_dbl(lower = -1.0, upper = 3.0, default = -1.0, tags = "train"),
     obv_depth = paradox::p_int(lower = -1L, upper = 8L, default = -1L, tags = "train"),
-    obv_rounds = paradox::p_int(lower = -1L, upper = 800L, default = -1L, tags = "train"),
+    obv_rounds = paradox::p_int(lower = -1L, upper = 4000L, default = -1L, tags = "train"),
     cat_cols = paradox::p_uty(default = NULL, tags = "train")
   )
   if (isTRUE(is_classif)) {
