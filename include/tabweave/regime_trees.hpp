@@ -860,7 +860,7 @@ private:
     std::vector<TreeFitScratch> tree_scratches(static_cast<size_t>(n_streams) * k_folds * out_dim);
 
     const int cooldown_cap = cfg.enable_cooldown
-                                 ? ((N >= 250000) ? 20 : std::min(60, std::max(20, cfg.n_rounds / 4)))
+                                 ? ((N >= 250000) ? 80 : std::min(200, std::max(30, cfg.n_rounds / 5)))
                                  : 0;
     const int total_max_rnd = cfg.n_rounds + cooldown_cap;
     for (int rnd = 0; rnd < total_max_rnd; ++rnd) {
