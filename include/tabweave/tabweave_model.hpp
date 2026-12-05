@@ -217,12 +217,15 @@ public:
     uncertainty_head.reset();
 
     const bool has_deadline = (std::isfinite(cfg.time_limit_sec) && cfg.time_limit_sec > 0.0);
+    const double eff_budget_sec = has_deadline
+                                      ? std::max(1e-6, cfg.time_limit_sec - std::min(0.05 * cfg.time_limit_sec, 12.0))
+                                      : 0.0;
     auto stage_deadline = [&](double frac) {
-      double clamped = std::clamp(frac, 1e-6, 0.95);
+      double clamped = std::clamp(frac, 1e-6, 1.0);
       return t_start + std::chrono::duration_cast<Clock::duration>(
-                           std::chrono::duration<double>(std::max(1e-6, clamped * cfg.time_limit_sec)));
+                           std::chrono::duration<double>(std::max(1e-6, clamped * eff_budget_sec)));
     };
-    const auto deadline = stage_deadline(0.95);
+    const auto deadline = stage_deadline(1.0);
     auto time_expired = [&]() -> bool { return has_deadline && (Clock::now() >= deadline); };
     const int eff_preset = std::clamp(cfg.preset, 0, 2);
 
@@ -338,8 +341,8 @@ public:
       leaf_cfg.n_rounds = 2000;
       leaf_cfg.max_depth = 9;
       leaf_cfg.max_leaves = 96;
-      leaf_cfg.learning_rate = 0.06;
-      leaf_cfg.slope_lr = 0.045;
+      leaf_cfg.learning_rate = 0.075;
+      leaf_cfg.slope_lr = 0.055;
       leaf_cfg.patience = 30;
       leaf_cfg.subsample = 0.78;
       leaf_cfg.lambda_level = 1.2;
@@ -398,8 +401,8 @@ public:
       leaf_cfg.n_rounds = (cfg.task == TaskType::Regression) ? 800 : 600;
       leaf_cfg.max_depth = (n_train < 400) ? 4 : ((cfg.task == TaskType::Regression) ? 6 : 5);
       leaf_cfg.max_leaves = (n_train < 400) ? 10 : ((cfg.task == TaskType::Regression) ? 22 : 16);
-      leaf_cfg.learning_rate = 0.06;
-      leaf_cfg.slope_lr = 0.045;
+      leaf_cfg.learning_rate = 0.075;
+      leaf_cfg.slope_lr = 0.055;
       leaf_cfg.patience = 20;
       leaf_cfg.subsample = 0.80;
       leaf_cfg.lambda_level = (n_train < 400) ? 2.8 : ((cfg.task == TaskType::Regression) ? 1.2 : 2.2);
@@ -438,7 +441,7 @@ public:
     }
     if (has_deadline) {
       leaf_cfg.has_deadline = true;
-      leaf_cfg.deadline = (cfg.stage >= AblationStage::Stage4_ResidualMLP) ? stage_deadline(0.45) : deadline;
+      leaf_cfg.deadline = (cfg.stage >= AblationStage::Stage4_ResidualMLP) ? stage_deadline(0.48) : deadline;
     }
 
     const double default_tree_lr = leaf_cfg.learning_rate;
@@ -711,9 +714,9 @@ public:
     }
     if (has_deadline) {
       t_cfg.has_deadline = true;
-      t_cfg.deadline = (cfg.stage == AblationStage::Stage5_FullBlend) ? stage_deadline(0.62) : stage_deadline(0.68);
+      t_cfg.deadline = (cfg.stage == AblationStage::Stage5_FullBlend) ? stage_deadline(0.66) : stage_deadline(0.68);
       dt_cfg.has_deadline = true;
-      dt_cfg.deadline = (cfg.stage == AblationStage::Stage5_FullBlend) ? stage_deadline(0.84) : deadline;
+      dt_cfg.deadline = (cfg.stage == AblationStage::Stage5_FullBlend) ? stage_deadline(0.91) : deadline;
     }
     if (cfg.direct_hidden_dim > 0) {
       dt_cfg.hidden_dim = std::clamp(cfg.direct_hidden_dim, 16, 512);
@@ -940,7 +943,7 @@ public:
         }
         if (has_deadline) {
           obv_cfg.has_deadline = true;
-          obv_cfg.deadline = stage_deadline(0.92);
+          obv_cfg.deadline = stage_deadline(0.97);
         }
         obv_cfg.lr_decay_floor = 1.0;
         obv_cfg.fold_perm_seed = cfg.seed + 701;
