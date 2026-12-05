@@ -217,8 +217,12 @@ public:
     uncertainty_head.reset();
 
     const bool has_deadline = (std::isfinite(cfg.time_limit_sec) && cfg.time_limit_sec > 0.0);
-    const auto deadline = t_start + std::chrono::duration_cast<Clock::duration>(
-                                        std::chrono::duration<double>(std::max(1e-6, 0.95 * cfg.time_limit_sec)));
+    auto stage_deadline = [&](double frac) {
+      double clamped = std::clamp(frac, 1e-6, 0.95);
+      return t_start + std::chrono::duration_cast<Clock::duration>(
+                           std::chrono::duration<double>(std::max(1e-6, clamped * cfg.time_limit_sec)));
+    };
+    const auto deadline = stage_deadline(0.95);
     auto time_expired = [&]() -> bool { return has_deadline && (Clock::now() >= deadline); };
     const int eff_preset = std::clamp(cfg.preset, 0, 2);
 
@@ -292,6 +296,11 @@ public:
       if (cfg.stage != AblationStage::Stage1_SmoothBase) {
         stopped_early_by_time_limit = true;
         use_consolidation = true;
+        if (cfg.verbose >= 1) {
+          math::log_line(cfg.log_fn,
+                         "    [TabWeave C++ %s] Global time limit (%.1fs) reached after Step 1 -> finalizing model\n",
+                         tname, cfg.time_limit_sec);
+        }
       }
       cons_w[0] = 1.0; cons_w[1] = 0.0; cons_w[2] = 0.0;
       cons_w[3] = 0.0; cons_w[4] = 0.0; cons_w[5] = 0.0;
@@ -429,7 +438,7 @@ public:
     }
     if (has_deadline) {
       leaf_cfg.has_deadline = true;
-      leaf_cfg.deadline = deadline;
+      leaf_cfg.deadline = (cfg.stage >= AblationStage::Stage4_ResidualMLP) ? stage_deadline(0.45) : deadline;
     }
 
     const double default_tree_lr = leaf_cfg.learning_rate;
@@ -510,7 +519,14 @@ public:
     }
     if (cfg.stage == AblationStage::Stage3_SlopeTrees || time_expired() || (cfg.surrogate_mode && n_train < 24)) {
       if (cfg.stage != AblationStage::Stage3_SlopeTrees) {
-        if (time_expired()) stopped_early_by_time_limit = true;
+        if (time_expired()) {
+          stopped_early_by_time_limit = true;
+          if (cfg.verbose >= 1) {
+            math::log_line(cfg.log_fn,
+                           "    [TabWeave C++ %s] Global time limit (%.1fs) reached after Step 2 -> finalizing model\n",
+                           tname, cfg.time_limit_sec);
+          }
+        }
         use_consolidation = true;
       }
       cons_w[0] = 1.0; cons_w[1] = 1.0; cons_w[2] = 0.0;
@@ -529,6 +545,14 @@ public:
                        active_threads, elapsed_s(t_start, Clock::now()), t_grid, t_anchor, t_for);
       }
       return;
+    }
+    if (has_deadline && Clock::now() >= leaf_cfg.deadline) {
+      stopped_early_by_time_limit = true;
+      if (cfg.verbose >= 1) {
+        math::log_line(cfg.log_fn,
+                       "    [TabWeave C++ %s] Step 2/%d reached stage time budget (%.1fs / %.1fs) -> proceeding to Step 3\n",
+                       tname, total_steps, elapsed_s(t_start, Clock::now()), cfg.time_limit_sec);
+      }
     }
 
     // Cross-fitted Step-2 temperature alignment before Step 3/4 so TS & raw classification gradients align
@@ -687,9 +711,9 @@ public:
     }
     if (has_deadline) {
       t_cfg.has_deadline = true;
-      t_cfg.deadline = deadline;
+      t_cfg.deadline = (cfg.stage == AblationStage::Stage5_FullBlend) ? stage_deadline(0.62) : stage_deadline(0.68);
       dt_cfg.has_deadline = true;
-      dt_cfg.deadline = deadline;
+      dt_cfg.deadline = (cfg.stage == AblationStage::Stage5_FullBlend) ? stage_deadline(0.84) : deadline;
     }
     if (cfg.direct_hidden_dim > 0) {
       dt_cfg.hidden_dim = std::clamp(cfg.direct_hidden_dim, 16, 512);
@@ -818,6 +842,11 @@ public:
       if (cfg.stage != AblationStage::Stage4_ResidualMLP) {
         stopped_early_by_time_limit = true;
         use_consolidation = true;
+        if (cfg.verbose >= 1) {
+          math::log_line(cfg.log_fn,
+                         "    [TabWeave C++ %s] Global time limit (%.1fs) reached after Step 3 -> finalizing model\n",
+                         tname, cfg.time_limit_sec);
+        }
       }
       cons_w[0] = 1.0; cons_w[1] = 1.0;
       cons_w[2] = trunk.active_model ? (1.0 - s3_dir_blend) : 0.0;
@@ -837,6 +866,14 @@ public:
                        active_threads, elapsed_s(t_start, Clock::now()), t_grid, t_anchor, t_for, t_trunk);
       }
       return;
+    }
+    if (has_deadline && Clock::now() >= dt_cfg.deadline) {
+      stopped_early_by_time_limit = true;
+      if (cfg.verbose >= 1) {
+        math::log_line(cfg.log_fn,
+                       "    [TabWeave C++ %s] Step 3/%d reached stage time budget (%.1fs / %.1fs) -> proceeding to Step 4\n",
+                       tname, total_steps, elapsed_s(t_start, Clock::now()), cfg.time_limit_sec);
+      }
     }
 
     // 4. Step 4: Parallel ObliviousTable + Latent RefineTrees + FinalBlend (F7 + F9)
@@ -901,12 +938,19 @@ public:
         if (cfg.obv_rounds > 0) {
           obv_cfg.n_rounds = std::clamp(cfg.obv_rounds, 10, 4000);
         }
+        if (has_deadline) {
+          obv_cfg.has_deadline = true;
+          obv_cfg.deadline = stage_deadline(0.92);
+        }
         obv_cfg.lr_decay_floor = 1.0;
         obv_cfg.fold_perm_seed = cfg.seed + 701;
         obv_cfg.lambda_level = (cfg.task == TaskType::Regression) ? 1.5 : ((n_train < 500) ? 4.0 : 2.5);
         w2a = wave1_obv.fit(grid_spec, train_grid, y_train, anchor.train_loo_eta,
                             nullptr, cfg.task, out_dim, obv_cfg, cfg.seed + 29, w_ptr);
         wave1_obv_rounds = w2a.best_rounds;
+        if (has_deadline && Clock::now() >= obv_cfg.deadline) {
+          stopped_early_by_time_limit = true;
+        }
       }
 
       if (time_expired()) {
@@ -987,9 +1031,16 @@ public:
         w2_cfg.lambda_level = (n_train < 500) ? 10.0 : 6.0;
         w2_cfg.lambda_slope = (n_train < 500) ? 24.0 : 16.0;
         w2_cfg.patience = (n_train >= 12000) ? 16 : 12;
+        if (has_deadline) {
+          w2_cfg.has_deadline = true;
+          w2_cfg.deadline = deadline;
+        }
         w2b = wave2_latent.fit(refine_grid_spec, refine_train_grid, y_train, eta_s3_combined,
                                psi_w2, cfg.task, out_dim, w2_cfg, cfg.seed + 37, w_ptr);
         wave2_rounds = w2b.best_rounds;
+        if (has_deadline && Clock::now() >= w2_cfg.deadline) {
+          stopped_early_by_time_limit = true;
+        }
       }
     }
 
