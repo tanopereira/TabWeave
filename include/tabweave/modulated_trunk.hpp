@@ -3995,9 +3995,19 @@ public:
       int n_act_so_far = 0;
       for (int f = 0; f < tr.k_folds; ++f) {
         if (st.cfg.has_deadline && f > 0 && std::chrono::steady_clock::now() >= st.cfg.deadline) break;
+        TrunkConfig fold_cfg = st.cfg;
+        if (fold_cfg.has_deadline) {
+          auto now = std::chrono::steady_clock::now();
+          int rem_folds = std::max(1, tr.k_folds - f);
+          if (st.cfg.deadline > now) {
+            fold_cfg.deadline = now + (st.cfg.deadline - now) / rem_folds;
+          } else {
+            fold_cfg.deadline = now;
+          }
+        }
         tr.fold_trunks[f].train_fold(bnd.X_st_rm, bnd.ple_m_rm, bnd.ple_f_rm, bnd.X_per_rm, bnd.cat_b_rm, st.C_ctx_rm,
                                      tr.ple_mean, tr.ple_mult, st.y_work, st.base_work,
-                                     st.tr_rows[f], st.va_rows[f], tr.task, st.cfg, st.eff_wd, st.huber_delta,
+                                     st.tr_rows[f], st.va_rows[f], tr.task, fold_cfg, st.eff_wd, st.huber_delta,
                                      st.out_lr_scale, st.seed + 1777 + f * 313, f, tr.y_std, par_slices,
                                      st.sample_weight, tr.n_cols, use_mtl);
         if (tr.fold_trunks[f].active) n_act_so_far++;
