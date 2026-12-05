@@ -199,6 +199,19 @@ class _TabWeaveLib:
         ]
         self.lib.tabweave_fit_weighted.restype = ctypes.c_int
 
+        self.lib.tabweave_fit_with_val.argtypes = [
+            ctypes.c_void_p,
+            c_double_p,
+            c_double_p,
+            c_double_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            c_double_p,
+            c_double_p,
+            ctypes.c_int,
+        ]
+        self.lib.tabweave_fit_with_val.restype = ctypes.c_int
+
         self.lib.tabweave_predict.argtypes = [
             ctypes.c_void_p,
             c_double_p,
@@ -743,7 +756,7 @@ class _BaseTabWeave(_SkBaseEstimator):
             raise TypeError(f"Expected {cls.__name__}, got {type(obj).__name__}")
         return obj
 
-    def _fit_core(self, X, y, num_classes: int, sample_weight=None) -> None:
+    def _fit_core(self, X, y, num_classes: int, sample_weight=None, X_val=None, y_val=None) -> None:
         self.close()
         x_ptr, n_rows, n_cols, _x_keep = self._prepare_X(X, fit=True)
         y_ptr, n_y, _y_keep = _to_double_vec(y)
@@ -755,6 +768,20 @@ class _BaseTabWeave(_SkBaseEstimator):
             w_ptr, n_w, _w_keep = _to_double_vec(sample_weight)
             if n_w != n_rows:
                 raise ValueError(f"sample_weight length ({n_w}) != X rows ({n_rows})")
+        xv_ptr = None
+        yv_ptr = None
+        n_val = 0
+        _xv_keep = None
+        _yv_keep = None
+        if X_val is not None and y_val is not None:
+            xv_ptr, n_val_x, n_cols_v, _xv_keep = self._prepare_X(X_val, fit=False)
+            yv_ptr, n_val_y, _yv_keep = _to_double_vec(y_val)
+            if n_cols_v == n_cols and n_val_x == n_val_y and n_val_x >= 16:
+                n_val = n_val_x
+            else:
+                xv_ptr = None
+                yv_ptr = None
+                n_val = 0
 
         handle = self._lib.tabweave_create(
             int(self.task_type),
@@ -812,7 +839,13 @@ class _BaseTabWeave(_SkBaseEstimator):
             if self.cat_col_indices_:
                 cc_arr = (ctypes.c_int * len(self.cat_col_indices_))(*self.cat_col_indices_)
                 self._lib.tabweave_set_categorical_cols(handle, cc_arr, len(self.cat_col_indices_))
-            if w_ptr is not None:
+            if n_val > 0 and xv_ptr is not None and yv_ptr is not None:
+                rc = self._lib.tabweave_fit_with_val(
+                    handle, x_ptr, y_ptr, w_ptr, n_rows, n_cols, xv_ptr, yv_ptr, n_val
+                )
+                if rc == -1 and w_ptr is not None:
+                    raise ValueError("Invalid sample_weight or validation inputs")
+            elif w_ptr is not None:
                 rc = self._lib.tabweave_fit_weighted(
                     handle, x_ptr, y_ptr, w_ptr, n_rows, n_cols
                 )
@@ -1072,8 +1105,8 @@ class TabWeaveRegressor(_SkRegressorMixin, _BaseTabWeave):
             categorical_features=categorical_features,
         )
 
-    def fit(self, X, y, sample_weight=None) -> "TabWeaveRegressor":
-        self._fit_core(X, y, num_classes=1, sample_weight=sample_weight)
+    def fit(self, X, y, sample_weight=None, X_val=None, y_val=None) -> "TabWeaveRegressor":
+        self._fit_core(X, y, num_classes=1, sample_weight=sample_weight, X_val=X_val, y_val=y_val)
         return self
 
     def predict(self, X):
@@ -1189,7 +1222,7 @@ class TabWeaveClassifier(_SkClassifierMixin, _BaseTabWeave):
             return [[1.0 - p, p] for p in raw]
         return raw
 
-    def fit(self, X, y, sample_weight=None) -> "TabWeaveClassifier":
+    def fit(self, X, y, sample_weight=None, X_val=None, y_val=None) -> "TabWeaveClassifier":
         if _HAS_NUMPY and (isinstance(y, np.ndarray) or hasattr(y, "to_numpy") or hasattr(y, "__array__")):
             arr = np.asarray(y)
             if arr.ndim == 2 and arr.shape[1] == 1:
@@ -1206,17 +1239,34 @@ class TabWeaveClassifier(_SkClassifierMixin, _BaseTabWeave):
         if len(uniq) < 2:
             raise ValueError("TabWeaveClassifier requires at least 2 distinct classes in y")
         self.classes_ = uniq
+        yv_encoded = None
+        xv_use = None
+        if X_val is not None and y_val is not None:
+            if _HAS_NUMPY and (isinstance(y_val, np.ndarray) or hasattr(y_val, "to_numpy") or hasattr(y_val, "__array__")):
+                av = np.asarray(y_val)
+                if av.ndim == 2 and av.shape[1] == 1:
+                    av = av[:, 0]
+                yv_list = av.tolist() if av.ndim == 1 else []
+            else:
+                yv_list = list(y_val)
+            cls_map_chk = {v: idx for idx, v in enumerate(uniq)}
+            if yv_list and all(v in cls_map_chk for v in yv_list):
+                xv_use = X_val
+                if len(uniq) == 2:
+                    yv_encoded = [1.0 if v == uniq[-1] else 0.0 for v in yv_list]
+                else:
+                    yv_encoded = [float(cls_map_chk[v]) for v in yv_list]
         if len(uniq) == 2:
             self.task_type = 1
             y_bin = [1.0 if v == uniq[-1] else 0.0 for v in y_list]
-            self._fit_core(X, y_bin, num_classes=1, sample_weight=sample_weight)
+            self._fit_core(X, y_bin, num_classes=1, sample_weight=sample_weight, X_val=xv_use, y_val=yv_encoded)
             if self.oof_predictions_ is not None:
                 self.oof_predictions_ = self._raw_to_proba(self.oof_predictions_)
         else:
             self.task_type = 2
             cls_map = {v: idx for idx, v in enumerate(uniq)}
             y_mc = [float(cls_map[v]) for v in y_list]
-            self._fit_core(X, y_mc, num_classes=len(uniq), sample_weight=sample_weight)
+            self._fit_core(X, y_mc, num_classes=len(uniq), sample_weight=sample_weight, X_val=xv_use, y_val=yv_encoded)
         return self
 
     def predict_proba(self, X):

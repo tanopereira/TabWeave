@@ -173,12 +173,24 @@ struct RegimeTree {
   }
 };
 
+struct ExternalValData {
+  const EncodedGrid* grid = nullptr;
+  const double* y_raw = nullptr;
+  int n = 0;
+  const Eigen::MatrixXd* base_eta_raw = nullptr;  // n x out_dim
+  const Eigen::MatrixXd* psi_mat = nullptr;       // n x q_dim (optional)
+  bool force_val_es = false;                      // true if upstream step already detected non-IID shift
+};
+
 struct ForestFitResult {
   Eigen::MatrixXd train_oob_eta;   // N x out_dim (true cross-fitted OOB prediction)
+  Eigen::MatrixXd val_eta;         // n_val x out_dim (populated when ext_val != nullptr)
   Eigen::MatrixXd train_u_oob;     // N x q_dim (OOB slope vectors)
   Eigen::VectorXd train_tree_std;  // N (inter-fold std of tree predictions)
   int best_rounds = 0;
   double best_oob_loss = 0.0;
+  double best_val_loss = 0.0;
+  bool non_iid_shift_detected = false;
 };
 
 class RegimeForest {
@@ -219,7 +231,8 @@ public:
                       const double* y_raw, const Eigen::MatrixXd& base_eta_raw,
                       const Eigen::MatrixXd* psi_mat, TaskType task_type,
                       int num_classes, const RegimeTreeConfig& config, int seed = 42,
-                      const double* sample_weight = nullptr) {
+                      const double* sample_weight = nullptr,
+                      const ExternalValData* ext_val = nullptr) {
     task = task_type;
     cfg = config;
     cfg.max_leaves = std::max(2, cfg.max_leaves);
@@ -351,24 +364,62 @@ public:
     Eigen::MatrixXd prior_work(N, out_dim);
     for (int c = 0; c < out_dim; ++c) prior_work.col(c).setConstant(prior_logits[c]);
 
+    const bool has_ext_val = (ext_val != nullptr && ext_val->grid != nullptr && ext_val->y_raw != nullptr &&
+                              ext_val->base_eta_raw != nullptr && ext_val->n >= 16);
+    const int n_val = has_ext_val ? ext_val->n : 0;
+    std::vector<double> y_val_work;
+    Eigen::MatrixXd val_base_work;
+    Eigen::MatrixXd val_prior_work;
+    if (has_ext_val) {
+      y_val_work.resize(n_val, 0.0);
+      val_base_work = *ext_val->base_eta_raw;
+      val_prior_work.resize(n_val, out_dim);
+      for (int c = 0; c < out_dim; ++c) val_prior_work.col(c).setConstant(prior_logits[c]);
+      if (task == TaskType::Regression) {
+        for (int i = 0; i < n_val; ++i) {
+          y_val_work[i] = (ext_val->y_raw[i] - y_mean) / y_std;
+          val_base_work(i, 0) = (val_base_work(i, 0) - y_mean) / y_std;
+        }
+      } else if (task == TaskType::Binary) {
+        for (int i = 0; i < n_val; ++i) y_val_work[i] = (ext_val->y_raw[i] > 0.5) ? 1.0 : 0.0;
+      } else {
+        for (int i = 0; i < n_val; ++i) {
+          y_val_work[i] = static_cast<double>(std::clamp(static_cast<int>(std::llround(ext_val->y_raw[i])), 0, out_dim - 1));
+        }
+      }
+      res.val_eta = *ext_val->base_eta_raw;
+    }
+
     if (!cfg.allow_dual_stream) {
       std::vector<const Eigen::MatrixXd*> bases = {&base_work};
+      std::vector<const Eigen::MatrixXd*> val_bases;
+      if (has_ext_val) val_bases = {&val_base_work};
       std::vector<int> seeds = {seed + (cfg.oblivious ? 733 : 313)};
       std::vector<std::vector<RegimeTree>*> tree_ptrs = {&trees_A};
       std::vector<const char*> stream_names = {"Residual"};
-      std::vector<StreamOut> outs = fit_streams(feature_grid, grid, y_work, bases, seeds, psi_mat, tree_ptrs, stream_names, sample_weight);
+      std::vector<StreamOut> outs = fit_streams(
+          feature_grid, grid, y_work, bases, seeds, psi_mat, tree_ptrs, stream_names, sample_weight,
+          has_ext_val ? ext_val : nullptr, has_ext_val ? &y_val_work : nullptr,
+          has_ext_val ? &val_bases : nullptr);
       StreamOut& out_A = outs[0];
       commit_knots(feature_grid, out_A.retained_knots, 1.0);
 
       res.best_rounds = out_A.best_rounds;
       res.best_oob_loss = out_A.best_oob_loss;
+      res.best_val_loss = out_A.best_val_loss;
+      res.non_iid_shift_detected = out_A.non_iid_shift_detected;
       res.train_u_oob = std::move(out_A.u_oob);
       res.train_tree_std = std::move(out_A.tree_std);
       if (task == TaskType::Regression) {
         res.train_oob_eta.resize(N, 1);
         for (int i = 0; i < N; ++i) res.train_oob_eta(i, 0) = out_A.oob_eta_work(i, 0) * y_std + y_mean;
+        if (has_ext_val) {
+          res.val_eta.resize(n_val, 1);
+          for (int i = 0; i < n_val; ++i) res.val_eta(i, 0) = out_A.val_eta_work(i, 0) * y_std + y_mean;
+        }
       } else {
         res.train_oob_eta = std::move(out_A.oob_eta_work);
+        if (has_ext_val) res.val_eta = std::move(out_A.val_eta_work);
       }
       return res;
     }
@@ -376,26 +427,57 @@ public:
     // Dual-Stream Lockstep: Residual trees on SmoothBase + Direct trees from target prior
     dual_stream_active = true;
     std::vector<const Eigen::MatrixXd*> bases = {&base_work, &prior_work};
+    std::vector<const Eigen::MatrixXd*> val_bases;
+    if (has_ext_val) val_bases = {&val_base_work, &val_prior_work};
     std::vector<int> seeds = {seed + (cfg.oblivious ? 733 : 313), seed + 1999};
     std::vector<std::vector<RegimeTree>*> tree_ptrs = {&trees_A, &trees_B};
     std::vector<const char*> stream_names = {"Residual", "Direct"};
-    std::vector<StreamOut> outs = fit_streams(feature_grid, grid, y_work, bases, seeds, psi_mat, tree_ptrs, stream_names, sample_weight);
+    std::vector<StreamOut> outs = fit_streams(
+        feature_grid, grid, y_work, bases, seeds, psi_mat, tree_ptrs, stream_names, sample_weight,
+        has_ext_val ? ext_val : nullptr, has_ext_val ? &y_val_work : nullptr,
+        has_ext_val ? &val_bases : nullptr);
     StreamOut& out_A = outs[0];
     StreamOut& out_B = outs[1];
+    const bool any_shift = has_ext_val && (out_A.non_iid_shift_detected || out_B.non_iid_shift_detected || ext_val->force_val_es);
 
     Eigen::MatrixXd delta_A = out_A.oob_eta_work - base_work;
     Eigen::MatrixXd delta_B = out_B.oob_eta_work - prior_work;
     Eigen::MatrixXd delta_base = base_work - prior_work;
 
-    // 5-fold CV blend selector over (w_base, w_A, w_B)
     Eigen::MatrixXd dual_oob_work;
-    resolve_dual_weights(N, y_work, prior_work, delta_base, delta_A, delta_B, &dual_oob_work, sample_weight);
+    Eigen::MatrixXd dual_val_work;
+    if (any_shift) {
+      Eigen::MatrixXd v_delta_A = out_A.val_eta_work - val_base_work;
+      Eigen::MatrixXd v_delta_B = out_B.val_eta_work - val_prior_work;
+      Eigen::MatrixXd v_delta_base = val_base_work - val_prior_work;
+      resolve_dual_weights(n_val, y_val_work, val_prior_work, v_delta_base, v_delta_A, v_delta_B, &dual_val_work, nullptr);
+      dual_oob_work = prior_work + w_base * delta_base + w_A * delta_A + w_B * delta_B;
+      if (task != TaskType::Multiclass && std::abs(w_bias) > 1e-12) {
+        dual_oob_work.array() += w_bias;
+      }
+    } else {
+      // 5-fold CV blend selector over (w_base, w_A, w_B)
+      resolve_dual_weights(N, y_work, prior_work, delta_base, delta_A, delta_B, &dual_oob_work, sample_weight);
+      if (has_ext_val) {
+        Eigen::MatrixXd v_delta_A = out_A.val_eta_work - val_base_work;
+        Eigen::MatrixXd v_delta_B = out_B.val_eta_work - val_prior_work;
+        Eigen::MatrixXd v_delta_base = val_base_work - val_prior_work;
+        dual_val_work = val_prior_work + w_base * v_delta_base + w_A * v_delta_A + w_B * v_delta_B;
+        if (task != TaskType::Multiclass && std::abs(w_bias) > 1e-12) {
+          dual_val_work.array() += w_bias;
+        }
+      }
+    }
 
     commit_knots(feature_grid, out_A.retained_knots, w_A);
     commit_knots(feature_grid, out_B.retained_knots, w_B);
 
     res.best_rounds = std::max(out_A.best_rounds, out_B.best_rounds);
     res.best_oob_loss = eval_oob_loss(N, dual_oob_work.data(), y_work.data(), nullptr, nullptr, nullptr, sample_weight);
+    res.non_iid_shift_detected = any_shift;
+    if (has_ext_val) {
+      res.best_val_loss = eval_oob_loss(n_val, dual_val_work.data(), y_val_work.data(), nullptr, nullptr, nullptr, nullptr);
+    }
     double sum_w = std::max(1e-6, w_A + w_B);
     res.train_u_oob = (w_A * out_A.u_oob + w_B * out_B.u_oob) / sum_w;
     res.train_tree_std = w_A * out_A.tree_std + w_B * out_B.tree_std;
@@ -403,8 +485,13 @@ public:
     if (task == TaskType::Regression) {
       res.train_oob_eta.resize(N, 1);
       for (int i = 0; i < N; ++i) res.train_oob_eta(i, 0) = dual_oob_work(i, 0) * y_std + y_mean;
+      if (has_ext_val) {
+        res.val_eta.resize(n_val, 1);
+        for (int i = 0; i < n_val; ++i) res.val_eta(i, 0) = dual_val_work(i, 0) * y_std + y_mean;
+      }
     } else {
       res.train_oob_eta = std::move(dual_oob_work);
+      if (has_ext_val) res.val_eta = std::move(dual_val_work);
     }
     return res;
   }
@@ -599,11 +686,14 @@ private:
 
   struct StreamOut {
     Eigen::MatrixXd oob_eta_work;
+    Eigen::MatrixXd val_eta_work;
     Eigen::MatrixXd u_oob;
     Eigen::VectorXd tree_std;
     std::vector<LocalKnot> retained_knots;
     int best_rounds = 0;
     double best_oob_loss = 0.0;
+    double best_val_loss = 0.0;
+    bool non_iid_shift_detected = false;
   };
 
   static void commit_knots(DualFeatureGrid& feature_grid, const std::vector<LocalKnot>& knots, double weight) {
@@ -762,10 +852,17 @@ private:
                                      const Eigen::MatrixXd* psi_mat,
                                      const std::vector<std::vector<RegimeTree>*>& out_trees_ptrs,
                                      const std::vector<const char*>& stream_names,
-                                     const double* sample_weight = nullptr) {
+                                     const double* sample_weight = nullptr,
+                                     const ExternalValData* ext_val = nullptr,
+                                     const std::vector<double>* y_val_work = nullptr,
+                                     const std::vector<const Eigen::MatrixXd*>* val_bases = nullptr) {
     const int n_streams = static_cast<int>(bases.size());
     const int N = grid.n_rows;
     const int D = grid.n_cols;
+    const bool has_ext_val = (ext_val != nullptr && ext_val->grid != nullptr &&
+                              y_val_work != nullptr && val_bases != nullptr &&
+                              static_cast<int>(val_bases->size()) == n_streams && ext_val->n >= 16);
+    const int n_val = has_ext_val ? ext_val->n : 0;
 
     uint64_t fold_seed = static_cast<uint64_t>(cfg.fold_perm_seed == 0 ? (seeds[0] + 409) : cfg.fold_perm_seed);
     std::vector<int> row_fold = math::make_stratified_folds(y_work.data(), task, N, k_folds, fold_seed);
@@ -779,7 +876,10 @@ private:
 
     std::vector<double> psi_rm;
     std::vector<double> psi_rm_B;
+    std::vector<double> val_psi_rm;
+    std::vector<double> val_psi_rm_B;
     const bool use_psi = (q_dim > 0 && psi_mat != nullptr);
+    const bool use_val_psi = (has_ext_val && use_psi && ext_val->psi_mat != nullptr && ext_val->psi_mat->rows() == n_val);
     if (use_psi) {
       psi_rm.resize(static_cast<size_t>(N) * static_cast<size_t>(q_dim));
 #ifdef _OPENMP
@@ -795,6 +895,22 @@ private:
           psi_rm_B[static_cast<size_t>(i) * q_dim] = 0.0;
         }
       }
+      if (use_val_psi) {
+        val_psi_rm.resize(static_cast<size_t>(n_val) * static_cast<size_t>(q_dim));
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (n_val >= 2048)
+#endif
+        for (int i = 0; i < n_val; ++i) {
+          double* dst = val_psi_rm.data() + static_cast<size_t>(i) * q_dim;
+          for (int m = 0; m < q_dim; ++m) dst[m] = (*ext_val->psi_mat)(i, m);
+        }
+        if (dual_stream_active && n_streams >= 2 && q_dim >= 2) {
+          val_psi_rm_B = val_psi_rm;
+          for (int i = 0; i < n_val; ++i) {
+            val_psi_rm_B[static_cast<size_t>(i) * q_dim] = 0.0;
+          }
+        }
+      }
     }
 
     int eff_max_depth = cfg.max_depth;
@@ -804,17 +920,23 @@ private:
                             : ((N < 600) ? 3 : ((N < 4000) ? 5 : ((N >= 100000) ? 20 : 6)));
 
     math::TSRefContext ts_ctx;
+    math::TSRefContext val_ts_ctx;
     if (cfg.use_ts_refinement && task != TaskType::Regression) {
       ts_ctx.init(task, N, out_dim, y_work.data(), 1.0, sample_weight);
+      if (has_ext_val) {
+        val_ts_ctx.init(task, n_val, out_dim, y_val_work->data(), 1.0, nullptr);
+      }
     }
 
     struct StreamState {
       bool active = true;
       bool in_cooldown = false;
+      bool use_ext_val_es = false;
       int cooldown_left = 0;
       double lr_scale = 1.0;
       std::vector<Eigen::MatrixXd> eta_fold;
       Eigen::MatrixXd oob_eta_work;
+      Eigen::MatrixXd val_eta_work;
       double best_loss = 0.0;
       double best_raw_loss = 0.0;
       double prev_ts_beta = 1.0;
@@ -823,7 +945,17 @@ private:
       size_t best_knot_count = 0;
       std::vector<LocalKnot> all_knots;
       Eigen::MatrixXd best_oob_work;
+      Eigen::MatrixXd best_val_work;
       int stale_rounds = 0;
+      // Independent external-val tracker (used to detect non-IID shift & promote val checkpoint)
+      double val_best_loss = 0.0;
+      double val_prev_ts_beta = 1.0;
+      int val_best_round = 0;
+      size_t val_best_tree_count = 0;
+      size_t val_best_knot_count = 0;
+      Eigen::MatrixXd val_best_oob_work;
+      Eigen::MatrixXd val_best_eta_work;
+      int val_stale_rounds = 0;
       std::vector<std::vector<int>> fold_col_cand;
       std::vector<std::vector<int>> fold_pool;
       std::vector<std::vector<int>> fold_sub_idx;
@@ -835,12 +967,23 @@ private:
     for (int s = 0; s < n_streams; ++s) {
       out_trees_ptrs[s]->clear();
       S[s].active = true;
+      S[s].use_ext_val_es = has_ext_val && ext_val->force_val_es;
       S[s].eta_fold.assign(k_folds, *bases[s]);
       S[s].oob_eta_work = *bases[s];
       S[s].prev_ts_beta = 1.0;
-      S[s].best_loss = eval_oob_loss(N, S[s].oob_eta_work.data(), y_work.data(),
-                                     &ts_ctx, &S[s].prev_ts_beta, &S[s].best_raw_loss, sample_weight);
+      double init_oob_loss = eval_oob_loss(N, S[s].oob_eta_work.data(), y_work.data(),
+                                           &ts_ctx, &S[s].prev_ts_beta, &S[s].best_raw_loss, sample_weight);
       S[s].best_oob_work = S[s].oob_eta_work;
+      if (has_ext_val) {
+        S[s].val_eta_work = *(*val_bases)[s];
+        S[s].best_val_work = S[s].val_eta_work;
+        S[s].val_prev_ts_beta = 1.0;
+        S[s].val_best_loss = eval_oob_loss(n_val, S[s].val_eta_work.data(), y_val_work->data(),
+                                           &val_ts_ctx, &S[s].val_prev_ts_beta, nullptr, nullptr);
+        S[s].val_best_oob_work = S[s].oob_eta_work;
+        S[s].val_best_eta_work = S[s].val_eta_work;
+      }
+      S[s].best_loss = S[s].use_ext_val_es ? S[s].val_best_loss : init_oob_loss;
       S[s].fold_col_cand.resize(k_folds);
       S[s].fold_pool = train_rows_fold;
       S[s].fold_sub_idx.resize(k_folds);
@@ -1125,6 +1268,38 @@ private:
         }
       }
 
+      if (has_ext_val) {
+        const double inv_kf = 1.0 / static_cast<double>(k_folds);
+        const int n_vchunks = std::max(1, (n_val + kPredChunk - 1) / kPredChunk);
+        const int n_vtasks = n_groups * n_vchunks;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 2) if (n_vtasks >= 2 && n_val >= 200)
+#endif
+        for (int pt = 0; pt < n_vtasks; ++pt) {
+          int gi = pt / n_vchunks;
+          int ch = pt % n_vchunks;
+          int i0 = ch * kPredChunk;
+          int i1 = std::min(n_val, i0 + kPredChunk);
+          const SCGroup& grp = sc_groups[gi];
+          int s = grp.s;
+          int c = grp.c;
+          double* val_c = S[s].val_eta_work.col(c).data();
+          const double* vpsi_s = use_val_psi ? ((s == 1 && !val_psi_rm_B.empty()) ? val_psi_rm_B.data() : val_psi_rm.data()) : nullptr;
+          for (int ji : grp.jis) {
+            const RegimeTree& tree = job_trees[ji];
+            if (vpsi_s) {
+              for (int i = i0; i < i1; ++i) {
+                val_c[i] += inv_kf * tree.predict_row(*ext_val->grid, i, vpsi_s + static_cast<size_t>(i) * q_dim, nullptr, q_dim);
+              }
+            } else {
+              for (int i = i0; i < i1; ++i) {
+                val_c[i] += inv_kf * tree.predict_row(*ext_val->grid, i, nullptr, nullptr, 0);
+              }
+            }
+          }
+        }
+      }
+
       for (int ji = 0; ji < n_jobs; ++ji) {
         int s = tree_jobs[ji].s;
         for (const auto& kn : job_knots[ji]) {
@@ -1135,36 +1310,95 @@ private:
 
       for (int s = 0; s < n_streams; ++s) {
         if (!S[s].active) continue;
+        const char* s_lbl = (s < static_cast<int>(stream_names.size())) ? stream_names[s] : "Residual";
+        int cur_rnd = rnd + 1;
+        bool is_single_refine = (n_streams == 1 && !dual_stream_active);
+        int eff_patience = (is_single_refine && S[s].best_round == 0)
+                               ? std::min(cfg.patience, 6)
+                               : cfg.patience;
+
         double raw_loss = 0.0;
         double oob_loss = eval_oob_loss(N, S[s].oob_eta_work.data(), y_work.data(),
                                         &ts_ctx, &S[s].prev_ts_beta, &raw_loss, sample_weight);
+        double val_loss = oob_loss;
+        if (has_ext_val) {
+          val_loss = eval_oob_loss(n_val, S[s].val_eta_work.data(), y_val_work->data(),
+                                   &val_ts_ctx, &S[s].val_prev_ts_beta, nullptr, nullptr);
+          double veps = std::max(1e-12, 1e-6 * std::abs(S[s].val_best_loss));
+          if (std::isfinite(val_loss) && (val_loss < S[s].val_best_loss - veps)) {
+            S[s].val_best_loss = val_loss;
+            S[s].val_best_round = static_cast<int>(out_trees_ptrs[s]->size()) / std::max(1, k_folds * out_dim);
+            S[s].val_best_tree_count = out_trees_ptrs[s]->size();
+            S[s].val_best_knot_count = S[s].all_knots.size();
+            S[s].val_best_oob_work = S[s].oob_eta_work;
+            S[s].val_best_eta_work = S[s].val_eta_work;
+            S[s].val_stale_rounds = 0;
+          } else {
+            S[s].val_stale_rounds++;
+          }
+          // Auto-detect non-IID group/temporal leakage when internal OOB diverges from external val
+          if (!S[s].use_ext_val_es && cur_rnd >= 15) {
+            double oob_d = to_raw_metric(oob_loss);
+            double val_d = to_raw_metric(val_loss);
+            double gap_thr = (task == TaskType::Regression) ? 1.15 : 1.18;
+            bool ratio_shift = (n_val >= 200) && std::isfinite(oob_d) && std::isfinite(val_d) &&
+                               (oob_d > 1e-9) && (val_d > gap_thr * oob_d) &&
+                               (S[s].val_stale_rounds >= std::max(4, eff_patience / 3) || val_d > 1.35 * oob_d);
+            bool degrade_shift = (n_val >= 64) && (cur_rnd >= 20) &&
+                                 (S[s].val_stale_rounds >= eff_patience) &&
+                                 (S[s].val_best_loss > 1e-12) &&
+                                 (val_loss > S[s].val_best_loss * 1.015);
+            if (ratio_shift || degrade_shift) {
+              S[s].use_ext_val_es = true;
+              S[s].best_loss = S[s].val_best_loss;
+              S[s].best_round = S[s].val_best_round;
+              S[s].best_tree_count = S[s].val_best_tree_count;
+              S[s].best_knot_count = S[s].val_best_knot_count;
+              S[s].best_oob_work = S[s].val_best_oob_work;
+              S[s].best_val_work = S[s].val_best_eta_work;
+              S[s].stale_rounds = S[s].val_stale_rounds;
+              if (cfg.verbose >= 1) {
+                math::log_line(cfg.log_fn,
+                               "      [%s | %s] Non-IID shift detected at rnd %d (OOB %s=%.4f vs ExtVal=%.4f) -> switching ES to ExtVal (best_rnd=%d)\n",
+                               cfg.log_label, s_lbl, cur_rnd, metric_lbl, oob_d, val_d, S[s].best_round);
+              }
+            }
+          }
+        }
+
+        double tracked_loss = S[s].use_ext_val_es ? val_loss : oob_loss;
         double eval_eps = std::max(1e-12, 1e-6 * std::abs(S[s].best_loss));
-        bool improved = std::isfinite(oob_loss) && (oob_loss < S[s].best_loss - eval_eps);
-        if (improved) {
+        bool improved = std::isfinite(tracked_loss) && (tracked_loss < S[s].best_loss - eval_eps);
+        if (S[s].use_ext_val_es) {
+          improved = (S[s].val_stale_rounds == 0);
+          S[s].best_loss = S[s].val_best_loss;
+          S[s].best_round = S[s].val_best_round;
+          S[s].best_tree_count = S[s].val_best_tree_count;
+          S[s].best_knot_count = S[s].val_best_knot_count;
+          S[s].best_oob_work = S[s].val_best_oob_work;
+          S[s].best_val_work = S[s].val_best_eta_work;
+          S[s].stale_rounds = S[s].val_stale_rounds;
+        } else if (improved) {
           S[s].best_loss = oob_loss;
           S[s].best_raw_loss = raw_loss;
           S[s].best_round = static_cast<int>(out_trees_ptrs[s]->size()) / std::max(1, k_folds * out_dim);
           S[s].best_tree_count = out_trees_ptrs[s]->size();
           S[s].best_knot_count = S[s].all_knots.size();
           S[s].best_oob_work = S[s].oob_eta_work;
+          if (has_ext_val) S[s].best_val_work = S[s].val_eta_work;
           S[s].stale_rounds = 0;
         } else {
           S[s].stale_rounds++;
         }
 
-        const char* s_lbl = (s < static_cast<int>(stream_names.size())) ? stream_names[s] : "Residual";
-        int cur_rnd = rnd + 1;
         int disp_max_rnd = S[s].in_cooldown ? total_max_rnd : cfg.n_rounds;
         bool log_now = (cfg.verbose >= 3 && (cur_rnd == 1 || cur_rnd % 10 == 0 || cur_rnd == disp_max_rnd));
         if (log_now) {
-          math::log_line(cfg.log_fn, "      [%s | %s] Round %3d/%d | OOB %s: %.4f (best: %.4f%s)\n",
-                         cfg.log_label, s_lbl, cur_rnd, disp_max_rnd, metric_lbl,
-                         to_raw_metric(oob_loss), to_raw_metric(S[s].best_loss), improved ? "*" : "");
+          math::log_line(cfg.log_fn, "      [%s | %s] Round %3d/%d | %s %s: %.4f (best: %.4f%s)\n",
+                         cfg.log_label, s_lbl, cur_rnd, disp_max_rnd,
+                         S[s].use_ext_val_es ? "ExtVal" : "OOB", metric_lbl,
+                         to_raw_metric(tracked_loss), to_raw_metric(S[s].best_loss), improved ? "*" : "");
         }
-        bool is_single_refine = (n_streams == 1 && !dual_stream_active);
-        int eff_patience = (is_single_refine && S[s].best_round == 0)
-                               ? std::min(cfg.patience, 6)
-                               : cfg.patience;
         if (!S[s].in_cooldown) {
           if (S[s].stale_rounds >= eff_patience || (rnd + 1 >= cfg.n_rounds)) {
             if (cfg.enable_cooldown && S[s].best_round > 0 && cooldown_cap > 0) {
@@ -1202,6 +1436,10 @@ private:
                 }
               }
               S[s].oob_eta_work = S[s].best_oob_work;
+              if (has_ext_val) {
+                S[s].val_eta_work = S[s].best_val_work;
+                S[s].val_stale_rounds = 0;
+              }
               out_trees_ptrs[s]->resize(S[s].best_tree_count);
               S[s].all_knots.resize(S[s].best_knot_count);
               S[s].in_cooldown = true;
@@ -1239,25 +1477,33 @@ private:
 
     if (n_streams == 1 && !dual_stream_active && S[0].best_round > 0) {
       double beta_init = 1.0, beta_cand = 1.0;
+      const bool gate_on_val = (has_ext_val && S[0].use_ext_val_es);
+      const int gN = gate_on_val ? n_val : N;
+      const double* g_y = gate_on_val ? y_val_work->data() : y_work.data();
+      const double* g_base = gate_on_val ? (*val_bases)[0]->data() : bases[0]->data();
+      const double* g_cand = gate_on_val ? S[0].best_val_work.data() : S[0].best_oob_work.data();
+      const double* g_sw = gate_on_val ? nullptr : sample_weight;
+      math::TSRefContext* g_ts = gate_on_val ? &val_ts_ctx : &ts_ctx;
       if (use_ts) {
-        math::compute_ts_refinement(task, N, out_dim, bases[0]->data(), y_work.data(), 1.0, &beta_init, &ts_ctx, nullptr, nullptr, sample_weight);
-        math::compute_ts_refinement(task, N, out_dim, S[0].best_oob_work.data(), y_work.data(), 1.0, &beta_cand, &ts_ctx, nullptr, nullptr, sample_weight);
+        math::compute_ts_refinement(task, gN, out_dim, g_base, g_y, 1.0, &beta_init, g_ts, nullptr, nullptr, g_sw);
+        math::compute_ts_refinement(task, gN, out_dim, g_cand, g_y, 1.0, &beta_cand, g_ts, nullptr, nullptr, g_sw);
       }
       math::PairedOOFResult pr = math::eval_paired_oof_improvement(
-          task, N, out_dim, bases[0]->data(), S[0].best_oob_work.data(), y_work.data(),
-          beta_init, beta_cand, sample_weight);
+          task, gN, out_dim, g_base, g_cand, g_y,
+          beta_init, beta_cand, g_sw);
       bool ok = std::isfinite(pr.cand_loss) && (pr.mean_d > 0.0) && (pr.t_stat > 1.28);
       if (!ok) {
         S[0].best_round = 0;
         S[0].best_tree_count = 0;
         S[0].best_knot_count = 0;
         S[0].prev_ts_beta = 1.0;
-        S[0].best_loss = eval_oob_loss(N, bases[0]->data(), y_work.data(), &ts_ctx, &S[0].prev_ts_beta, nullptr, sample_weight);
+        S[0].best_loss = eval_oob_loss(gN, g_base, g_y, g_ts, &S[0].prev_ts_beta, nullptr, g_sw);
         S[0].best_oob_work = *bases[0];
+        if (has_ext_val) S[0].best_val_work = *(*val_bases)[0];
         if (cfg.verbose >= 2) {
           math::log_line(cfg.log_fn,
-                         "      [%s | Residual] Rejected by paired-t OOF gate (mean_d=%.2e, t=%.2f <= 1.28; reset to round 0)\n",
-                         cfg.log_label, pr.mean_d, pr.t_stat);
+                         "      [%s | Residual] Rejected by paired-t %s gate (mean_d=%.2e, t=%.2f <= 1.28; reset to round 0)\n",
+                         cfg.log_label, gate_on_val ? "ExtVal" : "OOB", pr.mean_d, pr.t_stat);
         }
       }
     }
@@ -1272,7 +1518,10 @@ private:
       }
       outs[s].best_rounds = S[s].best_round;
       outs[s].best_oob_loss = S[s].best_loss;
+      outs[s].best_val_loss = has_ext_val ? S[s].val_best_loss : 0.0;
+      outs[s].non_iid_shift_detected = S[s].use_ext_val_es;
       outs[s].oob_eta_work = std::move(S[s].best_oob_work);
+      if (has_ext_val) outs[s].val_eta_work = std::move(S[s].best_val_work);
       outs[s].u_oob = Eigen::MatrixXd::Zero(N, std::max(1, q_dim));
       outs[s].retained_knots = std::move(S[s].all_knots);
       outs[s].tree_std = Eigen::VectorXd::Zero(N);

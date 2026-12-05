@@ -187,11 +187,19 @@ int tabweave_fit(tabweave_handle handle, const double* X_train_col_major, const 
 
 int tabweave_fit_weighted(tabweave_handle handle, const double* X_train_col_major, const double* y_train,
                           const double* sample_weight, int n_train, int d_cols) {
+  return tabweave_fit_with_val(handle, X_train_col_major, y_train, sample_weight, n_train, d_cols, nullptr, nullptr, 0);
+}
+
+int tabweave_fit_with_val(tabweave_handle handle, const double* X_train_col_major, const double* y_train,
+                          const double* sample_weight, int n_train, int d_cols,
+                          const double* X_val_col_major, const double* y_val, int n_val) {
   if (!handle || !X_train_col_major || !y_train || n_train <= 0 || d_cols <= 0) return -1;
+  if (n_val < 0 || (n_val > 0 && (!X_val_col_major || !y_val))) return -1;
   auto* w = static_cast<TabWeaveWrapper*>(handle);
   try {
     tabweave::TabWeaveModel tmp;
-    tmp.fit(X_train_col_major, y_train, n_train, d_cols, w->cfg, sample_weight);
+    tmp.fit(X_train_col_major, y_train, n_train, d_cols, w->cfg, sample_weight,
+            (n_val > 0) ? X_val_col_major : nullptr, (n_val > 0) ? y_val : nullptr, n_val);
     w->model = std::move(tmp);
     w->is_fitted = true;
     return 0;

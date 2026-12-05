@@ -631,7 +631,8 @@ tabweave_train <- function(X_train, y_train, X_val = NULL,
                            obv_depth = -1L, obv_rounds = -1L,
                            preset = "balanced", k_folds = -1L,
                            time_limit_sec = 0.0, surrogate_mode = FALSE,
-                           cat_cols = NULL, weights = NULL, serializable = TRUE) {
+                           cat_cols = NULL, weights = NULL, serializable = TRUE,
+                           y_val = NULL) {
   load_tabweave()
   task_id <- .tabweave_task_id(task)
   use_ts <- .tabweave_resolve_use_ts(metric, task_id, use_ts_refinement = use_ts_refinement)
@@ -692,12 +693,37 @@ tabweave_train <- function(X_train, y_train, X_val = NULL,
     if (isTRUE(surrogate_mode)) 1.0 else 0.0
   ))
 
+  y_va_num <- NULL
+  if (!is.null(X_va) && !is.null(y_val) && length(y_val) == nrow(X_va)) {
+    y_va_try <- tryCatch({
+      if (task_id == 0L) {
+        as.double(y_val)
+      } else if (task_id == 1L) {
+        if (!is.null(tgt$levels_target) && length(tgt$levels_target) == 2L && (is.factor(y_val) || is.character(y_val))) {
+          as.double(as.character(y_val) == tgt$levels_target[2L])
+        } else {
+          as.double(as.numeric(y_val) > 0.5)
+        }
+      } else {
+        if (!is.null(tgt$levels_target) && (is.factor(y_val) || is.character(y_val))) {
+          idx <- match(as.character(y_val), tgt$levels_target) - 1L
+          if (any(is.na(idx))) NULL else as.double(idx)
+        } else {
+          as.double(as.integer(y_val))
+        }
+      }
+    }, error = function(e) NULL)
+    if (!is.null(y_va_try) && length(y_va_try) == nrow(X_va) && all(is.finite(y_va_try))) {
+      y_va_num <- y_va_try
+    }
+  }
+
   cat_arg <- if (length(cat_cols_0) > 0L) as.integer(cat_cols_0) else NULL
   raw <- .tw_call("r_tabweave_train",
                   X_tr, tgt$y_num, X_va,
                   as.integer(task_id), as.integer(stage), as.integer(nc_use),
                   as.integer(n_threads), as.integer(seed), params_vec,
-                  as.integer(verbose_int), as.integer(use_ts), w_vec, cat_arg)
+                  as.integer(verbose_int), as.integer(use_ts), w_vec, cat_arg, y_va_num)
 
   imp <- as.numeric(raw$importances)
   if (!is.null(fnames) && length(fnames) == length(imp)) {
@@ -1032,7 +1058,8 @@ register_tabweave_evaluator <- function(name = "tabweave", stage = 5L,
         surrogate_mode = isTRUE(extra$surrogate_mode),
         cat_cols = extra$cat_cols,
         weights = w_val,
-        serializable = ser_flag
+        serializable = ser_flag,
+        y_val = extra$y_val
       )
       if (isFALSE(extra$compute_importances)) {
         fit$importances <- NULL

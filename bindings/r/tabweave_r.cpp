@@ -107,7 +107,7 @@ SEXP r_tabweave_train(SEXP s_x_train, SEXP s_y_train, SEXP s_x_val,
                       SEXP s_task, SEXP s_stage, SEXP s_num_classes,
                       SEXP s_n_threads, SEXP s_seed, SEXP s_params,
                       SEXP s_verbose, SEXP s_use_ts, SEXP s_weights,
-                      SEXP s_cat_cols) {
+                      SEXP s_cat_cols, SEXP s_y_val) {
   if (!isMatrix(s_x_train) || TYPEOF(s_x_train) != REALSXP) {
     error("X_train must be a numeric double matrix.");
   }
@@ -227,7 +227,20 @@ SEXP r_tabweave_train(SEXP s_x_train, SEXP s_y_train, SEXP s_x_val,
   tabweave_set_verbose(h, verbose_val, (verbose_val > 0) ? r_tabweave_log_cb : nullptr);
 
   const double* w_ptr = (s_w != R_NilValue) ? REAL(s_w) : nullptr;
-  int rc_fit = tabweave_fit_weighted(h, REAL(s_x_train), REAL(s_y), w_ptr, n_train, d_cols);
+  int rc_fit = 0;
+  if (s_x_val != R_NilValue && s_y_val != R_NilValue) {
+    SEXP s_yv = PROTECT(coerceVector(s_y_val, REALSXP));
+    int n_val = nrows(s_x_val);
+    if (LENGTH(s_yv) == n_val && n_val >= 16) {
+      rc_fit = tabweave_fit_with_val(h, REAL(s_x_train), REAL(s_y), w_ptr, n_train, d_cols,
+                                     REAL(s_x_val), REAL(s_yv), n_val);
+    } else {
+      rc_fit = tabweave_fit_weighted(h, REAL(s_x_train), REAL(s_y), w_ptr, n_train, d_cols);
+    }
+    UNPROTECT(1);
+  } else {
+    rc_fit = tabweave_fit_weighted(h, REAL(s_x_train), REAL(s_y), w_ptr, n_train, d_cols);
+  }
   if (rc_fit != 0) {
     UNPROTECT(3);
     error("tabweave_fit_weighted failed with error code %d.", rc_fit);

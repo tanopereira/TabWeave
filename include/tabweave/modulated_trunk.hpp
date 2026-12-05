@@ -142,6 +142,17 @@ struct TrunkFitResult {
   bool used_metal = false;
 };
 
+struct ExternalTrunkVal {
+  const EncodedGrid* grid = nullptr;
+  const double* y_raw = nullptr;
+  int n = 0;
+  const Eigen::MatrixXd* res_base_eta = nullptr;    // n x out_dim
+  const Eigen::MatrixXd* u_val = nullptr;           // n x q_dim
+  const Eigen::MatrixXd* tree_delta_val = nullptr;  // n x out_dim
+  const Eigen::VectorXd* tree_std_val = nullptr;    // n
+  const Eigen::MatrixXd* dir_base_eta = nullptr;    // n x out_dim
+};
+
 struct SubTrunk {
   static constexpr int kMaxPathways = 32;
   static constexpr int kPleEmb = 3;
@@ -3560,6 +3571,8 @@ public:
     Eigen::MatrixXd base_work;
     std::vector<std::vector<int>> tr_rows;
     std::vector<std::vector<int>> va_rows;
+    std::vector<int> es_va_rows;  // optional appended external-val row indices [N, N + n_ext)
+    std::vector<double> sample_weight_buf;
     const double* sample_weight = nullptr;
     double eff_wd = 0.0;
     double huber_delta = 3.0;
@@ -3780,6 +3793,127 @@ public:
     return st;
   }
 
+  void append_external_val(InputBundle& bundle, FitState& st,
+                           const EncodedGrid& val_grid, const double* y_val_raw,
+                           const Eigen::MatrixXd& val_base_eta,
+                           const Eigen::MatrixXd& u_val,
+                           const Eigen::MatrixXd& tree_delta_val,
+                           const Eigen::VectorXd& tree_std_val) const {
+    const int n_val = val_grid.n_rows;
+    if (n_val < 16 || y_val_raw == nullptr) return;
+    const int N = bundle.N;
+    const int n_ext = std::min(n_val, 32768);
+    std::vector<int> ext_idx(n_ext);
+    if (n_ext == n_val) {
+      std::iota(ext_idx.begin(), ext_idx.end(), 0);
+    } else {
+      for (int i = 0; i < n_ext; ++i) {
+        ext_idx[i] = static_cast<int>((static_cast<int64_t>(i) * n_val) / n_ext);
+      }
+    }
+
+    Eigen::MatrixXf X_st_v = build_static_inputs(val_grid, true, false);
+    RowMatXf X_st_v_rm = transpose_to_rowmajor(X_st_v);
+    X_st_v.resize(0, 0);
+
+    RowMatU8 ple_m_v;
+    RowMatXf ple_f_v;
+    build_ple_coords(val_grid, ple_m_v, ple_f_v);
+
+    const int n_per_v = static_cast<int>(per_cols.size());
+    RowMatXf X_per_v_rm(n_val, n_per_v);
+    if (n_per_v > 0) {
+      Eigen::MatrixXf X_per_v(n_val, n_per_v);
+      const bool has_qn = (static_cast<int>(qnorm_col_nbins.size()) == n_cols);
+      for (int u = 0; u < n_per_v; ++u) {
+        int j = per_cols[u];
+        float* dst = X_per_v.col(u).data();
+        if (has_qn && qnorm_col_nbins[j] > 0) {
+          for (int i = 0; i < n_val; ++i) dst[i] = eval_qnorm_col(val_grid, j, i);
+        } else {
+          const float* zc = val_grid.z_soft.col(j).data();
+          std::memcpy(dst, zc, static_cast<size_t>(n_val) * sizeof(float));
+        }
+      }
+      X_per_v_rm = transpose_to_rowmajor(X_per_v);
+    }
+
+    RowMatU8 cat_b_v = build_cat_bins(val_grid);
+
+    const int N_tot = N + n_ext;
+    auto append_rm_f = [&](RowMatXf& mat, const RowMatXf& vmat) {
+      int cols = static_cast<int>(mat.cols());
+      if (cols <= 0) {
+        mat.resize(N_tot, 0);
+        return;
+      }
+      RowMatXf merged(N_tot, cols);
+      merged.topRows(N) = mat;
+      for (int i = 0; i < n_ext; ++i) {
+        merged.row(N + i) = vmat.row(ext_idx[i]);
+      }
+      mat = std::move(merged);
+    };
+    append_rm_f(bundle.X_st_rm, X_st_v_rm);
+    append_rm_f(bundle.ple_f_rm, ple_f_v);
+    append_rm_f(bundle.X_per_rm, X_per_v_rm);
+    {
+      int cols = static_cast<int>(bundle.ple_m_rm.cols());
+      if (cols > 0) {
+        RowMatU8 merged(N_tot, cols);
+        merged.topRows(N) = bundle.ple_m_rm;
+        for (int i = 0; i < n_ext; ++i) merged.row(N + i) = ple_m_v.row(ext_idx[i]);
+        bundle.ple_m_rm = std::move(merged);
+      } else {
+        bundle.ple_m_rm.resize(N_tot, 0);
+      }
+    }
+    {
+      int cols = static_cast<int>(bundle.cat_b_rm.cols());
+      if (cols > 0) {
+        RowMatU8 merged(N_tot, cols);
+        merged.topRows(N) = bundle.cat_b_rm;
+        for (int i = 0; i < n_ext; ++i) merged.row(N + i) = cat_b_v.row(ext_idx[i]);
+        bundle.cat_b_rm = std::move(merged);
+      } else {
+        bundle.cat_b_rm.resize(N_tot, 0);
+      }
+    }
+
+    if (use_film_cfg) {
+      Eigen::MatrixXf C_ctx_v = build_context(u_val, tree_delta_val, tree_std_val, true);
+      RowMatXf C_ctx_v_rm = transpose_to_rowmajor(C_ctx_v);
+      append_rm_f(st.C_ctx_rm, C_ctx_v_rm);
+    }
+
+    st.y_work.resize(N_tot, 0.0);
+    Eigen::MatrixXd merged_base(N_tot, out_dim);
+    merged_base.topRows(N) = st.base_work;
+    if (task == TaskType::Regression) {
+      for (int i = 0; i < n_ext; ++i) {
+        int vi = ext_idx[i];
+        st.y_work[N + i] = (y_val_raw[vi] - y_mean) / y_std;
+        merged_base(N + i, 0) = (val_base_eta(vi, 0) - y_mean) / y_std;
+      }
+    } else {
+      for (int i = 0; i < n_ext; ++i) {
+        int vi = ext_idx[i];
+        st.y_work[N + i] = y_val_raw[vi];
+        for (int c = 0; c < out_dim; ++c) merged_base(N + i, c) = val_base_eta(vi, c);
+      }
+    }
+    st.base_work = std::move(merged_base);
+
+    if (st.sample_weight != nullptr) {
+      st.sample_weight_buf.resize(N_tot, 1.0);
+      std::memcpy(st.sample_weight_buf.data(), st.sample_weight, static_cast<size_t>(N) * sizeof(double));
+      st.sample_weight = st.sample_weight_buf.data();
+    }
+
+    st.es_va_rows.resize(n_ext);
+    for (int i = 0; i < n_ext; ++i) st.es_va_rows[i] = N + i;
+  }
+
   TrunkFitResult finalize_fit(const InputBundle& bundle, const FitState& st,
                               bool parallel_within_fold,
                               const Eigen::MatrixXd* psi0_anchor = nullptr) {
@@ -3823,29 +3957,61 @@ public:
     }
 
     const bool use_ts = (cfg.use_ts_refinement && task != TaskType::Regression);
-    Eigen::MatrixXd oob_eta_work = st.base_work + final_delta_oob;
+    Eigen::MatrixXd train_base_work = (st.base_work.rows() == N) ? st.base_work : st.base_work.topRows(N).eval();
+    Eigen::MatrixXd oob_eta_work = train_base_work + final_delta_oob;
     double beta_base = 1.0, beta_cand = 1.0;
-    double base_eval_oob = use_ts ? math::compute_ts_refinement(task, N, out_dim, st.base_work.data(), st.y_work.data(), 1.0, &beta_base, nullptr, nullptr, nullptr, st.sample_weight)
-                                  : math::compute_task_loss_from_eta(task, N, out_dim, st.base_work.data(), st.y_work.data(), st.sample_weight);
+    const bool gate_on_ext = !st.es_va_rows.empty();
+    double base_eval_oob = use_ts ? math::compute_ts_refinement(task, N, out_dim, train_base_work.data(), st.y_work.data(), 1.0, &beta_base, nullptr, nullptr, nullptr, st.sample_weight)
+                                  : math::compute_task_loss_from_eta(task, N, out_dim, train_base_work.data(), st.y_work.data(), st.sample_weight);
     double final_oob_loss = base_eval_oob;
     bool global_ok = false;
     if (n_active * 2 >= k_folds) {
-      final_oob_loss = use_ts ? math::compute_ts_refinement(task, N, out_dim, oob_eta_work.data(), st.y_work.data(), 1.0, &beta_cand, nullptr, nullptr, nullptr, st.sample_weight)
-                              : math::compute_task_loss_from_eta(task, N, out_dim, oob_eta_work.data(), st.y_work.data(), st.sample_weight);
-      math::PairedOOFResult pr = math::eval_paired_oof_improvement(
-          task, N, out_dim, st.base_work.data(), oob_eta_work.data(), st.y_work.data(), beta_base, beta_cand, st.sample_weight);
-      const double global_t_min = use_film_cfg
-                                      ? ((N < 1200) ? 2.15 : ((N < 4000) ? 1.55 : 1.28))
-                                      : 1.28;
-      global_ok = std::isfinite(final_oob_loss) && std::isfinite(pr.cand_loss) &&
-                  (pr.mean_d > 0.0) && (pr.t_stat > global_t_min);
+      if (gate_on_ext) {
+        const int n_ext = static_cast<int>(st.es_va_rows.size());
+        Eigen::MatrixXd ext_delta_avg = Eigen::MatrixXd::Zero(n_ext, out_dim);
+        for (int f = 0; f < k_folds; ++f) {
+          if (!fold_trunks[f].active) continue;
+          Eigen::MatrixXd fd(n_ext, out_dim);
+          fold_trunks[f].eval_rows(bundle.X_st_rm, bundle.ple_m_rm, bundle.ple_f_rm, bundle.X_per_rm, bundle.cat_b_rm,
+                                   st.C_ctx_rm, ple_mean, ple_mult, st.es_va_rows, fd,
+                                   nullptr, nullptr, nullptr, nullptr, nullptr);
+          ext_delta_avg.noalias() += fd;
+        }
+        ext_delta_avg *= (1.0 / static_cast<double>(n_active));
+        Eigen::MatrixXd ext_base = st.base_work.bottomRows(n_ext).eval();
+        Eigen::MatrixXd ext_cand = ext_base + ext_delta_avg;
+        const double* ext_y = st.y_work.data() + N;
+        double eb_base = 1.0, eb_cand = 1.0;
+        double ext_base_loss = use_ts ? math::compute_ts_refinement(task, n_ext, out_dim, ext_base.data(), ext_y, 1.0, &eb_base, nullptr, nullptr, nullptr, nullptr)
+                                      : math::compute_task_loss_from_eta(task, n_ext, out_dim, ext_base.data(), ext_y, nullptr);
+        final_oob_loss = use_ts ? math::compute_ts_refinement(task, n_ext, out_dim, ext_cand.data(), ext_y, 1.0, &eb_cand, nullptr, nullptr, nullptr, nullptr)
+                                : math::compute_task_loss_from_eta(task, n_ext, out_dim, ext_cand.data(), ext_y, nullptr);
+        (void)ext_base_loss;
+        math::PairedOOFResult pr = math::eval_paired_oof_improvement(
+            task, n_ext, out_dim, ext_base.data(), ext_cand.data(), ext_y, eb_base, eb_cand, nullptr);
+        const double global_t_min = use_film_cfg
+                                        ? ((n_ext < 1200) ? 2.15 : ((n_ext < 4000) ? 1.55 : 1.28))
+                                        : 1.28;
+        global_ok = std::isfinite(final_oob_loss) && std::isfinite(pr.cand_loss) &&
+                    (pr.mean_d > 0.0) && (pr.t_stat > global_t_min);
+      } else {
+        final_oob_loss = use_ts ? math::compute_ts_refinement(task, N, out_dim, oob_eta_work.data(), st.y_work.data(), 1.0, &beta_cand, nullptr, nullptr, nullptr, st.sample_weight)
+                                : math::compute_task_loss_from_eta(task, N, out_dim, oob_eta_work.data(), st.y_work.data(), st.sample_weight);
+        math::PairedOOFResult pr = math::eval_paired_oof_improvement(
+            task, N, out_dim, train_base_work.data(), oob_eta_work.data(), st.y_work.data(), beta_base, beta_cand, st.sample_weight);
+        const double global_t_min = use_film_cfg
+                                        ? ((N < 1200) ? 2.15 : ((N < 4000) ? 1.55 : 1.28))
+                                        : 1.28;
+        global_ok = std::isfinite(final_oob_loss) && std::isfinite(pr.cand_loss) &&
+                    (pr.mean_d > 0.0) && (pr.t_stat > global_t_min);
+      }
     }
 
     if (!global_ok) {
       n_active = 0;
       final_delta_oob.setZero();
       final_sigma_nn.setZero();
-      oob_eta_work = st.base_work;
+      oob_eta_work = train_base_work;
       final_oob_loss = base_eval_oob;
       for (int f = 0; f < k_folds; ++f) {
         fold_trunks[f].active = false;
@@ -3944,7 +4110,8 @@ public:
                        const SpectralAnchor& anchor, const double* y_raw,
                        TaskType task_type, int num_classes,
                        const Eigen::MatrixXd* psi0_anchor = nullptr,
-                       const double* sample_weight = nullptr) {
+                       const double* sample_weight = nullptr,
+                       const ExternalTrunkVal* ext_val = nullptr) {
     const int N = grid.n_rows;
     if (N < 10 || grid.n_cols <= 0) {
       res_trunk.reset_inactive(N, task_type, num_classes, res_cfg);
@@ -3965,6 +4132,13 @@ public:
     InputBundle bundle_res = InputBundle::build(feature_grid, grid, anchor, res_cfg, false);
     FitState st_res = res_trunk.prepare_fit(bundle_res, y_raw, res_base_oob, u_oob, tree_delta_oob,
                                             tree_std, task_type, num_classes, res_cfg, res_seed, sample_weight);
+    const bool has_ext_val = (ext_val != nullptr && ext_val->grid != nullptr && ext_val->y_raw != nullptr && ext_val->n >= 16);
+    if (has_ext_val && ext_val->res_base_eta != nullptr && ext_val->u_val != nullptr &&
+        ext_val->tree_delta_val != nullptr && ext_val->tree_std_val != nullptr) {
+      res_trunk.append_external_val(bundle_res, st_res, *ext_val->grid, ext_val->y_raw,
+                                    *ext_val->res_base_eta, *ext_val->u_val,
+                                    *ext_val->tree_delta_val, *ext_val->tree_std_val);
+    }
     const bool has_dir = (dir_trunk != nullptr && dir_cfg != nullptr && dir_base_oob != nullptr && out_dir != nullptr);
     InputBundle bundle_dir;
     FitState st_dir;
@@ -3974,6 +4148,10 @@ public:
       Eigen::VectorXd empty_v;
       st_dir = dir_trunk->prepare_fit(bundle_dir, y_raw, *dir_base_oob, empty_m, empty_m,
                                       empty_v, task_type, num_classes, *dir_cfg, dir_seed, sample_weight);
+      if (has_ext_val && ext_val->dir_base_eta != nullptr) {
+        dir_trunk->append_external_val(bundle_dir, st_dir, *ext_val->grid, ext_val->y_raw,
+                                       *ext_val->dir_base_eta, empty_m, empty_m, empty_v);
+      }
     }
 
     const bool parallel_within_fold = (N >= 100000);
@@ -4005,9 +4183,10 @@ public:
             fold_cfg.deadline = now;
           }
         }
+        const auto& va_use = st.es_va_rows.empty() ? st.va_rows[f] : st.es_va_rows;
         tr.fold_trunks[f].train_fold(bnd.X_st_rm, bnd.ple_m_rm, bnd.ple_f_rm, bnd.X_per_rm, bnd.cat_b_rm, st.C_ctx_rm,
                                      tr.ple_mean, tr.ple_mult, st.y_work, st.base_work,
-                                     st.tr_rows[f], st.va_rows[f], tr.task, fold_cfg, st.eff_wd, st.huber_delta,
+                                     st.tr_rows[f], va_use, tr.task, fold_cfg, st.eff_wd, st.huber_delta,
                                      st.out_lr_scale, st.seed + 1777 + f * 313, f, tr.y_std, par_slices,
                                      st.sample_weight, tr.n_cols, use_mtl);
         if (tr.fold_trunks[f].active) n_act_so_far++;
@@ -4062,9 +4241,10 @@ public:
           const FitState* st = tasks[ti].st;
           int f = tasks[ti].f;
           if (st->cfg.has_deadline && f > 0 && std::chrono::steady_clock::now() >= st->cfg.deadline) continue;
+          const auto& va_use = st->es_va_rows.empty() ? st->va_rows[f] : st->es_va_rows;
           tr->fold_trunks[f].train_fold(bnd->X_st_rm, bnd->ple_m_rm, bnd->ple_f_rm, bnd->X_per_rm, bnd->cat_b_rm, st->C_ctx_rm,
                                         tr->ple_mean, tr->ple_mult, st->y_work, st->base_work,
-                                        st->tr_rows[f], st->va_rows[f], tr->task, st->cfg, st->eff_wd, st->huber_delta,
+                                        st->tr_rows[f], va_use, tr->task, st->cfg, st->eff_wd, st->huber_delta,
                                         st->out_lr_scale, st->seed + 1777 + f * 313, f, tr->y_std, false,
                                         st->sample_weight, tr->n_cols, false);
         }

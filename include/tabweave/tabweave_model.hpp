@@ -126,7 +126,9 @@ public:
   static inline TabWeaveModel deserialize(const uint8_t* data, size_t len);
 
   void fit(const double* X_train_col_major, const double* y_train, int n_train, int d_cols,
-           const ModelConfig& model_cfg, const double* sample_weight = nullptr) {
+           const ModelConfig& model_cfg, const double* sample_weight = nullptr,
+           const double* X_val_col_major = nullptr, const double* y_val = nullptr,
+           int n_val = 0) {
     using Clock = std::chrono::steady_clock;
     auto t_start = Clock::now();
     auto elapsed_s = [](Clock::time_point a, Clock::time_point b) -> double {
@@ -217,9 +219,11 @@ public:
     uncertainty_head.reset();
 
     const bool has_deadline = (std::isfinite(cfg.time_limit_sec) && cfg.time_limit_sec > 0.0);
+    const double final_reserve_sec = has_deadline ? std::min(0.03 * cfg.time_limit_sec, 8.0) : 0.0;
     const double eff_budget_sec = has_deadline
-                                      ? std::max(1e-6, cfg.time_limit_sec - std::min(0.05 * cfg.time_limit_sec, 12.0))
+                                      ? std::max(1e-6, cfg.time_limit_sec - final_reserve_sec)
                                       : 0.0;
+    const double refine_reserve_frac = (eff_budget_sec > 1e-6) ? std::min(0.03, 18.0 / eff_budget_sec) : 0.03;
     auto stage_deadline = [&](double frac) {
       double clamped = std::clamp(frac, 1e-6, 1.0);
       return t_start + std::chrono::duration_cast<Clock::duration>(
@@ -228,6 +232,32 @@ public:
     const auto deadline = stage_deadline(1.0);
     auto time_expired = [&]() -> bool { return has_deadline && (Clock::now() >= deadline); };
     const int eff_preset = std::clamp(cfg.preset, 0, 2);
+
+    bool has_ext_val = (X_val_col_major != nullptr && y_val != nullptr && n_val >= 16);
+    std::vector<double> y_val_clean;
+    if (has_ext_val) {
+      y_val_clean.resize(n_val, 0.0);
+      for (int i = 0; i < n_val; ++i) {
+        double yv = y_val[i];
+        if (!std::isfinite(yv)) {
+          has_ext_val = false;
+          break;
+        }
+        if (cfg.task == TaskType::Binary) {
+          y_val_clean[i] = (yv > 0.5) ? 1.0 : 0.0;
+        } else if (cfg.task == TaskType::Multiclass) {
+          double yr = std::round(yv);
+          if (yr < -0.5 || yr > static_cast<double>(out_dim) - 0.5) {
+            has_ext_val = false;
+            break;
+          }
+          y_val_clean[i] = static_cast<double>(std::clamp(static_cast<int>(yr), 0, out_dim - 1));
+        } else {
+          y_val_clean[i] = yv;
+        }
+      }
+      if (has_ext_val) y_val = y_val_clean.data();
+    }
 
     math::OmpThreadsGuard omp_guard(cfg.n_threads);
     int active_threads = 1;
@@ -263,6 +293,10 @@ public:
     grid_spec.fit(X_train_col_major, n_train, d_cols, 254, 0,
                   cfg.cat_cols.empty() ? nullptr : &cfg.cat_cols);
     EncodedGrid train_grid = grid_spec.encode(X_train_col_major, n_train, d_cols);
+    EncodedGrid val_grid;
+    if (has_ext_val) {
+      val_grid = grid_spec.encode(X_val_col_major, n_val, d_cols, false);
+    }
     auto t_g1 = Clock::now();
     double t_grid = elapsed_s(t_g0, t_g1);
 
@@ -272,6 +306,12 @@ public:
                               : 1.0;
     const bool force_kern_surr = cfg.surrogate_mode && (cfg.task == TaskType::Regression);
     anchor.fit(grid_spec, train_grid, y_train, cfg.task, out_dim, cfg.seed, use_ts, w_ptr, nys_bw, force_kern_surr);
+    Eigen::MatrixXd val_base_eta;
+    Eigen::MatrixXd val_psi;
+    if (has_ext_val) {
+      val_base_eta = anchor.predict_eta(val_grid);
+      val_psi = anchor.extract_latent(val_grid, val_base_eta);
+    }
     auto finalize_uncertainty_head = [&](const EncodedGrid& tgrid, const Eigen::MatrixXd& oob_eta,
                                          const Eigen::VectorXd* t_std, const Eigen::VectorXd* n_std) {
       uncertainty_head.fit(grid_spec, tgrid, anchor, y_train, oob_eta, t_std, n_std,
@@ -476,8 +516,18 @@ public:
       leaf_cfg.compute_tree_std = false;
       leaf_cfg.log_label = "PlainTrees";
       auto t_f0 = Clock::now();
+      ExternalValData p_ext_val;
+      if (has_ext_val) {
+        p_ext_val.grid = &val_grid;
+        p_ext_val.y_raw = y_val;
+        p_ext_val.n = n_val;
+        p_ext_val.base_eta_raw = &val_base_eta;
+        p_ext_val.psi_mat = nullptr;
+        p_ext_val.force_val_es = false;
+      }
       ForestFitResult w1 = wave1_leaf.fit(grid_spec, train_grid, y_train, anchor.train_loo_eta,
-                                          nullptr, cfg.task, out_dim, leaf_cfg, cfg.seed + 11, w_ptr);
+                                          nullptr, cfg.task, out_dim, leaf_cfg, cfg.seed + 11, w_ptr,
+                                          has_ext_val ? &p_ext_val : nullptr);
       wave1_leaf_rounds = w1.best_rounds;
       double t_for = elapsed_s(t_f0, Clock::now());
       if (cfg.verbose >= 1) {
@@ -490,7 +540,11 @@ public:
       cons_w[0] = 1.0; cons_w[1] = 1.0; cons_w[2] = 0.0;
       cons_w[3] = 0.0; cons_w[4] = 0.0; cons_w[5] = 0.0;
       finalize_uncertainty_head(train_grid, w1.train_oob_eta, nullptr, nullptr);
-      calibrate_temperature(n_train, y_train, w1.train_oob_eta, tname, w_ptr);
+      if (has_ext_val && w1.non_iid_shift_detected) {
+        calibrate_temperature(n_val, y_val, w1.val_eta, tname, nullptr, true);
+      } else {
+        calibrate_temperature(n_train, y_train, w1.train_oob_eta, tname, w_ptr);
+      }
       record_oof_preds(w1.train_oob_eta);
       anchor.clear_train_cache();
       is_fitted = true;
@@ -508,17 +562,36 @@ public:
     leaf_cfg.compute_u_oob = (cfg.stage != AblationStage::Stage3_SlopeTrees);
     leaf_cfg.compute_tree_std = (cfg.stage != AblationStage::Stage3_SlopeTrees) || cfg.surrogate_mode;
     auto t_f0 = Clock::now();
+    ExternalValData s2_ext_val;
+    if (has_ext_val) {
+      s2_ext_val.grid = &val_grid;
+      s2_ext_val.y_raw = y_val;
+      s2_ext_val.n = n_val;
+      s2_ext_val.base_eta_raw = &val_base_eta;
+      s2_ext_val.psi_mat = leaf_cfg.enable_regime_gain ? &val_psi : nullptr;
+      s2_ext_val.force_val_es = false;
+    }
     ForestFitResult w1 = wave1_leaf.fit(grid_spec, train_grid, y_train, anchor.train_loo_eta,
                                         leaf_cfg.enable_regime_gain ? &anchor.train_psi : nullptr,
-                                        cfg.task, out_dim, leaf_cfg, cfg.seed + 11, w_ptr);
+                                        cfg.task, out_dim, leaf_cfg, cfg.seed + 11, w_ptr,
+                                        has_ext_val ? &s2_ext_val : nullptr);
+    const bool non_iid_shift = has_ext_val && w1.non_iid_shift_detected;
     wave1_leaf_rounds = w1.best_rounds;
     double t_for = elapsed_s(t_f0, Clock::now());
     if (cfg.verbose >= 1) {
-      double s3_m = math::compute_eval_metric(cfg.task, n_train, out_dim, w1.train_oob_eta.data(), y_train, use_ts, w_ptr);
-      math::log_line(cfg.log_fn,
-                     "    [TabWeave C++ %s] Step 2/%d (SlopeTrees) | rounds=%d | blend=[base=%.2f, res=%.2f, dir=%.2f] | OOB %s: %.4f (%.3fs)\n",
-                     tname, total_steps, w1.best_rounds, wave1_leaf.w_base, wave1_leaf.w_A, wave1_leaf.w_B,
-                     mname, s3_m, t_for);
+      if (non_iid_shift) {
+        double s3_v = math::compute_eval_metric(cfg.task, n_val, out_dim, w1.val_eta.data(), y_val, use_ts, nullptr);
+        math::log_line(cfg.log_fn,
+                       "    [TabWeave C++ %s] Step 2/%d (SlopeTrees [ExtVal]) | rounds=%d | blend=[base=%.2f, res=%.2f, dir=%.2f] | ExtVal %s: %.4f (%.3fs)\n",
+                       tname, total_steps, w1.best_rounds, wave1_leaf.w_base, wave1_leaf.w_A, wave1_leaf.w_B,
+                       mname, s3_v, t_for);
+      } else {
+        double s3_m = math::compute_eval_metric(cfg.task, n_train, out_dim, w1.train_oob_eta.data(), y_train, use_ts, w_ptr);
+        math::log_line(cfg.log_fn,
+                       "    [TabWeave C++ %s] Step 2/%d (SlopeTrees) | rounds=%d | blend=[base=%.2f, res=%.2f, dir=%.2f] | OOB %s: %.4f (%.3fs)\n",
+                       tname, total_steps, w1.best_rounds, wave1_leaf.w_base, wave1_leaf.w_A, wave1_leaf.w_B,
+                       mname, s3_m, t_for);
+      }
     }
     if (cfg.stage == AblationStage::Stage3_SlopeTrees || time_expired() || (cfg.surrogate_mode && n_train < 24)) {
       if (cfg.stage != AblationStage::Stage3_SlopeTrees) {
@@ -538,7 +611,11 @@ public:
       direct_trunk.active_model = false;
       finalize_uncertainty_head(train_grid, w1.train_oob_eta,
                                 (w1.train_tree_std.size() == n_train) ? &w1.train_tree_std : nullptr, nullptr);
-      calibrate_temperature(n_train, y_train, w1.train_oob_eta, tname, w_ptr);
+      if (non_iid_shift) {
+        calibrate_temperature(n_val, y_val, w1.val_eta, tname, nullptr, true);
+      } else {
+        calibrate_temperature(n_train, y_train, w1.train_oob_eta, tname, w_ptr);
+      }
       record_oof_preds(w1.train_oob_eta);
       anchor.clear_train_cache();
       is_fitted = true;
@@ -559,7 +636,17 @@ public:
     }
 
     // Cross-fitted Step-2 temperature alignment before Step 3/4 so TS & raw classification gradients align
-    Eigen::MatrixXd w1_aligned_oob = align_step2_oob_for_step3(n_train, y_train, w1.train_oob_eta, use_ts, w_ptr);
+    Eigen::MatrixXd w1_aligned_oob;
+    Eigen::MatrixXd w1_aligned_val;
+    if (non_iid_shift) {
+      w1_aligned_val = align_step2_oob_for_step3(n_val, y_val, w1.val_eta, use_ts, nullptr);
+      w1_aligned_oob = (std::abs(s2_align_scale - 1.0) > 1e-9) ? Eigen::MatrixXd(s2_align_scale * w1.train_oob_eta) : w1.train_oob_eta;
+    } else {
+      w1_aligned_oob = align_step2_oob_for_step3(n_train, y_train, w1.train_oob_eta, use_ts, w_ptr);
+      if (has_ext_val) {
+        w1_aligned_val = (std::abs(s2_align_scale - 1.0) > 1e-9) ? Eigen::MatrixXd(s2_align_scale * w1.val_eta) : w1.val_eta;
+      }
+    }
 
     TrunkConfig t_cfg;
     t_cfg.verbose = cfg.verbose;
@@ -716,7 +803,7 @@ public:
       t_cfg.has_deadline = true;
       t_cfg.deadline = (cfg.stage == AblationStage::Stage5_FullBlend) ? stage_deadline(0.66) : stage_deadline(0.68);
       dt_cfg.has_deadline = true;
-      dt_cfg.deadline = (cfg.stage == AblationStage::Stage5_FullBlend) ? stage_deadline(0.91) : deadline;
+      dt_cfg.deadline = (cfg.stage == AblationStage::Stage5_FullBlend) ? stage_deadline(0.93) : deadline;
     }
     if (cfg.direct_hidden_dim > 0) {
       dt_cfg.hidden_dim = std::clamp(cfg.direct_hidden_dim, 16, 512);
@@ -740,7 +827,9 @@ public:
       dt_cfg.dropout_mult = dm;
     }
 
-    double s2_raw_loss = math::compute_task_loss_from_eta(cfg.task, n_train, out_dim, w1_aligned_oob.data(), y_train, w_ptr);
+    double s2_raw_loss = non_iid_shift
+                             ? math::compute_task_loss_from_eta(cfg.task, n_val, out_dim, w1_aligned_val.data(), y_val, nullptr)
+                             : math::compute_task_loss_from_eta(cfg.task, n_train, out_dim, w1_aligned_oob.data(), y_train, w_ptr);
     bool s2_saturated = false;
     if (cfg.task == TaskType::Regression) {
       double y_var = anchor.y_std * anchor.y_std;
@@ -751,6 +840,13 @@ public:
 
     TrunkFitResult tr_res, dir_res;
     Eigen::MatrixXd eta_s3_combined = w1_aligned_oob;
+    Eigen::MatrixXd eta_s3_val = w1_aligned_val;
+    Eigen::MatrixXd w1_val_u, val_tree_delta, val_prior_eta;
+    Eigen::VectorXd w1_val_std;
+    Eigen::MatrixXd val_res_eta = w1_aligned_val;
+    Eigen::MatrixXd val_dir_eta = w1_aligned_val;
+    Eigen::MatrixXd val_res_psi_nn, val_dir_psi_nn;
+    Eigen::VectorXd val_res_sig, val_dir_sig;
     s3_dir_blend = 0.0;
     if (s2_saturated) {
       trunk.reset_inactive(n_train, cfg.task, out_dim, t_cfg);
@@ -765,69 +861,123 @@ public:
       dir_res.train_sigma_nn = Eigen::VectorXd::Zero(n_train);
     } else {
       Eigen::MatrixXd tree_delta = w1_aligned_oob - anchor.train_loo_eta;
+      ExternalTrunkVal tr_ext_val;
+      if (non_iid_shift) {
+        Eigen::MatrixXd d_leaf_v_tmp;
+        wave1_leaf.predict_delta(val_grid, &val_psi, d_leaf_v_tmp, &w1_val_u, &w1_val_std, &val_base_eta);
+        val_tree_delta = w1_aligned_val - val_base_eta;
+        val_prior_eta = build_prior_eta_mat(n_val);
+        tr_ext_val.grid = &val_grid;
+        tr_ext_val.y_raw = y_val;
+        tr_ext_val.n = n_val;
+        tr_ext_val.res_base_eta = &w1_aligned_val;
+        tr_ext_val.u_val = &w1_val_u;
+        tr_ext_val.tree_delta_val = &val_tree_delta;
+        tr_ext_val.tree_std_val = &w1_val_std;
+        tr_ext_val.dir_base_eta = &val_prior_eta;
+      }
       ModulatedTrunk::fit_dual(
           trunk, t_cfg, w1_aligned_oob, w1.train_u_oob, tree_delta, w1.train_tree_std,
           cfg.seed + 23, tr_res,
           &direct_trunk, &dt_cfg, &eta_prior, cfg.seed + 53, &dir_res,
-          grid_spec, train_grid, anchor, y_train, cfg.task, out_dim, &anchor.train_psi, w_ptr);
+          grid_spec, train_grid, anchor, y_train, cfg.task, out_dim, &anchor.train_psi, w_ptr,
+          non_iid_shift ? &tr_ext_val : nullptr);
       trunk_best_epoch = tr_res.avg_best_epoch;
       direct_trunk_best_epoch = dir_res.avg_best_epoch;
 
-      // 1D CV-validated Step-3 blend of ResidualMLP & DirectTabM via unified paired-t OOF gate
+      if (non_iid_shift) {
+        if (trunk.active_model) {
+          Eigen::MatrixXd d_res_v;
+          trunk.predict_delta(val_grid, w1_val_u, val_tree_delta, w1_val_std, d_res_v,
+                              &val_res_psi_nn, &val_res_sig);
+          val_res_eta = w1_aligned_val + d_res_v;
+        } else {
+          val_res_eta = w1_aligned_val;
+          val_res_psi_nn = Eigen::MatrixXd(n_val, 0);
+          val_res_sig = Eigen::VectorXd::Zero(n_val);
+        }
+        if (direct_trunk.active_model) {
+          Eigen::MatrixXd empty_m, d_dir_v;
+          Eigen::VectorXd empty_v;
+          direct_trunk.predict_delta(val_grid, empty_m, Eigen::MatrixXd::Zero(n_val, out_dim),
+                                     empty_v, d_dir_v, &val_dir_psi_nn, &val_dir_sig);
+          val_dir_eta = val_prior_eta + d_dir_v;
+        } else {
+          val_dir_eta = val_prior_eta;
+          val_dir_psi_nn = Eigen::MatrixXd(n_val, 0);
+          val_dir_sig = Eigen::VectorXd::Zero(n_val);
+        }
+      }
+
+      // 1D CV-validated Step-3 blend of ResidualMLP & DirectTabM via unified paired-t gate
       eta_s3_combined = tr_res.train_oob_eta;
+      eta_s3_val = val_res_eta;
       if (direct_trunk.active_model) {
         const double b_grid[7] = {0.10, 0.20, 0.30, 0.45, 0.60, 0.80, 1.00};
+        const int gN = non_iid_shift ? n_val : n_train;
+        const double* g_y = non_iid_shift ? y_val : y_train;
+        const double* g_w = non_iid_shift ? nullptr : w_ptr;
+        const Eigen::MatrixXd& g_init = non_iid_shift ? val_res_eta : tr_res.train_oob_eta;
+        const Eigen::MatrixXd& g_dir = non_iid_shift ? val_dir_eta : dir_res.train_oob_eta;
         math::TSRefContext s3_ts_ctx;
-        if (use_ts) s3_ts_ctx.init(cfg.task, n_train, out_dim, y_train, 1.0, w_ptr);
+        if (use_ts) s3_ts_ctx.init(cfg.task, gN, out_dim, g_y, 1.0, g_w);
         auto eval_s3_loss = [&](const Eigen::MatrixXd& eta_m, double& beta_o) -> double {
           beta_o = 1.0;
-          if (use_ts) return math::compute_ts_refinement(cfg.task, n_train, out_dim, eta_m.data(), y_train, 1.0, &beta_o, &s3_ts_ctx, nullptr, nullptr, w_ptr);
-          return math::compute_task_loss_from_eta(cfg.task, n_train, out_dim, eta_m.data(), y_train, w_ptr);
+          if (use_ts) return math::compute_ts_refinement(cfg.task, gN, out_dim, eta_m.data(), g_y, 1.0, &beta_o, &s3_ts_ctx, nullptr, nullptr, g_w);
+          return math::compute_task_loss_from_eta(cfg.task, gN, out_dim, eta_m.data(), g_y, g_w);
         };
-        const Eigen::MatrixXd& eta_s3_init = tr_res.train_oob_eta;
         double init_beta = 1.0;
-        double cur_loss = eval_s3_loss(eta_s3_init, init_beta);
-        const double s3_t_min = (n_train < 2000) ? 1.50 : 1.28;
+        double cur_loss = eval_s3_loss(g_init, init_beta);
+        const double s3_t_min = (gN < 2000) ? 1.50 : 1.28;
         for (int bi = 0; bi < 7; ++bi) {
           double b = b_grid[bi];
-          Eigen::MatrixXd cand = (b >= 0.999)
-                                     ? dir_res.train_oob_eta
-                                     : ((1.0 - b) * eta_s3_init + b * dir_res.train_oob_eta);
+          Eigen::MatrixXd cand = (b >= 0.999) ? g_dir : ((1.0 - b) * g_init + b * g_dir);
           double cand_beta = 1.0;
           double lc = eval_s3_loss(cand, cand_beta);
           math::PairedOOFResult pr_vs_init = math::eval_paired_oof_improvement(
-              cfg.task, n_train, out_dim, eta_s3_init.data(), cand.data(), y_train, init_beta, cand_beta, w_ptr);
+              cfg.task, gN, out_dim, g_init.data(), cand.data(), g_y, init_beta, cand_beta, g_w);
           if (std::isfinite(lc) && lc < cur_loss && pr_vs_init.mean_d > 0.0 && pr_vs_init.t_stat > s3_t_min) {
             cur_loss = lc;
             s3_dir_blend = b;
-            eta_s3_combined = std::move(cand);
+            if (non_iid_shift) eta_s3_val = std::move(cand);
+            else eta_s3_combined = std::move(cand);
           }
+        }
+        if (non_iid_shift && s3_dir_blend > 1e-9) {
+          eta_s3_combined = (s3_dir_blend >= 0.999)
+                                ? dir_res.train_oob_eta
+                                : ((1.0 - s3_dir_blend) * tr_res.train_oob_eta + s3_dir_blend * dir_res.train_oob_eta);
         }
       }
     }
 
     double t_trunk = elapsed_s(t_tr0, Clock::now());
     if (cfg.verbose >= 1) {
-      double s4_m = math::compute_eval_metric(cfg.task, n_train, out_dim, eta_s3_combined.data(), y_train, use_ts, w_ptr);
+      double s4_m = non_iid_shift
+                        ? math::compute_eval_metric(cfg.task, n_val, out_dim, eta_s3_val.data(), y_val, use_ts, nullptr)
+                        : math::compute_eval_metric(cfg.task, n_train, out_dim, eta_s3_combined.data(), y_train, use_ts, w_ptr);
+      const char* eval_lbl = non_iid_shift ? "ExtVal" : "OOB";
       if (s2_saturated) {
         math::log_line(cfg.log_fn,
-                       "    [TabWeave C++ %s] Step 3/%d (TabM-Dual) | skipped-saturated | OOB %s: %.4f (%.3fs)\n",
-                       tname, total_steps, mname, s4_m, t_trunk);
+                       "    [TabWeave C++ %s] Step 3/%d (TabM-Dual) | skipped-saturated | %s %s: %.4f (%.3fs)\n",
+                       tname, total_steps, eval_lbl, mname, s4_m, t_trunk);
       } else {
         const char* mtl_tag = (tr_res.used_metal || dir_res.used_metal) ? " [Metal]" : "";
         math::log_line(cfg.log_fn,
-                       "    [TabWeave C++ %s] Step 3/%d (TabM-Dual%s) | res=%d/%d(ep=%d), dir=%d/%d(ep=%d, w_dir=%.2f), d_in=%d, H=%d/%d | OOB %s: %.4f (%.3fs)\n",
+                       "    [TabWeave C++ %s] Step 3/%d (TabM-Dual%s) | res=%d/%d(ep=%d), dir=%d/%d(ep=%d, w_dir=%.2f), d_in=%d, H=%d/%d | %s %s: %.4f (%.3fs)\n",
                        tname, total_steps, mtl_tag,
                        tr_res.active_folds, trunk.k_folds, tr_res.avg_best_epoch,
                        dir_res.active_folds, direct_trunk.k_folds, dir_res.avg_best_epoch,
-                       s3_dir_blend, trunk.d_in, trunk.H, direct_trunk.H, mname, s4_m, t_trunk);
+                       s3_dir_blend, trunk.d_in, trunk.H, direct_trunk.H, eval_lbl, mname, s4_m, t_trunk);
       }
     }
     if (cfg.verbose >= 2 && dir_res.active_folds > 0) {
-      double dir_m = math::compute_eval_metric(cfg.task, n_train, out_dim, dir_res.train_oob_eta.data(), y_train, use_ts, w_ptr);
+      double dir_m = non_iid_shift
+                         ? math::compute_eval_metric(cfg.task, n_val, out_dim, val_dir_eta.data(), y_val, use_ts, nullptr)
+                         : math::compute_eval_metric(cfg.task, n_train, out_dim, dir_res.train_oob_eta.data(), y_train, use_ts, w_ptr);
       math::log_line(cfg.log_fn,
-                     "      [TabM-Dual] DirectTabM standalone OOB %s: %.4f | paired-t blend gate: w_dir=%.2f (%s)\n",
-                     mname, dir_m, s3_dir_blend, (s3_dir_blend > 1e-9) ? "accepted" : "rejected");
+                     "      [TabM-Dual] DirectTabM standalone %s %s: %.4f | paired-t blend gate: w_dir=%.2f (%s)\n",
+                     non_iid_shift ? "ExtVal" : "OOB", mname, dir_m, s3_dir_blend, (s3_dir_blend > 1e-9) ? "accepted" : "rejected");
     }
     auto compute_blended_nn_std = [&](double w_r, double w_d) -> Eigen::VectorXd {
       double wr = (trunk.active_model && tr_res.train_sigma_nn.size() == n_train) ? std::max(0.0, w_r) : 0.0;
@@ -859,7 +1009,11 @@ public:
       finalize_uncertainty_head(train_grid, eta_s3_combined,
                                 (w1.train_tree_std.size() == n_train) ? &w1.train_tree_std : nullptr,
                                 &nn_std_s4);
-      calibrate_temperature(n_train, y_train, eta_s3_combined, tname, w_ptr);
+      if (non_iid_shift) {
+        calibrate_temperature(n_val, y_val, eta_s3_val, tname, nullptr, true);
+      } else {
+        calibrate_temperature(n_train, y_train, eta_s3_combined, tname, w_ptr);
+      }
       record_oof_preds(eta_s3_combined);
       anchor.clear_train_cache();
       is_fitted = true;
@@ -937,19 +1091,30 @@ public:
         if (cfg.obv_rounds != 0) stopped_early_by_time_limit = true;
         wave1_obv_rounds = 0;
         w2a.train_oob_eta = w1_aligned_oob;
+        if (has_ext_val) w2a.val_eta = w1_aligned_val;
       } else {
         if (cfg.obv_rounds > 0) {
           obv_cfg.n_rounds = std::clamp(cfg.obv_rounds, 10, 4000);
         }
         if (has_deadline) {
           obv_cfg.has_deadline = true;
-          obv_cfg.deadline = stage_deadline(0.97);
+          obv_cfg.deadline = stage_deadline(1.0 - refine_reserve_frac);
         }
         obv_cfg.lr_decay_floor = 1.0;
         obv_cfg.fold_perm_seed = cfg.seed + 701;
         obv_cfg.lambda_level = (cfg.task == TaskType::Regression) ? 1.5 : ((n_train < 500) ? 4.0 : 2.5);
+        ExternalValData obv_ext_val;
+        if (has_ext_val) {
+          obv_ext_val.grid = &val_grid;
+          obv_ext_val.y_raw = y_val;
+          obv_ext_val.n = n_val;
+          obv_ext_val.base_eta_raw = &val_base_eta;
+          obv_ext_val.psi_mat = nullptr;
+          obv_ext_val.force_val_es = non_iid_shift;
+        }
         w2a = wave1_obv.fit(grid_spec, train_grid, y_train, anchor.train_loo_eta,
-                            nullptr, cfg.task, out_dim, obv_cfg, cfg.seed + 29, w_ptr);
+                            nullptr, cfg.task, out_dim, obv_cfg, cfg.seed + 29, w_ptr,
+                            has_ext_val ? &obv_ext_val : nullptr);
         wave1_obv_rounds = w2a.best_rounds;
         if (has_deadline && Clock::now() >= obv_cfg.deadline) {
           stopped_early_by_time_limit = true;
@@ -966,6 +1131,7 @@ public:
         refine_uses_sigma_res = false;
         refine_uses_sigma_dir = false;
         w2b.train_oob_eta = eta_s3_combined;
+        if (has_ext_val) w2b.val_eta = eta_s3_val;
       } else {
         // Rank raw refinement features using combined Step 1 spectral + Step 2 tree-gain importance (F4)
         std::vector<double> comb_score(d_cols, 0.0);
@@ -1038,8 +1204,30 @@ public:
           w2_cfg.has_deadline = true;
           w2_cfg.deadline = deadline;
         }
+        EncodedGrid refine_val_grid;
+        ExternalValData ref_ext_val;
+        const Eigen::MatrixXd* val_psi_w2 = nullptr;
+        if (non_iid_shift) {
+          const Eigen::MatrixXd* refine_psi_nn_v = (refine_psi_nn_src == 1)
+                                                       ? &val_res_psi_nn
+                                                       : ((refine_psi_nn_src == 2) ? &val_dir_psi_nn : nullptr);
+          val_psi_w2 = refine_psi_nn_v ? refine_psi_nn_v : &val_psi;
+          std::vector<double> X_lat_va = build_refine_latent_matrix(
+              n_val, val_psi, refine_psi_nn_v, w1_val_u, w1_val_std,
+              refine_uses_sigma_res ? &val_res_sig : nullptr,
+              refine_uses_sigma_dir ? &val_dir_sig : nullptr);
+          DualFeatureGrid dummy_ref_spec;
+          refine_val_grid = assemble_refine_grid(val_grid, X_lat_va, n_val, dummy_ref_spec);
+          ref_ext_val.grid = &refine_val_grid;
+          ref_ext_val.y_raw = y_val;
+          ref_ext_val.n = n_val;
+          ref_ext_val.base_eta_raw = &eta_s3_val;
+          ref_ext_val.psi_mat = val_psi_w2;
+          ref_ext_val.force_val_es = true;
+        }
         w2b = wave2_latent.fit(refine_grid_spec, refine_train_grid, y_train, eta_s3_combined,
-                               psi_w2, cfg.task, out_dim, w2_cfg, cfg.seed + 37, w_ptr);
+                               psi_w2, cfg.task, out_dim, w2_cfg, cfg.seed + 37, w_ptr,
+                               non_iid_shift ? &ref_ext_val : nullptr);
         wave2_rounds = w2b.best_rounds;
         if (has_deadline && Clock::now() >= w2_cfg.deadline) {
           stopped_early_by_time_limit = true;
@@ -1057,17 +1245,44 @@ public:
     Eigen::MatrixXd d_reftrees = s2_saturated ? Eigen::MatrixXd(Eigen::MatrixXd::Zero(n_train, out_dim))
                                               : Eigen::MatrixXd(w2b.train_oob_eta - eta_s3_combined);
     Eigen::MatrixXd cons_oob_eta;
-    fit_consolidation(n_train, y_train, anchor.train_loo_eta, d_w1, d_res_nn, d_dir_nn, d_obv, d_reftrees,
-                      s3_dir_blend, w1.train_tree_std, &cons_oob_eta, w_ptr);
+    Eigen::MatrixXd cons_val_eta;
+    if (non_iid_shift) {
+      Eigen::MatrixXd vd_w1 = w1_aligned_val - val_base_eta;
+      Eigen::MatrixXd vd_res_nn = s2_saturated ? Eigen::MatrixXd(Eigen::MatrixXd::Zero(n_val, out_dim))
+                                               : Eigen::MatrixXd(val_res_eta - w1_aligned_val);
+      Eigen::MatrixXd vd_dir_nn = s2_saturated ? Eigen::MatrixXd(Eigen::MatrixXd::Zero(n_val, out_dim))
+                                               : Eigen::MatrixXd(val_dir_eta - w1_aligned_val);
+      Eigen::MatrixXd vd_obv = s2_saturated ? Eigen::MatrixXd(Eigen::MatrixXd::Zero(n_val, out_dim))
+                                            : Eigen::MatrixXd(w2a.val_eta - w1_aligned_val);
+      Eigen::MatrixXd vd_reftrees = s2_saturated ? Eigen::MatrixXd(Eigen::MatrixXd::Zero(n_val, out_dim))
+                                                 : Eigen::MatrixXd(w2b.val_eta - eta_s3_val);
+      fit_consolidation(n_val, y_val, val_base_eta, vd_w1, vd_res_nn, vd_dir_nn, vd_obv, vd_reftrees,
+                        s3_dir_blend, w1_val_std, &cons_val_eta, nullptr);
+      cons_oob_eta = cons_w[0] * anchor.train_loo_eta + cons_w[1] * d_w1 + cons_w[2] * d_res_nn +
+                     cons_w[3] * d_dir_nn + cons_w[4] * d_obv + cons_w[5] * d_reftrees;
+      if (use_consolidation && std::abs(cons_w_gate) > 1e-9 && w1.train_tree_std.size() == n_train) {
+        Eigen::VectorXd u_g_tr = compute_uncertainty_gate(w1.train_tree_std);
+        const Eigen::MatrixXd& g_src = (cons_gate_src == 3) ? d_dir_nn : d_res_nn;
+        for (int c = 0; c < out_dim; ++c) cons_oob_eta.col(c).array() += cons_w_gate * u_g_tr.array() * g_src.col(c).array();
+      }
+      if (use_consolidation && (cfg.task == TaskType::Regression || cfg.task == TaskType::Binary)) {
+        cons_oob_eta.array() += cons_bias;
+      }
+    } else {
+      fit_consolidation(n_train, y_train, anchor.train_loo_eta, d_w1, d_res_nn, d_dir_nn, d_obv, d_reftrees,
+                        s3_dir_blend, w1.train_tree_std, &cons_oob_eta, w_ptr);
+    }
 
     double t_coevo = elapsed_s(t_w20, Clock::now());
     if (cfg.verbose >= 1) {
-      double s5_m = math::compute_eval_metric(cfg.task, n_train, out_dim, cons_oob_eta.data(), y_train, use_ts, w_ptr);
+      double s5_m = non_iid_shift
+                        ? math::compute_eval_metric(cfg.task, n_val, out_dim, cons_val_eta.data(), y_val, use_ts, nullptr)
+                        : math::compute_eval_metric(cfg.task, n_train, out_dim, cons_oob_eta.data(), y_train, use_ts, w_ptr);
       math::log_line(cfg.log_fn,
-                     "    [TabWeave C++ %s] Step 4/4 (FinalBlend) | refine=(obv=%d,ref=%d), w=[%.2f,%.2f,%.2f,%.2f,%.2f,%.2f], gate=%+.2f | OOB %s: %.4f (%.3fs)\n",
+                     "    [TabWeave C++ %s] Step 4/4 (FinalBlend) | refine=(obv=%d,ref=%d), w=[%.2f,%.2f,%.2f,%.2f,%.2f,%.2f], gate=%+.2f | %s %s: %.4f (%.3fs)\n",
                      tname, wave1_obv_rounds, wave2_rounds,
                      cons_w[0], cons_w[1], cons_w[2], cons_w[3], cons_w[4], cons_w[5], cons_w_gate,
-                     mname, s5_m, t_coevo);
+                     non_iid_shift ? "ExtVal" : "OOB", mname, s5_m, t_coevo);
     }
 
     {
@@ -1076,7 +1291,11 @@ public:
                                 (w1.train_tree_std.size() == n_train) ? &w1.train_tree_std : nullptr,
                                 &nn_std_s5);
     }
-    calibrate_temperature(n_train, y_train, cons_oob_eta, tname, w_ptr);
+    if (non_iid_shift) {
+      calibrate_temperature(n_val, y_val, cons_val_eta, tname, nullptr, true);
+    } else {
+      calibrate_temperature(n_train, y_train, cons_oob_eta, tname, w_ptr);
+    }
     record_oof_preds(cons_oob_eta);
     anchor.clear_train_cache();
     is_fitted = true;
@@ -1654,13 +1873,60 @@ private:
   void calibrate_temperature(int n_train, const double* y_train,
                              const Eigen::MatrixXd& final_oob_eta,
                              const char* tname,
-                             const double* sample_weight = nullptr) {
+                             const double* sample_weight = nullptr,
+                             bool temp_scale_only = false) {
     temp_scale = 1.0;
     use_beta_cal = false;
     cal_beta_a = 1.0;
     cal_beta_b = 1.0;
     cal_bias.assign(out_dim, 0.0);
     if (!cfg.use_ts_refinement || cfg.task == TaskType::Regression || n_train < 40) return;
+
+    if (temp_scale_only) {
+      constexpr int kFolds = 5;
+      std::vector<int> folds = math::make_stratified_folds(y_train, cfg.task, n_train, kFolds,
+                                                           static_cast<uint64_t>(cfg.seed + 919));
+      std::vector<std::vector<int>> tr_r(kFolds), va_r(kFolds);
+      for (int i = 0; i < n_train; ++i) {
+        int rf = folds[i];
+        va_r[rf].push_back(i);
+        for (int f = 0; f < kFolds; ++f) {
+          if (f != rf) tr_r[f].push_back(i);
+        }
+      }
+      Eigen::MatrixXd cv_eta(n_train, out_dim);
+      std::vector<double> dummy_bias;
+      for (int f = 0; f < kFolds; ++f) {
+        double bf = 1.0;
+        math::fit_affine_calibration_on_rows(cfg.task, n_train, out_dim, final_oob_eta.data(), y_train,
+                                             tr_r[f], false, bf, dummy_bias, sample_weight);
+        bf = std::clamp(bf, 0.25, 4.0);
+        for (int r : va_r[f]) {
+          for (int c = 0; c < out_dim; ++c) cv_eta(r, c) = bf * final_oob_eta(r, c);
+        }
+      }
+      double raw_l = math::compute_task_loss_from_eta(cfg.task, n_train, out_dim, final_oob_eta.data(), y_train, sample_weight);
+      double cal_l = math::compute_task_loss_from_eta(cfg.task, n_train, out_dim, cv_eta.data(), y_train, sample_weight);
+      math::PairedOOFResult pr = math::eval_paired_oof_improvement(
+          cfg.task, n_train, out_dim, final_oob_eta.data(), cv_eta.data(), y_train, 1.0, 1.0, sample_weight);
+      if (std::isfinite(cal_l) && pr.mean_d > 0.0 && pr.t_stat > 1.28) {
+        std::vector<int> all_rows(n_train);
+        std::iota(all_rows.begin(), all_rows.end(), 0);
+        double b_all = 1.0;
+        math::fit_affine_calibration_on_rows(cfg.task, n_train, out_dim, final_oob_eta.data(), y_train,
+                                             all_rows, false, b_all, dummy_bias, sample_weight);
+        temp_scale = std::clamp(b_all, 0.25, 4.0);
+      } else {
+        cal_l = raw_l;
+      }
+      if (cfg.verbose >= 1) {
+        math::log_line(cfg.log_fn,
+                       "    [TabWeave C++ %s] Calibration (TempScale [ExtVal]) | T=%.3f (scale=%.3f) | CV ExtVal %s: %.4f -> %.4f\n",
+                       tname, 1.0 / temp_scale, temp_scale,
+                       math::loss_metric_name(cfg.task, false), raw_l, cal_l);
+      }
+      return;
+    }
 
     math::AffineCalibrationResult cal = math::fit_cv_affine_calibration(
         cfg.task, n_train, out_dim, final_oob_eta.data(), y_train, cfg.seed, sample_weight);

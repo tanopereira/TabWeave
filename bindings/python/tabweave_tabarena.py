@@ -269,8 +269,8 @@ class TabWeaveTabArenaModel(_AGAbstractModel):
         num_cpus: Any = None,
         **kwargs: Any,
     ) -> "TabWeaveTabArenaModel":
-        del X_val, y_val
         X = self.preprocess(X, y=y, is_train=True)
+        X_val_proc = self.preprocess(X_val) if (X_val is not None and y_val is not None) else None
 
         ptype = str(getattr(self, "problem_type", "regression")).lower()
         est_cls = TabWeaveRegressor if ptype == "regression" else TabWeaveClassifier
@@ -294,7 +294,7 @@ class TabWeaveTabArenaModel(_AGAbstractModel):
                 params[k] = v
 
         est = est_cls(**params)
-        est.fit(X, y, sample_weight=sample_weight)
+        est.fit(X, y, sample_weight=sample_weight, X_val=X_val_proc, y_val=y_val)
         self.model = est
         if ptype == "regression":
             self._is_binary = False
