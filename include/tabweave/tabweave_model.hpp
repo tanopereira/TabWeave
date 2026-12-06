@@ -2014,28 +2014,32 @@ private:
     const Eigen::MatrixXd* base_comps[6] = {&d0_base, &d1_trees, &d2_res_nn, &d3_dir_nn, &d4_obv, &d5_reftrees};
     bool base_active[6] = {};
     for (int m = 0; m < 6; ++m) {
-      base_active[m] = (base_comps[m]->cwiseAbs().maxCoeff() > 1e-12);
+      base_active[m] = (base_comps[m]->rows() == N && base_comps[m]->cols() == out_dim && base_comps[m]->size() > 0) &&
+                       (base_comps[m]->cwiseAbs().maxCoeff() > 1e-12);
     }
     cons_gate_src = base_active[2] ? 2 : 3;
 
     // Fit row-wise uncertainty gate standardization from SlopeTrees inter-fold spread
+    Eigen::MatrixXd d6_gate = Eigen::MatrixXd::Zero(N, out_dim);
     if (train_tree_std.size() == N) {
       tree_std_mean = train_tree_std.mean();
       double ss = (train_tree_std.array() - tree_std_mean).square().sum();
       double sd = (N > 1) ? std::sqrt(ss / static_cast<double>(N - 1)) : 1.0;
       tree_std_inv_sd = (sd > 1e-6 && std::isfinite(sd)) ? (1.0 / sd) : 1.0;
-    }
-    Eigen::VectorXd u_gate = compute_uncertainty_gate(train_tree_std);
-    const Eigen::MatrixXd& gate_src_mat = (cons_gate_src == 3) ? d3_dir_nn : d2_res_nn;
-    Eigen::MatrixXd d6_gate(N, out_dim);
-    for (int c = 0; c < out_dim; ++c) {
-      for (int i = 0; i < N; ++i) d6_gate(i, c) = u_gate(i) * gate_src_mat(i, c);
+      Eigen::VectorXd u_gate = compute_uncertainty_gate(train_tree_std);
+      const Eigen::MatrixXd& gate_src_mat = (cons_gate_src == 3) ? d3_dir_nn : d2_res_nn;
+      if (gate_src_mat.rows() == N && gate_src_mat.cols() == out_dim) {
+        for (int c = 0; c < out_dim; ++c) {
+          for (int i = 0; i < N; ++i) d6_gate(i, c) = u_gate(i) * gate_src_mat(i, c);
+        }
+      }
     }
 
     const Eigen::MatrixXd* comps[7] = {&d0_base, &d1_trees, &d2_res_nn, &d3_dir_nn, &d4_obv, &d5_reftrees, &d6_gate};
     bool comp_active[7] = {};
     for (int m = 0; m < 7; ++m) {
-      comp_active[m] = (comps[m]->cwiseAbs().maxCoeff() > 1e-12);
+      comp_active[m] = (comps[m]->rows() == N && comps[m]->cols() == out_dim && comps[m]->size() > 0) &&
+                       (comps[m]->cwiseAbs().maxCoeff() > 1e-12);
     }
 
     double y_m = (cfg.task == TaskType::Regression) ? anchor.y_mean : 0.0;
