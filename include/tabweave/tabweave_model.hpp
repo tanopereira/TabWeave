@@ -2154,17 +2154,12 @@ private:
       }
     }
 
-    const double pen_grid[4] = {
-        conservative_ext_val ? 4.0 : 1.0,
-        conservative_ext_val ? 16.0 : 4.0,
-        conservative_ext_val ? 64.0 : 16.0,
-        conservative_ext_val ? 256.0 : 64.0};
-    const double qp_t_min = ((N < 600) ? 2.00 : ((N < 2000) ? 1.65 : ((N < 10000) ? 1.45 : 1.28))) +
-                            (conservative_ext_val ? 0.35 : 0.0);
-    const double b_lo = conservative_ext_val ? 0.0 : ((cfg.task == TaskType::Regression) ? -1.0 : ((cfg.task == TaskType::Binary) ? -2.0 : 0.0));
-    const double b_hi = conservative_ext_val ? 0.0 : ((cfg.task == TaskType::Regression) ? 1.0 : ((cfg.task == TaskType::Binary) ? 2.0 : 0.0));
-    const double w_hi = conservative_ext_val ? 1.0 : 2.0;
-    const double g_lim = conservative_ext_val ? 0.0 : 0.45;
+    const double pen_grid[4] = {1.0, 4.0, 16.0, 64.0};
+    const double qp_t_min = (N < 600) ? 2.00 : ((N < 2000) ? 1.65 : ((N < 10000) ? 1.45 : 1.28));
+    const double b_lo = (cfg.task == TaskType::Regression) ? -1.0 : ((cfg.task == TaskType::Binary) ? -2.0 : 0.0);
+    const double b_hi = (cfg.task == TaskType::Regression) ? 1.0 : ((cfg.task == TaskType::Binary) ? 2.0 : 0.0);
+    const double w_hi = 2.0;
+    const double g_lim = 0.45;
     const double lo[8] = {b_lo, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -g_lim};
     const double hi[8] = {b_hi, w_hi, w_hi, w_hi, w_hi, w_hi, w_hi, g_lim};
 

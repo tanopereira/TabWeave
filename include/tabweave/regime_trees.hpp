@@ -1039,6 +1039,10 @@ private:
       std::vector<TreeWork> gh_jobs;
       std::vector<TreeWork> tree_jobs;
       int m_try = std::max(1, static_cast<int>(std::ceil(cfg.colsample * D)));
+      if (D > 1024) {
+        int wide_cap = std::max(512, std::min(1024, static_cast<int>(std::ceil(12.0 * std::sqrt(static_cast<double>(D))))));
+        m_try = std::min(m_try, wide_cap);
+      }
 
       for (int s = 0; s < n_streams; ++s) {
         if (!S[s].active) continue;

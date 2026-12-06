@@ -121,7 +121,7 @@ public:
 
     // 1. Unweighted linear soft-clipped features (ARD applied via col_penalty_mult)
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (n_cols >= 4 && nc >= 256)
+#pragma omp parallel for schedule(static) if (n_cols >= 4 && (nc >= 256 || static_cast<int64_t>(n_cols) * nc >= 65536))
 #endif
     for (int j = 0; j < n_cols; ++j) {
       const float* zc = grid.z_soft.col(j).data() + row_start;
@@ -758,7 +758,7 @@ private:
 
     const double reg_spec = 8.0;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (n_cols >= 2 && N_s >= 256)
+#pragma omp parallel for schedule(static) if (n_cols >= 2 && (N_s >= 256 || static_cast<int64_t>(n_cols) * N_s >= 65536))
 #endif
     for (int j = 0; j < n_cols; ++j) {
       const double* xc = X_s.col(j).data();
@@ -1360,7 +1360,7 @@ private:
         int nc = std::min(kChunk, N - st);
         build_basis_rows(grid, st, nc, false, true, te_ptr, Phi_ch);
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (P >= 16 && nc >= 256)
+#pragma omp parallel for schedule(static) if (P >= 16 && (nc >= 256 || static_cast<int64_t>(P) * nc >= 65536))
 #endif
         for (int c = 0; c < P - 1; ++c) {
           const double* col_p = Phi_ch.col(c).data();
@@ -1448,6 +1448,616 @@ private:
     const double lam_rel_grid[9] = {2.5e-4, 1e-3, 4e-3, 1.5e-2, 6e-2, 0.25, 1.0, 4.0, 16.0};
     const int n_lam = 9;
     const double alpha_grid[5] = {0.0, 0.25, 0.5, 0.75, 1.0};
+
+    // Exact Dual / Woodbury solver when basis dimension P dominates sample count N (e.g. genomics p >> N)
+    const bool use_dual = (P > 256) && (P > (3 * N) / 2) && (N <= 4096) && (P > 1);
+    if (use_dual) {
+      const int P_feat = P - 1;
+      Eigen::MatrixXd Phi_scaled;
+      build_basis_rows(grid, 0, N, true, true, te_ptr, Phi_scaled);
+
+      std::vector<double> inv_sqrt_m(P_feat, 1.0);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (P_feat >= 16 && (N >= 256 || static_cast<int64_t>(P_feat) * N >= 65536))
+#endif
+      for (int c = 0; c < P_feat; ++c) {
+        double s = 1.0 / std::sqrt(std::max(1e-8, col_penalty_mult(c)));
+        inv_sqrt_m[c] = s;
+        double* col_p = Phi_scaled.col(c).data();
+        for (int i = 0; i < N; ++i) col_p[i] *= s;
+      }
+
+      Eigen::MatrixXd K_all = Eigen::MatrixXd::Zero(N, N);
+      math::syrk_f64_lower(false, N, P_feat, Phi_scaled.data(), N, K_all.data(), N, 1.0, 0.0);
+      math::mirror_lower_to_upper(N, K_all.data(), N);
+
+      std::vector<std::vector<int>> tr_rows(k_folds);
+      std::vector<Eigen::MatrixXd> K_tr(k_folds), K_vt(k_folds);
+      std::vector<Eigen::VectorXd> y_tr(k_folds), w_tr_vec(k_folds);
+      for (int f = 0; f < k_folds; ++f) {
+        int nf = static_cast<int>(fold_rows[f].size());
+        int ntr = N - nf;
+        tr_rows[f].reserve(ntr);
+        for (int i = 0; i < N; ++i) {
+          if (row_to_fold[i] != f) tr_rows[f].push_back(i);
+        }
+        K_tr[f].resize(ntr, ntr);
+        for (int c = 0; c < ntr; ++c) {
+          int jc = tr_rows[f][c];
+          double* dst = K_tr[f].col(c).data();
+          const double* src = K_all.col(jc).data();
+          for (int r = 0; r < ntr; ++r) dst[r] = src[tr_rows[f][r]];
+        }
+        K_vt[f].resize(nf, ntr);
+        for (int c = 0; c < ntr; ++c) {
+          int jc = tr_rows[f][c];
+          double* dst = K_vt[f].col(c).data();
+          const double* src = K_all.col(jc).data();
+          for (int r = 0; r < nf; ++r) dst[r] = src[fold_rows[f][r]];
+        }
+        y_tr[f].resize(ntr);
+        for (int r = 0; r < ntr; ++r) y_tr[f](r) = y_work[tr_rows[f][r]];
+        if (sample_weight) {
+          w_tr_vec[f].resize(ntr);
+          for (int r = 0; r < ntr; ++r) w_tr_vec[f](r) = sample_weight[tr_rows[f][r]];
+        }
+      }
+
+      auto reconstruct_weights = [&](const Eigen::MatrixXd& Alpha_bar, const Eigen::VectorXd& b_bar) {
+        if (P_feat > 0) {
+          Eigen::MatrixXd W_feat(P_feat, out_dim);
+          math::gemm_f64_raw(true, false, P_feat, out_dim, N, Phi_scaled.data(), N,
+                             Alpha_bar.data(), N, W_feat.data(), P_feat, 1.0, 0.0);
+          for (int k = 0; k < out_dim; ++k) {
+            const double* src = W_feat.col(k).data();
+            double* dst = W_anchor.col(k).data();
+            for (int c = 0; c < P_feat; ++c) dst[c] = src[c] * inv_sqrt_m[c];
+          }
+        }
+        for (int k = 0; k < out_dim; ++k) {
+          W_anchor(P - 1, k) = b_bar(k);
+        }
+      };
+
+      auto solve_spd_pair = [&](const Eigen::MatrixXd& B,
+                                const Eigen::VectorXd& rhs1, const Eigen::VectorXd& rhs2,
+                                Eigen::VectorXd& out1, Eigen::VectorXd& out2) -> bool {
+        Eigen::LLT<Eigen::MatrixXd> llt(B);
+        if (llt.info() == Eigen::Success) {
+          out1 = llt.solve(rhs1);
+          out2 = llt.solve(rhs2);
+          if (out1.allFinite() && out2.allFinite()) return true;
+        }
+        Eigen::LDLT<Eigen::MatrixXd> ldlt(B);
+        if (ldlt.info() != Eigen::Success) return false;
+        out1 = ldlt.solve(rhs1);
+        out2 = ldlt.solve(rhs2);
+        return out1.allFinite() && out2.allFinite();
+      };
+
+      if (task == TaskType::Regression) {
+        Eigen::MatrixXd oof_eta_all = Eigen::MatrixXd::Zero(N, n_lam);
+        Eigen::MatrixXd alpha_bar_all = Eigen::MatrixXd::Zero(N, n_lam);
+        Eigen::VectorXd b_bar_all = Eigen::VectorXd::Constant(n_lam, base_logits[0]);
+        std::vector<uint8_t> lam_ok(n_lam, 1);
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1) if (N >= 64 && k_folds >= 2)
+#endif
+        for (int li = 0; li < n_lam; ++li) {
+          Eigen::VectorXd alpha_bar_l = Eigen::VectorXd::Zero(N);
+          double b_sum_l = 0.0;
+          bool ok_l = true;
+          for (int f = 0; f < k_folds; ++f) {
+            int nf = static_cast<int>(fold_rows[f].size());
+            int ntr = static_cast<int>(tr_rows[f].size());
+            if (ntr <= 0) {
+              double bf = base_logits[0];
+              b_sum_l += bf;
+              for (int r = 0; r < nf; ++r) oof_eta_all(fold_rows[f][r], li) = bf;
+              continue;
+            }
+            double w_tr = sample_weight ? std::max(1.0, tot_w_all - fold_w_sum[f]) : static_cast<double>(std::max(1, ntr));
+            double lam = lam_rel_grid[li] * w_tr;
+            Eigen::VectorXd s_tr = Eigen::VectorXd::Ones(ntr);
+            if (sample_weight) {
+              for (int r = 0; r < ntr; ++r) s_tr(r) = std::sqrt(std::max(0.0, w_tr_vec[f](r)));
+            }
+            Eigen::MatrixXd B(ntr, ntr);
+            for (int c = 0; c < ntr; ++c) {
+              double sc = s_tr(c);
+              const double* kc = K_tr[f].col(c).data();
+              double* bc = B.col(c).data();
+              for (int r = 0; r < ntr; ++r) bc[r] = s_tr(r) * kc[r] * sc;
+              bc[c] += lam;
+            }
+            Eigen::VectorXd rhs_y = s_tr.cwiseProduct(y_tr[f]);
+            Eigen::VectorXd u(ntr), v(ntr);
+            if (!solve_spd_pair(B, rhs_y, s_tr, u, v)) { ok_l = false; break; }
+            double denom = s_tr.dot(v) + 1e-8 / lam;
+            if (!(denom > 1e-18) || !std::isfinite(denom)) { ok_l = false; break; }
+            double b_f = s_tr.dot(u) / denom;
+            Eigen::VectorXd alpha_f = s_tr.cwiseProduct(u - b_f * v);
+            if (!alpha_f.allFinite() || !std::isfinite(b_f)) { ok_l = false; break; }
+
+            if (nf > 0) {
+              Eigen::VectorXd oof_f = K_vt[f] * alpha_f;
+              for (int r = 0; r < nf; ++r) oof_eta_all(fold_rows[f][r], li) = oof_f(r) + b_f;
+            }
+            for (int r = 0; r < ntr; ++r) alpha_bar_l(tr_rows[f][r]) += alpha_f(r);
+            b_sum_l += b_f;
+          }
+          if (ok_l) {
+            alpha_bar_all.col(li) = alpha_bar_l / static_cast<double>(k_folds);
+            b_bar_all(li) = b_sum_l / static_cast<double>(k_folds);
+          } else {
+            lam_ok[li] = 0;
+          }
+        }
+
+        double best_oof_loss = math::compute_task_loss_from_eta(TaskType::Regression, N, 1, eta_prior.data(), y_work.data(), sample_weight);
+        Eigen::MatrixXd best_Alpha_bar = Eigen::MatrixXd::Zero(N, 1);
+        Eigen::VectorXd best_b_bar(1);
+        best_b_bar(0) = base_logits[0];
+        Eigen::VectorXd best_oof_eta = eta_prior.col(0);
+
+        for (int li = n_lam - 1; li >= 0; --li) {
+          if (!lam_ok[li]) continue;
+          Eigen::VectorXd oof_l = oof_eta_all.col(li);
+          Eigen::VectorXd eta_diff = oof_l - eta_prior.col(0);
+          double b_diff = b_bar_all(li) - base_logits[0];
+          for (double alpha : alpha_grid) {
+            Eigen::VectorXd cand = eta_prior.col(0) + alpha * eta_diff;
+            double loss = math::compute_task_loss_from_eta(TaskType::Regression, N, 1, cand.data(), y_work.data(), sample_weight);
+            if (std::isfinite(loss) && loss < best_oof_loss - 1e-7) {
+              best_oof_loss = loss;
+              best_Alpha_bar.col(0) = alpha * alpha_bar_all.col(li);
+              best_b_bar(0) = base_logits[0] + alpha * b_diff;
+              best_oof_eta = cand;
+              selected_lam_rel = lam_rel_grid[li];
+              selected_lambda = lam_rel_grid[li] * tot_w_all;
+            }
+          }
+        }
+        reconstruct_weights(best_Alpha_bar, best_b_bar);
+        for (int i = 0; i < N; ++i) train_loo_eta(i, 0) = best_oof_eta(i) * y_std + y_mean;
+        return;
+      }
+
+      if (task == TaskType::Binary) {
+        double best_oof_ll = math::compute_task_loss_from_eta(TaskType::Binary, N, 1, eta_prior.data(), y_work.data(), sample_weight);
+        Eigen::MatrixXd best_Alpha_bar = Eigen::MatrixXd::Zero(N, 1);
+        Eigen::VectorXd best_b_bar(1);
+        best_b_bar(0) = base_logits[0];
+        Eigen::VectorXd best_oof_eta = eta_prior.col(0);
+
+        std::vector<Eigen::VectorXd> alpha_warm(k_folds);
+        std::vector<double> b_warm(k_folds, base_logits[0]);
+        std::vector<Eigen::VectorXd> eta_warm(k_folds);
+        for (int f = 0; f < k_folds; ++f) {
+          int ntr = static_cast<int>(tr_rows[f].size());
+          alpha_warm[f] = Eigen::VectorXd::Zero(ntr);
+          eta_warm[f] = Eigen::VectorXd::Constant(ntr, base_logits[0]);
+        }
+
+        int stale_lam = 0;
+        for (int li = n_lam - 1; li >= 0; --li) {
+          const int max_irls_it = 10;
+          Eigen::VectorXd oof_eta = Eigen::VectorXd::Zero(N);
+          std::vector<Eigen::VectorXd> alpha_folds(k_folds);
+          std::vector<double> b_folds(k_folds, base_logits[0]);
+          std::vector<uint8_t> fold_ok(k_folds, 1);
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (k_folds >= 2 && N >= 32)
+#endif
+          for (int f = 0; f < k_folds; ++f) {
+            int ntr = static_cast<int>(tr_rows[f].size());
+            int nf = static_cast<int>(fold_rows[f].size());
+            double w_tr = sample_weight ? std::max(1.0, tot_w_all - fold_w_sum[f]) : static_cast<double>(std::max(1, ntr));
+            double lam = lam_rel_grid[li] * w_tr * 0.25;
+
+            Eigen::VectorXd a = alpha_warm[f];
+            double b = b_warm[f];
+            Eigen::VectorXd eta = eta_warm[f];
+            Eigen::VectorXd g(ntr), s(ntr), rhs(ntr);
+
+            for (int it = 0; it < max_irls_it && ntr > 0; ++it) {
+              for (int r = 0; r < ntr; ++r) {
+                double e = std::clamp(eta(r), -20.0, 20.0);
+                double p = 1.0 / (1.0 + std::exp(-e));
+                double wi = sample_weight ? w_tr_vec[f](r) : 1.0;
+                g(r) = wi * (p - y_tr[f](r));
+                double hr = wi * std::max(p * (1.0 - p), 1e-4);
+                double sr = std::sqrt(std::max(0.0, hr));
+                s(r) = sr;
+                rhs(r) = (sr > 0.0) ? (sr * eta(r) - g(r) / sr) : 0.0;
+              }
+              Eigen::MatrixXd B(ntr, ntr);
+              for (int c = 0; c < ntr; ++c) {
+                double sc = s(c);
+                const double* kc = K_tr[f].col(c).data();
+                double* bc = B.col(c).data();
+                for (int r = 0; r < ntr; ++r) bc[r] = s(r) * kc[r] * sc;
+                bc[c] += lam;
+              }
+              Eigen::VectorXd u(ntr), v(ntr);
+              if (!solve_spd_pair(B, rhs, s, u, v)) { fold_ok[f] = 0; break; }
+              double denom = s.dot(v) + 1e-8 / lam;
+              if (!(denom > 1e-18) || !std::isfinite(denom)) { fold_ok[f] = 0; break; }
+              double b_tgt = s.dot(u) / denom;
+              Eigen::VectorXd a_tgt = s.cwiseProduct(u - b_tgt * v);
+              if (!a_tgt.allFinite() || !std::isfinite(b_tgt)) { fold_ok[f] = 0; break; }
+              Eigen::VectorXd eta_tgt = K_tr[f] * a_tgt;
+              eta_tgt.array() += b_tgt;
+
+              Eigen::VectorXd d_a = a_tgt - a;
+              double d_b = b_tgt - b;
+              Eigen::VectorXd d_eta = eta_tgt - eta;
+
+              auto eval_bin_obj_dual = [&](const Eigen::VectorXd& ac, double bc, const Eigen::VectorXd& ec) -> double {
+                double obj = 0.0;
+                for (int r = 0; r < ntr; ++r) {
+                  double wi = sample_weight ? w_tr_vec[f](r) : 1.0;
+                  double e = ec(r);
+                  double log1pe = (e > 0.0) ? (e + std::log1p(std::exp(-e))) : std::log1p(std::exp(e));
+                  obj += wi * (log1pe - y_tr[f](r) * e);
+                }
+                double reg_w2 = ac.dot(ec - Eigen::VectorXd::Constant(ntr, bc));
+                obj += 0.5 * lam * std::max(0.0, reg_w2) + 0.5 * 1e-8 * bc * bc;
+                return obj;
+              };
+
+              double cur_obj = eval_bin_obj_dual(a, b, eta);
+              double step_scale = 1.0;
+              bool accepted = false;
+              Eigen::VectorXd a_cand = a, eta_cand = eta;
+              double b_cand = b;
+              for (int bt = 0; bt < 4; ++bt) {
+                a_cand = a + step_scale * d_a;
+                b_cand = b + step_scale * d_b;
+                eta_cand = eta + step_scale * d_eta;
+                if (a_cand.allFinite() && eta_cand.allFinite() && std::isfinite(b_cand)) {
+                  double new_obj = eval_bin_obj_dual(a_cand, b_cand, eta_cand);
+                  if (std::isfinite(new_obj) && new_obj <= cur_obj + 1e-6 * std::max(1.0, std::abs(cur_obj))) {
+                    accepted = true;
+                    break;
+                  }
+                }
+                step_scale *= 0.5;
+              }
+              if (!accepted) {
+                if (it == 0) fold_ok[f] = 0;
+                break;
+              }
+              a = std::move(a_cand);
+              b = b_cand;
+              eta = std::move(eta_cand);
+              if (step_scale * (d_eta.norm() + std::abs(d_b)) < 1e-5 * std::max(1.0, eta.norm() + std::abs(b))) break;
+            }
+            if (fold_ok[f] && a.allFinite() && std::isfinite(b)) {
+              alpha_warm[f] = a;
+              b_warm[f] = b;
+              eta_warm[f] = eta;
+              alpha_folds[f] = std::move(a);
+              b_folds[f] = b;
+              if (nf > 0) {
+                Eigen::VectorXd pf = Eigen::VectorXd::Zero(nf);
+                if (ntr > 0) pf.noalias() = K_vt[f] * alpha_folds[f];
+                for (int r = 0; r < nf; ++r) oof_eta(fold_rows[f][r]) = pf(r) + b;
+              }
+            } else {
+              fold_ok[f] = 0;
+            }
+          }
+
+          bool all_ok = true;
+          Eigen::VectorXd alpha_bar = Eigen::VectorXd::Zero(N);
+          double b_sum = 0.0;
+          for (int f = 0; f < k_folds; ++f) {
+            if (!fold_ok[f]) { all_ok = false; break; }
+            int ntr = static_cast<int>(tr_rows[f].size());
+            for (int r = 0; r < ntr; ++r) alpha_bar(tr_rows[f][r]) += alpha_folds[f](r);
+            b_sum += b_folds[f];
+          }
+          if (!all_ok) continue;
+          alpha_bar /= static_cast<double>(k_folds);
+          double b_bar = b_sum / static_cast<double>(k_folds);
+          Eigen::VectorXd eta_diff = oof_eta - eta_prior.col(0);
+          double b_diff = b_bar - base_logits[0];
+
+          bool improved_lam = false;
+          double iter_best_ll = std::numeric_limits<double>::infinity();
+          for (double alpha : alpha_grid) {
+            Eigen::VectorXd cand = eta_prior.col(0) + alpha * eta_diff;
+            double ll = math::compute_task_loss_from_eta(TaskType::Binary, N, 1, cand.data(), y_work.data(), sample_weight);
+            if (std::isfinite(ll)) {
+              iter_best_ll = std::min(iter_best_ll, ll);
+              if (ll < best_oof_ll - 1e-7) {
+                best_oof_ll = ll;
+                best_Alpha_bar.col(0) = alpha * alpha_bar;
+                best_b_bar(0) = base_logits[0] + alpha * b_diff;
+                best_oof_eta = cand;
+                selected_lam_rel = lam_rel_grid[li];
+                selected_lambda = lam_rel_grid[li] * tot_w_all * 0.25;
+                improved_lam = true;
+              }
+            }
+          }
+
+          if (use_ts_refinement) {
+            double beta_opt = 1.0;
+            for (int ts_it = 0; ts_it < 6; ++ts_it) {
+              double g_ts = 0.0, h_ts = 1e-6;
+              for (int i = 0; i < N; ++i) {
+                double wi = sample_weight ? sample_weight[i] : 1.0;
+                double d = eta_diff(i);
+                double e = std::clamp(eta_prior(i, 0) + beta_opt * d, -30.0, 30.0);
+                double p = 1.0 / (1.0 + std::exp(-e));
+                g_ts += wi * (p - y_work[i]) * d;
+                h_ts += wi * p * (1.0 - p) * d * d;
+              }
+              double sb = std::clamp(g_ts / h_ts, -0.5, 0.5);
+              double max_b = (N >= 2000) ? 1.5 : 1.0;
+              beta_opt = std::clamp(beta_opt - sb, 0.1, max_b);
+              if (std::abs(sb) < 1e-4) break;
+            }
+            Eigen::VectorXd cand_ts = eta_prior.col(0) + beta_opt * eta_diff;
+            double ll_ts = math::compute_task_loss_from_eta(TaskType::Binary, N, 1, cand_ts.data(), y_work.data(), sample_weight);
+            if (std::isfinite(ll_ts)) {
+              iter_best_ll = std::min(iter_best_ll, ll_ts);
+              if (ll_ts < best_oof_ll - 1e-7) {
+                best_oof_ll = ll_ts;
+                best_Alpha_bar.col(0) = beta_opt * alpha_bar;
+                best_b_bar(0) = base_logits[0] + beta_opt * b_diff;
+                best_oof_eta = cand_ts;
+                selected_lam_rel = lam_rel_grid[li];
+                selected_lambda = lam_rel_grid[li] * tot_w_all * 0.25;
+                improved_lam = true;
+              }
+            }
+          }
+
+          if (improved_lam) {
+            stale_lam = 0;
+          } else {
+            stale_lam++;
+            int max_stale_lam = (N >= 100000) ? 1 : 2;
+            if (li <= 6 && stale_lam >= max_stale_lam && iter_best_ll > best_oof_ll + std::max(1e-12, 2e-4 * std::abs(best_oof_ll))) break;
+          }
+        }
+
+        reconstruct_weights(best_Alpha_bar, best_b_bar);
+        train_loo_eta.col(0) = best_oof_eta;
+        return;
+      }
+
+      // Dual Multiclass tight Bohning bound + safeguarded Nesterov MM acceleration
+      const double alpha_b = 0.5 * (1.0 - 1.0 / static_cast<double>(std::max(2, out_dim)));
+      double best_oof_ll = math::compute_task_loss_from_eta(TaskType::Multiclass, N, out_dim, eta_prior.data(), y_work.data(), sample_weight);
+      Eigen::MatrixXd best_Alpha_bar = Eigen::MatrixXd::Zero(N, out_dim);
+      Eigen::VectorXd best_b_bar(out_dim);
+      for (int c = 0; c < out_dim; ++c) best_b_bar(c) = base_logits[c];
+      Eigen::MatrixXd best_oof_eta = eta_prior;
+
+      std::vector<Eigen::MatrixXd> Alpha_warm(k_folds);
+      std::vector<Eigen::VectorXd> b_warm(k_folds, best_b_bar);
+      std::vector<Eigen::MatrixXd> eta_warm(k_folds);
+      for (int f = 0; f < k_folds; ++f) {
+        int ntr = static_cast<int>(tr_rows[f].size());
+        Alpha_warm[f] = Eigen::MatrixXd::Zero(ntr, out_dim);
+        eta_warm[f].resize(ntr, out_dim);
+        for (int c = 0; c < out_dim; ++c) eta_warm[f].col(c).setConstant(base_logits[c]);
+      }
+
+      int stale_lam = 0;
+      for (int li = n_lam - 1; li >= 0; --li) {
+        const int max_mc_it = 12;
+        Eigen::MatrixXd oof_eta = Eigen::MatrixXd::Zero(N, out_dim);
+        std::vector<Eigen::MatrixXd> Alpha_folds(k_folds);
+        std::vector<Eigen::VectorXd> b_folds(k_folds, best_b_bar);
+        std::vector<uint8_t> fold_ok(k_folds, 1);
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (k_folds >= 2 && N >= 32)
+#endif
+        for (int f = 0; f < k_folds; ++f) {
+          int ntr = static_cast<int>(tr_rows[f].size());
+          int nf = static_cast<int>(fold_rows[f].size());
+          double w_tr = sample_weight ? std::max(1.0, tot_w_all - fold_w_sum[f]) : static_cast<double>(std::max(1, ntr));
+          double lam = lam_rel_grid[li] * w_tr * alpha_b;
+
+          Eigen::MatrixXd Alpha = Alpha_warm[f];
+          Eigen::MatrixXd Alpha_nest = Alpha;
+          Eigen::VectorXd b = b_warm[f];
+          Eigen::VectorXd b_nest = b;
+          Eigen::MatrixXd eta = eta_warm[f];
+          Eigen::MatrixXd eta_nest = eta;
+          double t_nest = 1.0;
+
+          if (ntr > 0) {
+            Eigen::VectorXd s_mm(ntr);
+            for (int r = 0; r < ntr; ++r) {
+              double wi = sample_weight ? w_tr_vec[f](r) : 1.0;
+              s_mm(r) = std::sqrt(std::max(0.0, alpha_b * wi));
+            }
+            Eigen::MatrixXd B(ntr, ntr);
+            for (int c = 0; c < ntr; ++c) {
+              double sc = s_mm(c);
+              const double* kc = K_tr[f].col(c).data();
+              double* bc = B.col(c).data();
+              for (int r = 0; r < ntr; ++r) bc[r] = s_mm(r) * kc[r] * sc;
+              bc[c] += lam;
+            }
+            Eigen::LLT<Eigen::MatrixXd> llt(B);
+            bool use_llt = (llt.info() == Eigen::Success);
+            Eigen::LDLT<Eigen::MatrixXd> ldlt;
+            if (!use_llt) {
+              ldlt.compute(B);
+              if (ldlt.info() != Eigen::Success) { fold_ok[f] = 0; continue; }
+            }
+            Eigen::VectorXd v = use_llt ? Eigen::VectorXd(llt.solve(s_mm)) : Eigen::VectorXd(ldlt.solve(s_mm));
+            double denom = s_mm.dot(v) + 1e-8 / lam;
+            if (!v.allFinite() || !(denom > 1e-18) || !std::isfinite(denom)) { fold_ok[f] = 0; continue; }
+
+            Eigen::MatrixXd R_mm(ntr, out_dim);
+            std::vector<double> row_p(out_dim);
+            for (int it = 0; it < max_mc_it; ++it) {
+              for (int r = 0; r < ntr; ++r) {
+                double wi = sample_weight ? w_tr_vec[f](r) : 1.0;
+                double sr = s_mm(r);
+                double max_e = eta_nest(r, 0);
+                for (int c = 1; c < out_dim; ++c) {
+                  double ec = eta_nest(r, c);
+                  if (ec > max_e) max_e = ec;
+                }
+                double sum_exp = 0.0;
+                for (int c = 0; c < out_dim; ++c) {
+                  double ep = std::exp(std::clamp(eta_nest(r, c) - max_e, -60.0, 0.0));
+                  row_p[c] = ep;
+                  sum_exp += ep;
+                }
+                double inv_sum = (sum_exp > 0.0) ? (1.0 / sum_exp) : (1.0 / out_dim);
+                int cls = std::clamp(static_cast<int>(std::llround(y_tr[f](r))), 0, out_dim - 1);
+                for (int c = 0; c < out_dim; ++c) {
+                  double g_val = row_p[c] * inv_sum - ((c == cls) ? 1.0 : 0.0);
+                  R_mm(r, c) = (sr > 0.0) ? (sr * eta_nest(r, c) - wi * g_val / sr) : 0.0;
+                }
+              }
+
+              Eigen::MatrixXd U = use_llt ? Eigen::MatrixXd(llt.solve(R_mm)) : Eigen::MatrixXd(ldlt.solve(R_mm));
+              if (!U.allFinite()) { fold_ok[f] = 0; break; }
+              Eigen::VectorXd b_new = (U.transpose() * s_mm) / denom;
+              if (!b_new.allFinite()) { fold_ok[f] = 0; break; }
+              Eigen::MatrixXd Beta_new = U - v * b_new.transpose();
+              Eigen::MatrixXd Alpha_new = s_mm.asDiagonal() * Beta_new;
+              if (!Alpha_new.allFinite()) { fold_ok[f] = 0; break; }
+
+              Eigen::MatrixXd eta_new(ntr, out_dim);
+              math::gemm_f64_raw(false, false, ntr, out_dim, ntr,
+                                 K_tr[f].data(), ntr, Alpha_new.data(), ntr, eta_new.data(), ntr, 1.0, 0.0);
+              eta_new.rowwise() += b_new.transpose();
+
+              Eigen::MatrixXd Alpha_prev = Alpha;
+              Eigen::VectorXd b_prev = b;
+              Eigen::MatrixXd eta_prev = eta;
+              Eigen::MatrixXd d_eta_no_b = eta_new - eta_prev;
+              d_eta_no_b.rowwise() -= (b_new - b_prev).transpose();
+              double ip = (Alpha_nest - Alpha_new).cwiseProduct(d_eta_no_b).sum() + (b_nest - b_new).dot(b_new - b_prev);
+              bool restart = (ip > 0.0);
+              double t_next = restart ? 1.0 : (0.5 * (1.0 + std::sqrt(1.0 + 4.0 * t_nest * t_nest)));
+              double mom = restart ? 0.0 : ((t_nest - 1.0) / t_next);
+
+              double diff = (eta_new - eta_prev).norm() + (b_new - b_prev).norm();
+              Alpha = std::move(Alpha_new);
+              b = std::move(b_new);
+              eta = std::move(eta_new);
+              if (mom > 0.0) {
+                Alpha_nest.noalias() = Alpha + mom * (Alpha - Alpha_prev);
+                b_nest.noalias() = b + mom * (b - b_prev);
+                eta_nest.noalias() = eta + mom * (eta - eta_prev);
+                t_nest = t_next;
+              } else {
+                Alpha_nest = Alpha;
+                b_nest = b;
+                eta_nest = eta;
+                t_nest = 1.0;
+              }
+              if (diff < 1e-4 * std::max(1.0, eta.norm() + b.norm())) break;
+            }
+          }
+          if (!fold_ok[f]) continue;
+          Alpha_warm[f] = Alpha;
+          b_warm[f] = b;
+          eta_warm[f] = eta;
+          Alpha_folds[f] = std::move(Alpha);
+          b_folds[f] = std::move(b);
+          if (nf > 0) {
+            Eigen::MatrixXd pf = Eigen::MatrixXd::Zero(nf, out_dim);
+            if (ntr > 0) {
+              math::gemm_f64_raw(false, false, nf, out_dim, ntr,
+                                 K_vt[f].data(), nf, Alpha_folds[f].data(), ntr, pf.data(), nf, 1.0, 0.0);
+            }
+            for (int c = 0; c < out_dim; ++c) {
+              double bc = b_folds[f](c);
+              for (int r = 0; r < nf; ++r) oof_eta(fold_rows[f][r], c) = pf(r, c) + bc;
+            }
+          }
+        }
+
+        bool all_ok = true;
+        Eigen::MatrixXd Alpha_bar = Eigen::MatrixXd::Zero(N, out_dim);
+        Eigen::VectorXd b_sum = Eigen::VectorXd::Zero(out_dim);
+        for (int f = 0; f < k_folds; ++f) {
+          if (!fold_ok[f]) { all_ok = false; break; }
+          int ntr = static_cast<int>(tr_rows[f].size());
+          for (int c = 0; c < out_dim; ++c) {
+            const double* src = Alpha_folds[f].col(c).data();
+            double* dst = Alpha_bar.col(c).data();
+            for (int r = 0; r < ntr; ++r) dst[tr_rows[f][r]] += src[r];
+          }
+          b_sum += b_folds[f];
+        }
+        if (!all_ok) continue;
+        Alpha_bar /= static_cast<double>(k_folds);
+        Eigen::VectorXd b_bar = b_sum / static_cast<double>(k_folds);
+        Eigen::VectorXd b_prior_v(out_dim);
+        for (int c = 0; c < out_dim; ++c) b_prior_v(c) = base_logits[c];
+        Eigen::MatrixXd eta_diff = oof_eta - eta_prior;
+        Eigen::VectorXd b_diff = b_bar - b_prior_v;
+
+        bool improved_lam = false;
+        double iter_best_ll = std::numeric_limits<double>::infinity();
+        for (double alpha : alpha_grid) {
+          Eigen::MatrixXd cand = eta_prior + alpha * eta_diff;
+          double ll = math::compute_task_loss_from_eta(TaskType::Multiclass, N, out_dim, cand.data(), y_work.data(), sample_weight);
+          if (std::isfinite(ll)) {
+            iter_best_ll = std::min(iter_best_ll, ll);
+            if (ll < best_oof_ll - 1e-7) {
+              best_oof_ll = ll;
+              best_Alpha_bar = alpha * Alpha_bar;
+              best_b_bar = b_prior_v + alpha * b_diff;
+              best_oof_eta = cand;
+              selected_lam_rel = lam_rel_grid[li];
+              selected_lambda = lam_rel_grid[li] * tot_w_all * alpha_b;
+              improved_lam = true;
+            }
+          }
+        }
+
+        if (use_ts_refinement) {
+          double beta_opt = 1.0;
+          math::compute_ts_refinement(TaskType::Multiclass, N, out_dim, oof_eta.data(), y_work.data(), 1.0, &beta_opt, nullptr, nullptr, nullptr, sample_weight);
+          double beta_use = std::clamp(beta_opt, 0.1, 4.0);
+          Eigen::MatrixXd cand_ts = beta_use * oof_eta;
+          double ll_ts = math::compute_task_loss_from_eta(TaskType::Multiclass, N, out_dim, cand_ts.data(), y_work.data(), sample_weight);
+          if (std::isfinite(ll_ts)) {
+            iter_best_ll = std::min(iter_best_ll, ll_ts);
+            if (ll_ts < best_oof_ll - 1e-7) {
+              best_oof_ll = ll_ts;
+              best_Alpha_bar = beta_use * Alpha_bar;
+              best_b_bar = beta_use * b_bar;
+              best_oof_eta = cand_ts;
+              selected_lam_rel = lam_rel_grid[li];
+              selected_lambda = lam_rel_grid[li] * tot_w_all * alpha_b;
+              improved_lam = true;
+            }
+          }
+        }
+
+        if (improved_lam) {
+          stale_lam = 0;
+        } else {
+          stale_lam++;
+          int max_stale_lam = (N >= 100000) ? 1 : 2;
+          if (li <= 6 && stale_lam >= max_stale_lam && iter_best_ll > best_oof_ll + std::max(1e-12, 2e-4 * std::abs(best_oof_ll))) break;
+        }
+      }
+
+      reconstruct_weights(best_Alpha_bar, best_b_bar);
+      train_loo_eta = best_oof_eta;
+      return;
+    }
 
     if (task == TaskType::Regression) {
       // Streaming chunked Regression Gram + Batched Multi-Lambda OOF Prediction (P10)

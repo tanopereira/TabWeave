@@ -3019,6 +3019,7 @@ class ModulatedTrunk {
 public:
   TaskType task = TaskType::Regression;
   int n_cols = 0;
+  std::vector<int> raw_cols;
   int n_miss_cols = 0;
   int n_te_cols = 0;
   int out_dim = 1;
@@ -3096,18 +3097,20 @@ public:
     Eigen::MatrixXf X_st(N, d_static);
     if (N <= 0 || d_static <= 0) return X_st;
 
+    const int n_raw_in = raw_cols.empty() ? n_cols : static_cast<int>(raw_cols.size());
     const int n_knots = static_cast<int>(knots.size());
-    const int miss_off = n_cols;
+    const int miss_off = n_raw_in;
     const int te_off = miss_off + n_miss_cols;
     const int knot_off = te_off + n_te_cols;
     const bool has_qnorm = (static_cast<int>(qnorm_col_nbins.size()) == n_cols);
 
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (n_cols >= 4 && N >= 256)
+#pragma omp parallel for schedule(static) if (n_raw_in >= 4 && (N >= 256 || static_cast<int64_t>(n_raw_in) * N >= 65536))
 #endif
-    for (int j = 0; j < n_cols; ++j) {
+    for (int u = 0; u < n_raw_in; ++u) {
+      int j = raw_cols.empty() ? u : raw_cols[u];
       float g = static_cast<float>(eb_gate(j));
-      float* dst = X_st.col(j).data();
+      float* dst = X_st.col(u).data();
       if (has_qnorm && qnorm_col_nbins[j] > 0) {
         for (int i = 0; i < N; ++i) dst[i] = eval_qnorm_col(grid, j, i) * g;
       } else {
@@ -3249,6 +3252,7 @@ public:
   struct InputBundle {
     int N = 0;
     int n_cols = 0;
+    std::vector<int> raw_cols;
     int n_miss_cols = 0;
     int n_te_cols = 0;
     int n_ple = 0;
@@ -3339,6 +3343,13 @@ public:
         if (comb_imp[a] != comb_imp[c]) return comb_imp[a] > comb_imp[c];
         return a < c;
       });
+
+      if (b.n_cols > 1024) {
+        int k_raw = std::min(b.n_cols, std::clamp(std::max(256, 2 * N), 256, 1024));
+        b.raw_cols.assign(order.begin(), order.begin() + k_raw);
+        std::sort(b.raw_cols.begin(), b.raw_cols.end());
+        b.n_miss_cols = std::min(b.n_miss_cols, 256);
+      }
 
       for (int u = 0; u < b.n_cols; ++u) {
         int j = order[u];
@@ -3453,13 +3464,15 @@ public:
         }
       }
 
+      const int n_raw_in = b.raw_cols.empty() ? b.n_cols : static_cast<int>(b.raw_cols.size());
       int n_knot_cols = 2 * static_cast<int>(b.knots.size());
-      b.d_static = std::max(1, b.n_cols + b.n_miss_cols + b.n_te_cols + n_knot_cols);
+      b.d_static = std::max(1, n_raw_in + b.n_miss_cols + b.n_te_cols + n_knot_cols);
       b.d_train = b.n_ple * SubTrunk::kPleEmb + b.n_per * b.d_proj + b.d_cat_emb;
       b.d_in = std::max(1, b.d_static + b.d_train);
 
       ModulatedTrunk spec;
       spec.n_cols = b.n_cols;
+      spec.raw_cols = b.raw_cols;
       spec.n_miss_cols = b.n_miss_cols;
       spec.n_te_cols = b.n_te_cols;
       spec.d_static = b.d_static;
@@ -3480,7 +3493,7 @@ public:
       Eigen::MatrixXf X_st_raw = spec.build_static_inputs(grid, false, true);
       b.knot_mean = Eigen::VectorXd::Zero(n_knot_cols);
       b.knot_inv_std = Eigen::VectorXd::Ones(n_knot_cols);
-      int knot_offset = b.n_cols + b.n_miss_cols + b.n_te_cols;
+      int knot_offset = n_raw_in + b.n_miss_cols + b.n_te_cols;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if (n_knot_cols >= 4 && N >= 256)
 #endif
@@ -3610,6 +3623,7 @@ public:
     const int N = bundle.N;
     task = task_type;
     n_cols = bundle.n_cols;
+    raw_cols = bundle.raw_cols;
     n_miss_cols = bundle.n_miss_cols;
     n_te_cols = bundle.n_te_cols;
     out_dim = (task == TaskType::Multiclass) ? std::max(2, num_classes) : 1;

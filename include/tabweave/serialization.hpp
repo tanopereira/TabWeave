@@ -20,7 +20,7 @@ class TabWeaveModel;
 
 namespace detail {
 
-constexpr uint32_t kSerializationVersion = 4u;
+constexpr uint32_t kSerializationVersion = 5u;
 constexpr uint8_t kSerializationMagic[4] = {'T', 'W', 'V', '1'};
 
 inline uint64_t fnv1a_64(const uint8_t* data, size_t len) noexcept {
@@ -928,6 +928,7 @@ inline void write_modulated_trunk(BinWriter& w, const ModulatedTrunk& mt) {
   w.write_bool(mt.active_model);
   w.write_bool(mt.use_film_cfg);
   w.write_i32(mt.n_layers);
+  w.write_pod_vec(mt.raw_cols);
 }
 
 inline void read_modulated_trunk(BinReader& r, ModulatedTrunk& mt, uint32_t ver) {
@@ -1003,6 +1004,8 @@ inline void read_modulated_trunk(BinReader& r, ModulatedTrunk& mt, uint32_t ver)
   mt.active_model = r.read_bool();
   mt.use_film_cfg = r.read_bool();
   mt.n_layers = (ver >= 4u) ? r.read_i32() : 2;
+  if (ver >= 5u) r.read_pod_vec(mt.raw_cols);
+  else mt.raw_cols.clear();
 }
 
 inline void write_uncertainty_head(BinWriter& w, const CalibratedUncertaintyHead& uh) {
