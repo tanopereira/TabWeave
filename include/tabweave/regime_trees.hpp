@@ -450,7 +450,7 @@ public:
       Eigen::MatrixXd v_delta_A = out_A.val_eta_work - val_base_work;
       Eigen::MatrixXd v_delta_B = out_B.val_eta_work - val_prior_work;
       Eigen::MatrixXd v_delta_base = val_base_work - val_prior_work;
-      resolve_dual_weights(n_val, y_val_work, val_prior_work, v_delta_base, v_delta_A, v_delta_B, &dual_val_work, nullptr);
+      resolve_dual_weights(n_val, y_val_work, val_prior_work, v_delta_base, v_delta_A, v_delta_B, &dual_val_work, nullptr, true);
       dual_oob_work = prior_work + w_base * delta_base + w_A * delta_A + w_B * delta_B;
       if (task != TaskType::Multiclass && std::abs(w_bias) > 1e-12) {
         dual_oob_work.array() += w_bias;
@@ -948,14 +948,23 @@ private:
       Eigen::MatrixXd best_val_work;
       int stale_rounds = 0;
       // Independent external-val tracker (used to detect non-IID shift & promote val checkpoint)
+      double init_oob_loss = 0.0;
+      double init_oob_ts_beta = 1.0;
+      double init_val_ts_beta = 1.0;
       double val_best_loss = 0.0;
       double val_prev_ts_beta = 1.0;
+      double val_best_ts_beta = 1.0;
+      double oob_at_val_best_loss = 0.0;
+      double oob_at_val_best_ts_beta = 1.0;
       int val_best_round = 0;
       size_t val_best_tree_count = 0;
       size_t val_best_knot_count = 0;
       Eigen::MatrixXd val_best_oob_work;
       Eigen::MatrixXd val_best_eta_work;
       int val_stale_rounds = 0;
+      int diverge_hits = 0;
+      int stall_hits = 0;
+      int transfer_hits = 0;
       std::vector<std::vector<int>> fold_col_cand;
       std::vector<std::vector<int>> fold_pool;
       std::vector<std::vector<int>> fold_sub_idx;
@@ -973,6 +982,8 @@ private:
       S[s].prev_ts_beta = 1.0;
       double init_oob_loss = eval_oob_loss(N, S[s].oob_eta_work.data(), y_work.data(),
                                            &ts_ctx, &S[s].prev_ts_beta, &S[s].best_raw_loss, sample_weight);
+      S[s].init_oob_loss = init_oob_loss;
+      S[s].init_oob_ts_beta = S[s].prev_ts_beta;
       S[s].best_oob_work = S[s].oob_eta_work;
       if (has_ext_val) {
         S[s].val_eta_work = *(*val_bases)[s];
@@ -980,8 +991,15 @@ private:
         S[s].val_prev_ts_beta = 1.0;
         S[s].val_best_loss = eval_oob_loss(n_val, S[s].val_eta_work.data(), y_val_work->data(),
                                            &val_ts_ctx, &S[s].val_prev_ts_beta, nullptr, nullptr);
+        S[s].init_val_ts_beta = S[s].val_prev_ts_beta;
+        S[s].val_best_ts_beta = S[s].val_prev_ts_beta;
+        S[s].oob_at_val_best_loss = init_oob_loss;
+        S[s].oob_at_val_best_ts_beta = S[s].prev_ts_beta;
         S[s].val_best_oob_work = S[s].oob_eta_work;
         S[s].val_best_eta_work = S[s].val_eta_work;
+        S[s].diverge_hits = 0;
+        S[s].stall_hits = 0;
+        S[s].transfer_hits = 0;
       }
       S[s].best_loss = S[s].use_ext_val_es ? S[s].val_best_loss : init_oob_loss;
       S[s].fold_col_cand.resize(k_folds);
@@ -1327,28 +1345,87 @@ private:
           double veps = std::max(1e-12, 1e-6 * std::abs(S[s].val_best_loss));
           if (std::isfinite(val_loss) && (val_loss < S[s].val_best_loss - veps)) {
             S[s].val_best_loss = val_loss;
+            S[s].val_best_ts_beta = S[s].val_prev_ts_beta;
+            S[s].oob_at_val_best_loss = oob_loss;
+            S[s].oob_at_val_best_ts_beta = S[s].prev_ts_beta;
             S[s].val_best_round = static_cast<int>(out_trees_ptrs[s]->size()) / std::max(1, k_folds * out_dim);
             S[s].val_best_tree_count = out_trees_ptrs[s]->size();
             S[s].val_best_knot_count = S[s].all_knots.size();
             S[s].val_best_oob_work = S[s].oob_eta_work;
             S[s].val_best_eta_work = S[s].val_eta_work;
             S[s].val_stale_rounds = 0;
+            S[s].diverge_hits = 0;
+            S[s].stall_hits = 0;
+            S[s].transfer_hits = 0;
           } else {
             S[s].val_stale_rounds++;
           }
-          // Auto-detect non-IID group/temporal leakage when internal OOB diverges from external val
-          if (!S[s].use_ext_val_es && cur_rnd >= 15) {
+          // Auto-detect non-IID group/temporal leakage via paired-t divergence, OOB-vs-ExtVal stall, and transfer-gap test
+          if (!S[s].use_ext_val_es && cur_rnd >= 20 && n_val >= 128) {
             double oob_d = to_raw_metric(oob_loss);
             double val_d = to_raw_metric(val_loss);
-            double gap_thr = (task == TaskType::Regression) ? 1.15 : 1.18;
-            bool ratio_shift = (n_val >= 200) && std::isfinite(oob_d) && std::isfinite(val_d) &&
-                               (oob_d > 1e-9) && (val_d > gap_thr * oob_d) &&
-                               (S[s].val_stale_rounds >= std::max(4, eff_patience / 3) || val_d > 1.35 * oob_d);
-            bool degrade_shift = (n_val >= 64) && (cur_rnd >= 20) &&
-                                 (S[s].val_stale_rounds >= eff_patience) &&
-                                 (S[s].val_best_loss > 1e-12) &&
-                                 (val_loss > S[s].val_best_loss * 1.015);
-            if (ratio_shift || degrade_shift) {
+            double val_best_d = to_raw_metric(S[s].val_best_loss);
+            double oob_at_vb_d = to_raw_metric(S[s].oob_at_val_best_loss);
+
+            double t_val_worse = 0.0;
+            double t_oob_better = 0.0;
+            double z_transfer = 0.0;
+            bool diverge_now = false;
+            bool stall_now = false;
+            bool transfer_now = false;
+            int min_stale = std::max(4, eff_patience / 3);
+            if (S[s].val_stale_rounds >= min_stale &&
+                std::isfinite(oob_d) && std::isfinite(val_d) && std::isfinite(val_best_d)) {
+              math::PairedOOFResult pr_oob = math::eval_paired_oof_improvement(
+                  task, N, out_dim, S[s].val_best_oob_work.data(), S[s].oob_eta_work.data(),
+                  y_work.data(), S[s].oob_at_val_best_ts_beta, S[s].prev_ts_beta, sample_weight);
+              t_oob_better = pr_oob.t_stat;
+
+              if (std::isfinite(t_oob_better) && pr_oob.mean_d > 0.0 && t_oob_better >= 2.0) {
+                math::PairedOOFResult pr_val = math::eval_paired_oof_improvement(
+                    task, n_val, out_dim, S[s].val_best_eta_work.data(), S[s].val_eta_work.data(),
+                    y_val_work->data(), S[s].val_best_ts_beta, S[s].val_prev_ts_beta, nullptr);
+                t_val_worse = -pr_val.t_stat;
+
+                // Trigger 1: ExtVal gets statistically significantly worse while OOB improves
+                double t_val_thr = (n_val < 300) ? 3.0 : ((n_val < 1000) ? 2.6 : 2.3);
+                diverge_now = (val_best_d > 1e-9) && (val_d > val_best_d * 1.005) &&
+                              std::isfinite(t_val_worse) && (pr_val.mean_d < 0.0) && (t_val_worse >= t_val_thr);
+
+                // Trigger 2: OOB keeps dropping substantially (>= 4%, t >= 3.0) while ExtVal stalls flat
+                if (n_val >= 200 && S[s].val_stale_rounds >= std::max(6, eff_patience / 2) &&
+                    S[s].stale_rounds < std::max(3, eff_patience / 2) &&
+                    oob_at_vb_d > 1e-9 && oob_d < 0.96 * oob_at_vb_d && t_oob_better >= 3.0) {
+                  stall_now = (pr_val.mean_d <= 0.0);
+                }
+              }
+            }
+            // Trigger 3: Cumulative transfer-gap since round 0 (outlier-invariant & immune to val_best tick resets)
+            if (n_val >= 200 && S[s].val_stale_rounds >= std::max(3, eff_patience / 4) &&
+                S[s].init_oob_loss > 1e-12 && std::isfinite(oob_loss) &&
+                oob_loss < 0.85 * S[s].init_oob_loss) {
+              math::PairedOOFResult pr_oob_init = math::eval_paired_oof_improvement(
+                  task, N, out_dim, bases[s]->data(), S[s].oob_eta_work.data(),
+                  y_work.data(), S[s].init_oob_ts_beta, S[s].prev_ts_beta, sample_weight);
+              if (std::isfinite(pr_oob_init.t_stat) && pr_oob_init.mean_d > 0.0 && pr_oob_init.t_stat >= 4.0) {
+                math::PairedOOFResult pr_val_init = math::eval_paired_oof_improvement(
+                    task, n_val, out_dim, (*val_bases)[s]->data(), S[s].val_eta_work.data(),
+                    y_val_work->data(), S[s].init_val_ts_beta, S[s].val_prev_ts_beta, nullptr);
+                double se_diff = std::hypot(pr_oob_init.raw_se, pr_val_init.raw_se);
+                z_transfer = (se_diff > 1e-12) ? ((pr_oob_init.mean_d - pr_val_init.mean_d) / se_diff) : 0.0;
+                transfer_now = std::isfinite(pr_val_init.mean_d) && std::isfinite(z_transfer) &&
+                               (pr_val_init.mean_d < 0.40 * pr_oob_init.mean_d) &&
+                               (z_transfer >= 3.0);
+              }
+            }
+            S[s].diverge_hits = diverge_now ? (S[s].diverge_hits + 1) : 0;
+            S[s].stall_hits = stall_now ? (S[s].stall_hits + 1) : 0;
+            S[s].transfer_hits = transfer_now ? (S[s].transfer_hits + 1) : 0;
+            bool diverge_shift = (S[s].diverge_hits >= 2);
+            bool stall_shift = (S[s].stall_hits >= 2);
+            bool transfer_shift = (S[s].transfer_hits >= 2);
+
+            if (diverge_shift || stall_shift || transfer_shift) {
               S[s].use_ext_val_es = true;
               S[s].best_loss = S[s].val_best_loss;
               S[s].best_round = S[s].val_best_round;
@@ -1358,9 +1435,31 @@ private:
               S[s].best_val_work = S[s].val_best_eta_work;
               S[s].stale_rounds = S[s].val_stale_rounds;
               if (cfg.verbose >= 1) {
+                const char* reason = diverge_shift ? "diverge" : (stall_shift ? "oob-stall" : "transfer-gap");
                 math::log_line(cfg.log_fn,
-                               "      [%s | %s] Non-IID shift detected at rnd %d (OOB %s=%.4f vs ExtVal=%.4f) -> switching ES to ExtVal (best_rnd=%d)\n",
-                               cfg.log_label, s_lbl, cur_rnd, metric_lbl, oob_d, val_d, S[s].best_round);
+                               "      [%s | %s] Non-IID shift (%s) at rnd %d (OOB %s=%.4f vs %.4f@best, ExtVal=%.4f, t_val=%+.2f, t_oob=%+.2f, z_tr=%.2f) -> switching ES to ExtVal (best_rnd=%d)\n",
+                               cfg.log_label, s_lbl, reason, cur_rnd, metric_lbl,
+                               oob_d, oob_at_vb_d, val_d, t_val_worse, t_oob_better, z_transfer, S[s].best_round);
+              }
+              if (n_streams > 1) {
+                for (int os = 0; os < n_streams; ++os) {
+                  if (os != s && S[os].active && !S[os].use_ext_val_es && !S[os].in_cooldown) {
+                    S[os].use_ext_val_es = true;
+                    S[os].best_loss = S[os].val_best_loss;
+                    S[os].best_round = S[os].val_best_round;
+                    S[os].best_tree_count = S[os].val_best_tree_count;
+                    S[os].best_knot_count = S[os].val_best_knot_count;
+                    S[os].best_oob_work = S[os].val_best_oob_work;
+                    S[os].best_val_work = S[os].val_best_eta_work;
+                    S[os].stale_rounds = S[os].val_stale_rounds;
+                    if (cfg.verbose >= 1) {
+                      const char* os_lbl = (os < static_cast<int>(stream_names.size())) ? stream_names[os] : "Direct";
+                      math::log_line(cfg.log_fn,
+                                     "      [%s | %s] Syncing ES to ExtVal with sibling stream (best_rnd=%d)\n",
+                                     cfg.log_label, os_lbl, S[os].best_round);
+                    }
+                  }
+                }
               }
             }
           }
@@ -1613,7 +1712,8 @@ private:
                             const Eigen::MatrixXd& delta_A,
                             const Eigen::MatrixXd& delta_B,
                             Eigen::MatrixXd* out_cv_oof = nullptr,
-                            const double* sample_weight = nullptr) {
+                            const double* sample_weight = nullptr,
+                            bool conservative_ext_val = false) {
     Eigen::MatrixXd eta_A = prior_work + delta_base + delta_A;
     Eigen::MatrixXd eta_B = prior_work + delta_B;
     double loss_A = eval_oob_loss(N, eta_A.data(), y_work.data(), nullptr, nullptr, nullptr, sample_weight);
@@ -1633,8 +1733,10 @@ private:
     auto solve_fold = [&](const std::vector<int>& rows, double pen_rel,
                           double& ob, double& ow_base, double& ow_a, double& ow_b) {
       double w[4] = {w_anchor[0], w_anchor[1], w_anchor[2], w_anchor[3]};
-      const double lo[4] = {(task == TaskType::Multiclass) ? 0.0 : -1.0, 0.0, 0.0, 0.0};
-      const double hi[4] = {(task == TaskType::Multiclass) ? 0.0 : 1.0, 1.25, 1.25, 1.25};
+      const bool no_bias = (task == TaskType::Multiclass) || conservative_ext_val;
+      const double w_cap = conservative_ext_val ? 1.0 : 1.25;
+      const double lo[4] = {no_bias ? 0.0 : -1.0, 0.0, 0.0, 0.0};
+      const double hi[4] = {no_bias ? 0.0 : 1.0, w_cap, w_cap, w_cap};
       std::vector<double> e_row(out_dim), p_row(out_dim);
       for (int it = 0; it < 5; ++it) {
         Eigen::Matrix4d H_mat = Eigen::Matrix4d::Zero();
@@ -1723,7 +1825,11 @@ private:
       ob = w[0]; ow_base = w[1]; ow_a = w[2]; ow_b = w[3];
     };
 
-    const double pen_grid[4] = {0.01, 0.05, 0.25, 1.0};
+    const double pen_grid[4] = {
+        conservative_ext_val ? 0.10 : 0.01,
+        conservative_ext_val ? 0.40 : 0.05,
+        conservative_ext_val ? 1.5 : 0.25,
+        conservative_ext_val ? 6.0 : 1.0};
     std::vector<int> dual_fold = math::make_stratified_folds(
         y_work.data(), task, N, k_folds, static_cast<uint64_t>(cfg.fold_perm_seed + 1307));
     std::vector<std::vector<int>> tr_r(k_folds), va_r(k_folds);

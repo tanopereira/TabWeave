@@ -1890,6 +1890,8 @@ struct PairedOOFResult {
   double t_stat = 0.0;
   double ref_loss = 0.0;
   double cand_loss = 0.0;
+  double se = 0.0;
+  double raw_se = 0.0;
 };
 
 // Strictly deterministic fixed-block paired OOF improvement evaluation with MAD Winsorized SE for Regression
@@ -1993,6 +1995,7 @@ inline PairedOOFResult eval_paired_oof_improvement(TaskType task, int N, int out
   }
 
   double var_d = std::max(0.0, sum_d2 * inv_n - res.mean_d * res.mean_d);
+  double raw_var_d = var_d;
   if (task == TaskType::Regression && N >= 40) {
     int ns = std::min(N, 4096);
     std::vector<double> sub_d(ns);
@@ -2035,6 +2038,8 @@ inline PairedOOFResult eval_paired_oof_improvement(TaskType task, int N, int out
     if (std::isfinite(var_w) && var_w > 0.0) var_d = std::min(var_d, var_w);
   }
   double se = std::sqrt(std::max(1e-24, var_d * inv_eff_n));
+  res.se = se;
+  res.raw_se = std::sqrt(std::max(1e-24, raw_var_d * inv_eff_n));
   res.t_stat = res.mean_d / se;
   return res;
 }

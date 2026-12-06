@@ -847,6 +847,44 @@ public:
     Eigen::MatrixXd val_dir_eta = w1_aligned_val;
     Eigen::MatrixXd val_res_psi_nn, val_dir_psi_nn;
     Eigen::VectorXd val_res_sig, val_dir_sig;
+    bool val_w1_prepped = false;
+    auto prep_val_w1_feats = [&]() {
+      if (!has_ext_val || val_w1_prepped) return;
+      Eigen::MatrixXd d_leaf_v_tmp;
+      wave1_leaf.predict_delta(val_grid, &val_psi, d_leaf_v_tmp, &w1_val_u, &w1_val_std, &val_base_eta);
+      val_tree_delta = w1_aligned_val - val_base_eta;
+      val_prior_eta = build_prior_eta_mat(n_val);
+      val_w1_prepped = true;
+    };
+    auto compute_val_nn_preds = [&]() {
+      if (!has_ext_val) return;
+      if (trunk.active_model) {
+        Eigen::MatrixXd d_res_v;
+        trunk.predict_delta(val_grid, w1_val_u, val_tree_delta, w1_val_std, d_res_v,
+                            &val_res_psi_nn, &val_res_sig);
+        val_res_eta = w1_aligned_val + d_res_v;
+      } else {
+        val_res_eta = w1_aligned_val;
+        val_res_psi_nn = Eigen::MatrixXd(n_val, 0);
+        val_res_sig = Eigen::VectorXd::Zero(n_val);
+      }
+      if (direct_trunk.active_model) {
+        Eigen::MatrixXd empty_m, d_dir_v;
+        Eigen::VectorXd empty_v;
+        direct_trunk.predict_delta(val_grid, empty_m, Eigen::MatrixXd::Zero(n_val, out_dim),
+                                   empty_v, d_dir_v, &val_dir_psi_nn, &val_dir_sig);
+        val_dir_eta = val_prior_eta + d_dir_v;
+      } else {
+        val_dir_eta = val_prior_eta;
+        val_dir_psi_nn = Eigen::MatrixXd(n_val, 0);
+        val_dir_sig = Eigen::VectorXd::Zero(n_val);
+      }
+      eta_s3_val = (direct_trunk.active_model && s3_dir_blend > 1e-9)
+                       ? ((s3_dir_blend >= 0.999)
+                              ? val_dir_eta
+                              : ((1.0 - s3_dir_blend) * val_res_eta + s3_dir_blend * val_dir_eta))
+                       : val_res_eta;
+    };
     s3_dir_blend = 0.0;
     if (s2_saturated) {
       trunk.reset_inactive(n_train, cfg.task, out_dim, t_cfg);
@@ -863,10 +901,7 @@ public:
       Eigen::MatrixXd tree_delta = w1_aligned_oob - anchor.train_loo_eta;
       ExternalTrunkVal tr_ext_val;
       if (non_iid_shift) {
-        Eigen::MatrixXd d_leaf_v_tmp;
-        wave1_leaf.predict_delta(val_grid, &val_psi, d_leaf_v_tmp, &w1_val_u, &w1_val_std, &val_base_eta);
-        val_tree_delta = w1_aligned_val - val_base_eta;
-        val_prior_eta = build_prior_eta_mat(n_val);
+        prep_val_w1_feats();
         tr_ext_val.grid = &val_grid;
         tr_ext_val.y_raw = y_val;
         tr_ext_val.n = n_val;
@@ -886,27 +921,7 @@ public:
       direct_trunk_best_epoch = dir_res.avg_best_epoch;
 
       if (non_iid_shift) {
-        if (trunk.active_model) {
-          Eigen::MatrixXd d_res_v;
-          trunk.predict_delta(val_grid, w1_val_u, val_tree_delta, w1_val_std, d_res_v,
-                              &val_res_psi_nn, &val_res_sig);
-          val_res_eta = w1_aligned_val + d_res_v;
-        } else {
-          val_res_eta = w1_aligned_val;
-          val_res_psi_nn = Eigen::MatrixXd(n_val, 0);
-          val_res_sig = Eigen::VectorXd::Zero(n_val);
-        }
-        if (direct_trunk.active_model) {
-          Eigen::MatrixXd empty_m, d_dir_v;
-          Eigen::VectorXd empty_v;
-          direct_trunk.predict_delta(val_grid, empty_m, Eigen::MatrixXd::Zero(n_val, out_dim),
-                                     empty_v, d_dir_v, &val_dir_psi_nn, &val_dir_sig);
-          val_dir_eta = val_prior_eta + d_dir_v;
-        } else {
-          val_dir_eta = val_prior_eta;
-          val_dir_psi_nn = Eigen::MatrixXd(n_val, 0);
-          val_dir_sig = Eigen::VectorXd::Zero(n_val);
-        }
+        compute_val_nn_preds();
       }
 
       // 1D CV-validated Step-3 blend of ResidualMLP & DirectTabM via unified paired-t gate
@@ -1121,6 +1136,14 @@ public:
         }
       }
 
+      const bool s4_shift = non_iid_shift || (has_ext_val && w2a.non_iid_shift_detected);
+      if (s4_shift && !non_iid_shift) {
+        prep_val_w1_feats();
+        if (!s2_saturated) {
+          compute_val_nn_preds();
+        }
+      }
+
       if (time_expired()) {
         stopped_early_by_time_limit = true;
         wave2_rounds = 0;
@@ -1207,7 +1230,7 @@ public:
         EncodedGrid refine_val_grid;
         ExternalValData ref_ext_val;
         const Eigen::MatrixXd* val_psi_w2 = nullptr;
-        if (non_iid_shift) {
+        if (s4_shift) {
           const Eigen::MatrixXd* refine_psi_nn_v = (refine_psi_nn_src == 1)
                                                        ? &val_res_psi_nn
                                                        : ((refine_psi_nn_src == 2) ? &val_dir_psi_nn : nullptr);
@@ -1227,7 +1250,7 @@ public:
         }
         w2b = wave2_latent.fit(refine_grid_spec, refine_train_grid, y_train, eta_s3_combined,
                                psi_w2, cfg.task, out_dim, w2_cfg, cfg.seed + 37, w_ptr,
-                               non_iid_shift ? &ref_ext_val : nullptr);
+                               s4_shift ? &ref_ext_val : nullptr);
         wave2_rounds = w2b.best_rounds;
         if (has_deadline && Clock::now() >= w2_cfg.deadline) {
           stopped_early_by_time_limit = true;
@@ -1235,6 +1258,7 @@ public:
       }
     }
 
+    const bool blend_shift = non_iid_shift || (has_ext_val && w2a.non_iid_shift_detected);
     Eigen::MatrixXd d_w1 = w1_aligned_oob - anchor.train_loo_eta;
     Eigen::MatrixXd d_res_nn = s2_saturated ? Eigen::MatrixXd(Eigen::MatrixXd::Zero(n_train, out_dim))
                                             : Eigen::MatrixXd(tr_res.train_oob_eta - w1_aligned_oob);
@@ -1246,7 +1270,7 @@ public:
                                               : Eigen::MatrixXd(w2b.train_oob_eta - eta_s3_combined);
     Eigen::MatrixXd cons_oob_eta;
     Eigen::MatrixXd cons_val_eta;
-    if (non_iid_shift) {
+    if (blend_shift) {
       Eigen::MatrixXd vd_w1 = w1_aligned_val - val_base_eta;
       Eigen::MatrixXd vd_res_nn = s2_saturated ? Eigen::MatrixXd(Eigen::MatrixXd::Zero(n_val, out_dim))
                                                : Eigen::MatrixXd(val_res_eta - w1_aligned_val);
@@ -1257,7 +1281,7 @@ public:
       Eigen::MatrixXd vd_reftrees = s2_saturated ? Eigen::MatrixXd(Eigen::MatrixXd::Zero(n_val, out_dim))
                                                  : Eigen::MatrixXd(w2b.val_eta - eta_s3_val);
       fit_consolidation(n_val, y_val, val_base_eta, vd_w1, vd_res_nn, vd_dir_nn, vd_obv, vd_reftrees,
-                        s3_dir_blend, w1_val_std, &cons_val_eta, nullptr);
+                        s3_dir_blend, w1_val_std, &cons_val_eta, nullptr, true);
       cons_oob_eta = cons_w[0] * anchor.train_loo_eta + cons_w[1] * d_w1 + cons_w[2] * d_res_nn +
                      cons_w[3] * d_dir_nn + cons_w[4] * d_obv + cons_w[5] * d_reftrees;
       if (use_consolidation && std::abs(cons_w_gate) > 1e-9 && w1.train_tree_std.size() == n_train) {
@@ -1275,14 +1299,14 @@ public:
 
     double t_coevo = elapsed_s(t_w20, Clock::now());
     if (cfg.verbose >= 1) {
-      double s5_m = non_iid_shift
+      double s5_m = blend_shift
                         ? math::compute_eval_metric(cfg.task, n_val, out_dim, cons_val_eta.data(), y_val, use_ts, nullptr)
                         : math::compute_eval_metric(cfg.task, n_train, out_dim, cons_oob_eta.data(), y_train, use_ts, w_ptr);
       math::log_line(cfg.log_fn,
                      "    [TabWeave C++ %s] Step 4/4 (FinalBlend) | refine=(obv=%d,ref=%d), w=[%.2f,%.2f,%.2f,%.2f,%.2f,%.2f], gate=%+.2f | %s %s: %.4f (%.3fs)\n",
                      tname, wave1_obv_rounds, wave2_rounds,
                      cons_w[0], cons_w[1], cons_w[2], cons_w[3], cons_w[4], cons_w[5], cons_w_gate,
-                     non_iid_shift ? "ExtVal" : "OOB", mname, s5_m, t_coevo);
+                     blend_shift ? "ExtVal" : "OOB", mname, s5_m, t_coevo);
     }
 
     {
@@ -1291,7 +1315,7 @@ public:
                                 (w1.train_tree_std.size() == n_train) ? &w1.train_tree_std : nullptr,
                                 &nn_std_s5);
     }
-    if (non_iid_shift) {
+    if (blend_shift) {
       calibrate_temperature(n_val, y_val, cons_val_eta, tname, nullptr, true);
     } else {
       calibrate_temperature(n_train, y_train, cons_oob_eta, tname, w_ptr);
@@ -1966,7 +1990,8 @@ private:
                          double s3_dir_blend_prior,
                          const Eigen::VectorXd& train_tree_std,
                          Eigen::MatrixXd* out_cons_oob_eta = nullptr,
-                         const double* sample_weight = nullptr) {
+                         const double* sample_weight = nullptr,
+                         bool conservative_ext_val = false) {
     use_consolidation = true;
     cons_bias = 0.0;
     cons_w[0] = 1.0; cons_w[1] = 1.0;
@@ -2051,7 +2076,8 @@ private:
     double best_beta = base_beta;
     double best_cv_loss = base_loss;
 
-    const double prior_t_min = (N < 600) ? 2.15 : ((N < 2000) ? 1.80 : ((N < 10000) ? 1.55 : 1.35));
+    const double prior_t_min = ((N < 600) ? 2.15 : ((N < 2000) ? 1.80 : ((N < 10000) ? 1.55 : 1.35))) +
+                               (conservative_ext_val ? 0.35 : 0.0);
     const double min_rel_imp = std::max(1e-12, 1e-5 * std::abs(base_loss));
     auto try_prior_cand = [&](const double cand_w[6]) {
       Eigen::MatrixXd cand_ep = make_prefix_ep(cand_w);
@@ -2074,7 +2100,7 @@ private:
     for (int m_res = 0; m_res <= 1; ++m_res) {
       if (m_res && !comp_active[2]) continue;
       for (int m_ref = 0; m_ref <= 1; ++m_ref) {
-        if (m_ref && !comp_active[5]) continue;
+        if (m_ref && (!comp_active[5] || conservative_ext_val)) continue;
         for (int id = 0; id < 5; ++id) {
           if (id > 0 && !comp_active[3]) continue;
           double wd_c = w_dir_grid[id];
@@ -2083,6 +2109,7 @@ private:
             if (io > 0 && !comp_active[4]) continue;
             if (m_res == 0 && m_ref == 0 && id == 0 && io == 0) continue;
             if (io > 0 && m_res == 0 && wd_c + w_obv_grid[io] > 1.05) continue;
+            if (conservative_ext_val && (wr_c + wd_c + w_obv_grid[io] > 1.001)) continue;
             double cand_w[6] = {w_prior[0], w_prior[1], wr_c, wd_c, w_obv_grid[io], m_ref ? 1.0 : 0.0};
             try_prior_cand(cand_w);
           }
@@ -2092,11 +2119,28 @@ private:
     if (s3_dir_blend_prior > 1e-6 && comp_active[3] && (!comp_active[2] || s3_dir_blend_prior >= 0.10)) {
       double cand_w[6] = {w_prior[0], w_prior[1],
                           comp_active[2] ? (1.0 - s3_dir_blend_prior) : 0.0,
-                          s3_dir_blend_prior, w_prior[4], w_prior[5]};
+                          s3_dir_blend_prior, conservative_ext_val ? 0.0 : w_prior[4],
+                          conservative_ext_val ? 0.0 : w_prior[5]};
+      try_prior_cand(cand_w);
+    }
+    if (conservative_ext_val && comp_active[5]) {
+      double cand_w[6] = {w_prior[0], w_prior[1],
+                          comp_active[2] ? (1.0 - s3_dir_blend_prior) : 0.0,
+                          comp_active[3] ? s3_dir_blend_prior : 0.0, 0.0, 1.0};
       try_prior_cand(cand_w);
     }
 
     for (int m = 0; m < 6; ++m) cons_w[m] = w_prior[m];
+    if (conservative_ext_val) {
+      if (out_cons_oob_eta) {
+        if (cfg.task == TaskType::Regression) {
+          *out_cons_oob_eta = best_ep.array() * y_s + y_m;
+        } else {
+          *out_cons_oob_eta = std::move(best_ep);
+        }
+      }
+      return;
+    }
 
     const int K_cv = 5;
     std::vector<int> fold_of = math::make_stratified_folds(
@@ -2110,14 +2154,19 @@ private:
       }
     }
 
-    const double pen_grid[4] = {1.0, 4.0, 16.0, 64.0};
-    const double qp_t_min = (N < 600) ? 2.00 : ((N < 2000) ? 1.65 : ((N < 10000) ? 1.45 : 1.28));
-    const double lo[8] = {
-        (cfg.task == TaskType::Regression) ? -1.0 : ((cfg.task == TaskType::Binary) ? -2.0 : 0.0),
-        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.45};
-    const double hi[8] = {
-        (cfg.task == TaskType::Regression) ? 1.0 : ((cfg.task == TaskType::Binary) ? 2.0 : 0.0),
-        2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 0.45};
+    const double pen_grid[4] = {
+        conservative_ext_val ? 4.0 : 1.0,
+        conservative_ext_val ? 16.0 : 4.0,
+        conservative_ext_val ? 64.0 : 16.0,
+        conservative_ext_val ? 256.0 : 64.0};
+    const double qp_t_min = ((N < 600) ? 2.00 : ((N < 2000) ? 1.65 : ((N < 10000) ? 1.45 : 1.28))) +
+                            (conservative_ext_val ? 0.35 : 0.0);
+    const double b_lo = conservative_ext_val ? 0.0 : ((cfg.task == TaskType::Regression) ? -1.0 : ((cfg.task == TaskType::Binary) ? -2.0 : 0.0));
+    const double b_hi = conservative_ext_val ? 0.0 : ((cfg.task == TaskType::Regression) ? 1.0 : ((cfg.task == TaskType::Binary) ? 2.0 : 0.0));
+    const double w_hi = conservative_ext_val ? 1.0 : 2.0;
+    const double g_lim = conservative_ext_val ? 0.0 : 0.45;
+    const double lo[8] = {b_lo, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -g_lim};
+    const double hi[8] = {b_hi, w_hi, w_hi, w_hi, w_hi, w_hi, w_hi, g_lim};
 
     auto solve_reg_from_gram = [&](const Eigen::Matrix<double, 8, 8>& H_base,
                                    const Eigen::Matrix<double, 8, 1>& g_base,
