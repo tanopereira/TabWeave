@@ -2220,7 +2220,13 @@ struct SubTrunk {
     } else {
       if (task == TaskType::Regression) {
         p_in = (eff_raw_cols >= 24 && n_tr < 2000) ? 0.05 : 0.0;
-        p_hid = (eff_raw_cols <= 16) ? 0.04 : ((n_tr < 1000) ? 0.12 : ((n_tr >= 50000) ? 0.04 : 0.08));
+        if (n_tr < 600) {
+          p_hid = (eff_raw_cols <= 8) ? 0.08 : 0.12;
+        } else if (n_tr < 2000) {
+          p_hid = (eff_raw_cols <= 16) ? 0.05 : 0.08;
+        } else {
+          p_hid = (eff_raw_cols <= 16) ? 0.04 : ((n_tr >= 50000) ? 0.04 : 0.08);
+        }
       } else {
         p_in = (eff_raw_cols >= 24 && n_tr < 1500) ? 0.08 : 0.0;
         p_hid = (n_tr < 1000) ? 0.15 : ((n_tr >= 50000) ? 0.05 : ((n_tr >= 5000) ? 0.08 : 0.12));
@@ -2343,7 +2349,7 @@ struct SubTrunk {
 
     int no_imp_c2 = 0;
     int no_imp_dir = 0;
-    const int dir_min_es_epoch = std::max(4, cfg.max_epochs / 6);
+    const int dir_min_es_epoch = (n_va < 200) ? std::max(8, cfg.max_epochs / 5) : std::max(4, cfg.max_epochs / 6);
 
     bool use_metal_ok = false;
 #ifdef TABWEAVE_USE_METAL
@@ -3786,7 +3792,11 @@ public:
     } else if (!use_film_cfg) {
       double ratio_dn = static_cast<double>(std::max(1, n_cols)) / std::max(80.0, 0.75 * N);
       if (task == TaskType::Regression) {
-        st.eff_wd = std::clamp(0.008 * std::sqrt(ratio_dn) + 0.04 * ratio_dn, 5e-4, 0.08);
+        if (N < 600) {
+          st.eff_wd = std::clamp(0.014 * std::sqrt(ratio_dn) + 0.06 * ratio_dn, 1e-3, 0.10);
+        } else {
+          st.eff_wd = std::clamp(0.008 * std::sqrt(ratio_dn) + 0.04 * ratio_dn, 5e-4, 0.08);
+        }
       } else {
         st.eff_wd = std::clamp(0.015 * std::sqrt(ratio_dn) + 0.08 * ratio_dn, 0.001, 0.14);
       }

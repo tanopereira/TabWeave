@@ -169,9 +169,9 @@ public:
       double* dst2 = Phi_out.col(off_poly + 2 * p).data();
       double* dst3 = Phi_out.col(off_poly + 2 * p + 1).data();
       for (int i = 0; i < nc; ++i) {
-        double z = static_cast<double>(zc[i]);
-        dst2[i] = z * z - 1.0;
-        dst3[i] = z * (z * z - 3.0) * 0.25;
+        double zb = math::soft_clip(static_cast<double>(zc[i]), 3.5);
+        dst2[i] = zb * zb - 1.0;
+        dst3[i] = zb * (zb * zb - 3.0) * 0.25;
       }
     }
 
@@ -268,8 +268,8 @@ public:
       float sgn = hg.sign;
       double sc = hg.scale;
       for (int i = 0; i < nc; ++i) {
-        float diff = (zc[i] - thr) * sgn;
-        dst[i] = (diff > 0.0f) ? (static_cast<double>(diff) * sc) : 0.0;
+        double diff = (static_cast<double>(zc[i]) - static_cast<double>(thr)) * static_cast<double>(sgn);
+        dst[i] = (diff > 0.0) ? (math::soft_clip(diff, 4.5) * sc) : 0.0;
       }
     }
 
@@ -283,7 +283,9 @@ public:
       const float* z2 = grid.z_soft.col(pr.j2).data() + row_start;
       double* dst = Phi_out.col(off_pair + pi).data();
       for (int i = 0; i < nc; ++i) {
-        dst[i] = static_cast<double>(z1[i]) * static_cast<double>(z2[i]);
+        double z1b = math::soft_clip(static_cast<double>(z1[i]), 3.5);
+        double z2b = math::soft_clip(static_cast<double>(z2[i]), 3.5);
+        dst[i] = z1b * z2b;
       }
     }
 
@@ -298,8 +300,14 @@ public:
         double m = phi_mean(c);
         double inv_s = phi_inv_std(c);
         double* dst = Phi_out.col(c).data();
-        for (int i = 0; i < nc; ++i) {
-          dst[i] = (dst[i] - m) * inv_s;
+        if (c >= off_poly) {
+          for (int i = 0; i < nc; ++i) {
+            dst[i] = math::soft_clip((dst[i] - m) * inv_s, 6.0);
+          }
+        } else {
+          for (int i = 0; i < nc; ++i) {
+            dst[i] = (dst[i] - m) * inv_s;
+          }
         }
       }
     }

@@ -1365,7 +1365,7 @@ private:
             S[s].val_stale_rounds++;
           }
           // Auto-detect non-IID group/temporal leakage via paired-t divergence, OOB-vs-ExtVal stall, and transfer-gap test
-          if (!S[s].use_ext_val_es && cur_rnd >= 20 && n_val >= 128) {
+          if (!S[s].use_ext_val_es && cur_rnd >= 20 && n_val >= 48) {
             double oob_d = to_raw_metric(oob_loss);
             double val_d = to_raw_metric(val_loss);
             double val_best_d = to_raw_metric(S[s].val_best_loss);
@@ -1392,22 +1392,26 @@ private:
                 t_val_worse = -pr_val.t_stat;
 
                 // Trigger 1: ExtVal gets statistically significantly worse while OOB improves
-                double t_val_thr = (n_val < 300) ? 3.0 : ((n_val < 1000) ? 2.6 : 2.3);
+                double t_val_thr = (n_val < 128) ? 3.5 : ((n_val < 300) ? 3.0 : ((n_val < 1000) ? 2.6 : 2.3));
                 diverge_now = (val_best_d > 1e-9) && (val_d > val_best_d * 1.005) &&
                               std::isfinite(t_val_worse) && (pr_val.mean_d < 0.0) && (t_val_worse >= t_val_thr);
 
                 // Trigger 2: OOB keeps dropping substantially (>= 4%, t >= 3.0) while ExtVal stalls flat
-                if (n_val >= 200 && S[s].val_stale_rounds >= std::max(6, eff_patience / 2) &&
+                const double stall_oob_ratio = (n_val < 200) ? 0.90 : 0.96;
+                const double stall_t_oob = (n_val < 200) ? 4.0 : 3.0;
+                if (n_val >= 64 && S[s].val_stale_rounds >= std::max(6, eff_patience / 2) &&
                     S[s].stale_rounds < std::max(3, eff_patience / 2) &&
-                    oob_at_vb_d > 1e-9 && oob_d < 0.96 * oob_at_vb_d && t_oob_better >= 3.0) {
+                    oob_at_vb_d > 1e-9 && oob_d < stall_oob_ratio * oob_at_vb_d && t_oob_better >= stall_t_oob) {
                   stall_now = (pr_val.mean_d <= 0.0);
                 }
               }
             }
             // Trigger 3: Cumulative transfer-gap since round 0 (outlier-invariant & immune to val_best tick resets)
-            if (n_val >= 200 && S[s].val_stale_rounds >= std::max(3, eff_patience / 4) &&
+            const double tr_oob_ratio = (n_val < 128) ? 0.80 : 0.85;
+            const double tr_z_thr = (n_val < 128) ? 3.8 : ((n_val < 200) ? 3.4 : 3.0);
+            if (n_val >= 48 && S[s].val_stale_rounds >= std::max(3, eff_patience / 4) &&
                 S[s].init_oob_loss > 1e-12 && std::isfinite(oob_loss) &&
-                oob_loss < 0.85 * S[s].init_oob_loss) {
+                oob_loss < tr_oob_ratio * S[s].init_oob_loss) {
               math::PairedOOFResult pr_oob_init = math::eval_paired_oof_improvement(
                   task, N, out_dim, bases[s]->data(), S[s].oob_eta_work.data(),
                   y_work.data(), S[s].init_oob_ts_beta, S[s].prev_ts_beta, sample_weight);
@@ -1419,7 +1423,7 @@ private:
                 z_transfer = (se_diff > 1e-12) ? ((pr_oob_init.mean_d - pr_val_init.mean_d) / se_diff) : 0.0;
                 transfer_now = std::isfinite(pr_val_init.mean_d) && std::isfinite(z_transfer) &&
                                (pr_val_init.mean_d < 0.40 * pr_oob_init.mean_d) &&
-                               (z_transfer >= 3.0);
+                               (z_transfer >= tr_z_thr);
               }
             }
             S[s].diverge_hits = diverge_now ? (S[s].diverge_hits + 1) : 0;
@@ -1574,6 +1578,117 @@ private:
                              to_raw_metric(S[s].best_loss));
             }
           }
+        }
+      }
+    }
+
+    if (has_ext_val && n_val >= 64) {
+      bool triggered_post = false;
+      int trig_s = -1;
+      double trig_oob_raw = 0.0, trig_val_raw = 0.0, trig_ratio = 1.0, trig_z = 0.0;
+      const double ratio_thr = (n_val < 128) ? 1.50 : 1.35;
+      const double z_loss_thr = (n_val < 128) ? 4.0 : 3.5;
+      const double z_abs_thr = (n_val < 128) ? 4.5 : 4.0;
+
+      auto row_stats = [&](const Eigen::MatrixXd& eta, const double* y_ptr, int nrows, double ts_beta,
+                           const double* sw_ptr, double& mean_l, double& var_l,
+                           double& mean_a, double& var_a) {
+        double sum_w = 0.0, sum_l = 0.0, sum_l2 = 0.0, sum_a = 0.0, sum_a2 = 0.0;
+        for (int i = 0; i < nrows; ++i) {
+          double wi = sw_ptr ? std::max(0.0, sw_ptr[i]) : 1.0;
+          if (!(wi > 0.0)) continue;
+          double li = 0.0, ai = 0.0;
+          if (task == TaskType::Regression) {
+            double r = y_ptr[i] - eta(i, 0);
+            li = 0.5 * r * r;
+            ai = std::abs(r);
+          } else if (task == TaskType::Binary) {
+            double e = std::clamp(ts_beta * eta(i, 0), -30.0, 30.0);
+            double yi = (y_ptr[i] > 0.5) ? 1.0 : 0.0;
+            li = std::log1p(std::exp(e)) - yi * e;
+          } else {
+            int cls = std::clamp(static_cast<int>(std::llround(y_ptr[i])), 0, out_dim - 1);
+            double max_e = -std::numeric_limits<double>::infinity();
+            for (int c = 0; c < out_dim; ++c) {
+              double v = ts_beta * eta(i, c);
+              if (v > max_e) max_e = v;
+            }
+            double se = 0.0;
+            for (int c = 0; c < out_dim; ++c) {
+              se += std::exp(std::clamp(ts_beta * eta(i, c) - max_e, -60.0, 0.0));
+            }
+            double ec = ts_beta * eta(i, cls);
+            li = (max_e + std::log(std::max(1e-30, se))) - ec;
+          }
+          sum_w += wi;
+          sum_l += wi * li;
+          sum_l2 += wi * li * li;
+          sum_a += wi * ai;
+          sum_a2 += wi * ai * ai;
+        }
+        if (sum_w <= 1e-12) {
+          mean_l = 0.0; var_l = 0.0; mean_a = 0.0; var_a = 0.0;
+          return;
+        }
+        mean_l = sum_l / sum_w;
+        var_l = std::max(0.0, sum_l2 / sum_w - mean_l * mean_l);
+        mean_a = sum_a / sum_w;
+        var_a = std::max(0.0, sum_a2 / sum_w - mean_a * mean_a);
+      };
+
+      for (int s = 0; s < n_streams; ++s) {
+        if (S[s].use_ext_val_es || S[s].best_round < 10) continue;
+        if (S[s].best_val_work.rows() != n_val || S[s].best_oob_work.rows() != N) continue;
+
+        double oob_beta = 1.0, val_beta = 1.0;
+        double oob_l = eval_oob_loss(N, S[s].best_oob_work.data(), y_work.data(), &ts_ctx, &oob_beta, nullptr, sample_weight);
+        double val_l = eval_oob_loss(n_val, S[s].best_val_work.data(), y_val_work->data(), &val_ts_ctx, &val_beta, nullptr, nullptr);
+        double oob_raw = to_raw_metric(oob_l);
+        double val_raw = to_raw_metric(val_l);
+        double ratio = val_raw / std::max(1e-12, oob_raw);
+        if (!std::isfinite(ratio) || ratio < ratio_thr) continue;
+
+        double m_oob = 0.0, v_oob = 0.0, ma_oob = 0.0, va_oob = 0.0;
+        double m_val = 0.0, v_val = 0.0, ma_val = 0.0, va_val = 0.0;
+        row_stats(S[s].best_oob_work, y_work.data(), N, oob_beta, sample_weight, m_oob, v_oob, ma_oob, va_oob);
+        row_stats(S[s].best_val_work, y_val_work->data(), n_val, val_beta, nullptr, m_val, v_val, ma_val, va_val);
+
+        double se_l = std::sqrt(v_val / static_cast<double>(n_val) + v_oob / static_cast<double>(N));
+        double z_loss = (se_l > 1e-12) ? ((m_val - m_oob) / se_l) : 0.0;
+        double z_abs = 0.0;
+        if (task == TaskType::Regression) {
+          double se_a = std::sqrt(va_val / static_cast<double>(n_val) + va_oob / static_cast<double>(N));
+          z_abs = (se_a > 1e-12) ? ((ma_val - ma_oob) / se_a) : 0.0;
+        }
+        if (std::isfinite(z_loss) && z_loss >= z_loss_thr &&
+            (task != TaskType::Regression || (std::isfinite(z_abs) && z_abs >= z_abs_thr))) {
+          triggered_post = true;
+          trig_s = s;
+          trig_oob_raw = oob_raw;
+          trig_val_raw = val_raw;
+          trig_ratio = ratio;
+          trig_z = z_loss;
+          break;
+        }
+      }
+
+      if (triggered_post) {
+        for (int os = 0; os < n_streams; ++os) {
+          if (!S[os].use_ext_val_es) {
+            S[os].use_ext_val_es = true;
+            S[os].best_loss = S[os].val_best_loss;
+            S[os].best_round = S[os].val_best_round;
+            S[os].best_tree_count = S[os].val_best_tree_count;
+            S[os].best_knot_count = S[os].val_best_knot_count;
+            S[os].best_oob_work = S[os].val_best_oob_work;
+            S[os].best_val_work = S[os].val_best_eta_work;
+          }
+        }
+        if (cfg.verbose >= 1 && trig_s >= 0) {
+          const char* s_lbl = (trig_s < static_cast<int>(stream_names.size())) ? stream_names[trig_s] : "Residual";
+          math::log_line(cfg.log_fn,
+                         "      [%s | %s] Non-IID shift (post-fit-gap) (OOB %s=%.4f, ExtVal=%.4f, ratio=%.2fx, z=%.2f) -> switching to ExtVal (best_rnd=%d)\n",
+                         cfg.log_label, s_lbl, metric_lbl, trig_oob_raw, trig_val_raw, trig_ratio, trig_z, S[trig_s].best_round);
         }
       }
     }

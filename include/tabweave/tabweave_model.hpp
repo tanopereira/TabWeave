@@ -756,26 +756,26 @@ public:
       dt_cfg.k_folds = 5;
       dt_cfg.k_pathways = 16;
       dt_cfg.hidden_dim = 192;
-      dt_cfg.max_epochs = 100;
+      dt_cfg.max_epochs = (cfg.task == TaskType::Regression) ? 150 : 100;
       dt_cfg.batch_size = 96;
-      dt_cfg.patience = 16;
-      dt_cfg.lr = 9.5e-3;
+      dt_cfg.patience = (cfg.task == TaskType::Regression) ? 22 : 16;
+      dt_cfg.lr = (cfg.task == TaskType::Regression) ? 8.0e-3 : 9.5e-3;
     } else if (n_train >= 600) {
       dt_cfg.k_folds = 5;
       dt_cfg.k_pathways = 16;
       dt_cfg.hidden_dim = (cfg.task == TaskType::Regression) ? 192 : 160;
-      dt_cfg.max_epochs = 130;
+      dt_cfg.max_epochs = (cfg.task == TaskType::Regression) ? 180 : 130;
       dt_cfg.batch_size = 48;
-      dt_cfg.patience = 18;
-      dt_cfg.lr = 9.0e-3;
+      dt_cfg.patience = (cfg.task == TaskType::Regression) ? 24 : 18;
+      dt_cfg.lr = (cfg.task == TaskType::Regression) ? 7.5e-3 : 9.0e-3;
     } else {
       dt_cfg.k_folds = 5;
       dt_cfg.k_pathways = 12;
       dt_cfg.hidden_dim = (cfg.task == TaskType::Regression) ? 128 : std::clamp(std::max(64, d_cols), 64, 112);
-      dt_cfg.max_epochs = 110;
+      dt_cfg.max_epochs = (cfg.task == TaskType::Regression) ? 150 : 110;
       dt_cfg.batch_size = 32;
-      dt_cfg.patience = 18;
-      dt_cfg.lr = 8.5e-3;
+      dt_cfg.patience = (cfg.task == TaskType::Regression) ? 24 : 18;
+      dt_cfg.lr = (cfg.task == TaskType::Regression) ? 6.5e-3 : 8.5e-3;
     }
     if (eff_preset == 1) {
       t_cfg.k_folds = std::min(t_cfg.k_folds, 3);
@@ -833,7 +833,7 @@ public:
     bool s2_saturated = false;
     if (cfg.task == TaskType::Regression) {
       double y_var = anchor.y_std * anchor.y_std;
-      s2_saturated = std::isfinite(s2_raw_loss) && (y_var > 1e-12) && ((2.0 * s2_raw_loss) < 5e-4 * y_var);
+      s2_saturated = std::isfinite(s2_raw_loss) && (y_var > 1e-12) && ((2.0 * s2_raw_loss) < 1e-8 * y_var);
     } else {
       s2_saturated = std::isfinite(s2_raw_loss) && (s2_raw_loss < 0.005);
     }
@@ -942,20 +942,46 @@ public:
           return math::compute_task_loss_from_eta(cfg.task, gN, out_dim, eta_m.data(), g_y, g_w);
         };
         double init_beta = 1.0;
-        double cur_loss = eval_s3_loss(g_init, init_beta);
-        const double s3_t_min = (gN < 2000) ? 1.50 : 1.28;
-        for (int bi = 0; bi < 7; ++bi) {
-          double b = b_grid[bi];
-          Eigen::MatrixXd cand = (b >= 0.999) ? g_dir : ((1.0 - b) * g_init + b * g_dir);
-          double cand_beta = 1.0;
-          double lc = eval_s3_loss(cand, cand_beta);
-          math::PairedOOFResult pr_vs_init = math::eval_paired_oof_improvement(
-              cfg.task, gN, out_dim, g_init.data(), cand.data(), g_y, init_beta, cand_beta, g_w);
-          if (std::isfinite(lc) && lc < cur_loss && pr_vs_init.mean_d > 0.0 && pr_vs_init.t_stat > s3_t_min) {
-            cur_loss = lc;
-            s3_dir_blend = b;
-            if (non_iid_shift) eta_s3_val = std::move(cand);
-            else eta_s3_combined = std::move(cand);
+        double init_loss = eval_s3_loss(g_init, init_beta);
+        double dir_beta = 1.0;
+        double dir_loss = eval_s3_loss(g_dir, dir_beta);
+        if (std::isfinite(dir_loss) && dir_loss < init_loss - std::max(1e-12, 1e-5 * std::abs(init_loss))) {
+          s3_dir_blend = 1.0;
+          double cur_loss = dir_loss;
+          if (non_iid_shift) eta_s3_val = g_dir;
+          else eta_s3_combined = g_dir;
+          const double blend_b[6] = {0.80, 0.60, 0.45, 0.30, 0.20, 0.10};
+          const double blend_t_min = (gN < 2000) ? 1.28 : 1.00;
+          for (int bi = 0; bi < 6; ++bi) {
+            double b = blend_b[bi];
+            Eigen::MatrixXd cand = (1.0 - b) * g_init + b * g_dir;
+            double cand_beta = 1.0;
+            double lc = eval_s3_loss(cand, cand_beta);
+            math::PairedOOFResult pr_vs_ref = math::eval_paired_oof_improvement(
+                cfg.task, gN, out_dim, g_dir.data(), cand.data(), g_y, dir_beta, cand_beta, g_w);
+            if (std::isfinite(lc) && lc < cur_loss && pr_vs_ref.mean_d > 0.0 && pr_vs_ref.t_stat > blend_t_min) {
+              cur_loss = lc;
+              s3_dir_blend = b;
+              if (non_iid_shift) eta_s3_val = std::move(cand);
+              else eta_s3_combined = std::move(cand);
+            }
+          }
+        } else {
+          double cur_loss = init_loss;
+          const double s3_t_min = (gN < 2000) ? 1.50 : 1.28;
+          for (int bi = 0; bi < 6; ++bi) {
+            double b = b_grid[bi];
+            Eigen::MatrixXd cand = (1.0 - b) * g_init + b * g_dir;
+            double cand_beta = 1.0;
+            double lc = eval_s3_loss(cand, cand_beta);
+            math::PairedOOFResult pr_vs_init = math::eval_paired_oof_improvement(
+                cfg.task, gN, out_dim, g_init.data(), cand.data(), g_y, init_beta, cand_beta, g_w);
+            if (std::isfinite(lc) && lc < cur_loss && pr_vs_init.mean_d > 0.0 && pr_vs_init.t_stat > s3_t_min) {
+              cur_loss = lc;
+              s3_dir_blend = b;
+              if (non_iid_shift) eta_s3_val = std::move(cand);
+              else eta_s3_combined = std::move(cand);
+            }
           }
         }
         if (non_iid_shift && s3_dir_blend > 1e-9) {
@@ -2066,7 +2092,9 @@ private:
     };
 
     // Active subset + parallel pillar prior search via unified multiplicity-guarded paired-t OOF gate (F5 + F7)
-    double w_prior[6] = {comp_active[0] ? 1.0 : 0.0, comp_active[1] ? 1.0 : 0.0, 0.0, 0.0, 0.0, 0.0};
+    const double w0_act = comp_active[0] ? 1.0 : 0.0;
+    const double w1_act = comp_active[1] ? 1.0 : 0.0;
+    double w_prior[6] = {w0_act, w1_act, 0.0, 0.0, 0.0, 0.0};
     auto make_prefix_ep = [&](const double wp[6]) -> Eigen::MatrixXd {
       Eigen::MatrixXd ep = wp[0] * d0_base + wp[1] * d1_trees + wp[2] * d2_res_nn +
                            wp[3] * d3_dir_nn + wp[4] * d4_obv + wp[5] * d5_reftrees;
@@ -2076,11 +2104,36 @@ private:
     Eigen::MatrixXd base_ep = make_prefix_ep(w_prior);
     double base_beta = 1.0;
     double base_loss = eval_loss_beta(base_ep.data(), &base_beta);
+    const double pillar_tie_eps = std::max(1e-12, 1e-4 * std::abs(base_loss));
+    if (comp_active[3]) {
+      double p1_w[6] = {w0_act, w1_act, 0.0, 1.0, 0.0, 0.0};
+      Eigen::MatrixXd p1_ep = make_prefix_ep(p1_w);
+      double p1_beta = 1.0;
+      double p1_loss = eval_loss_beta(p1_ep.data(), &p1_beta);
+      if (std::isfinite(p1_loss) && p1_loss < base_loss - pillar_tie_eps) {
+        base_loss = p1_loss;
+        base_beta = p1_beta;
+        base_ep = std::move(p1_ep);
+        for (int m = 2; m < 6; ++m) w_prior[m] = p1_w[m];
+      }
+    }
+    if (comp_active[4]) {
+      double p2_w[6] = {w0_act, w1_act, 0.0, 0.0, 1.0, 0.0};
+      Eigen::MatrixXd p2_ep = make_prefix_ep(p2_w);
+      double p2_beta = 1.0;
+      double p2_loss = eval_loss_beta(p2_ep.data(), &p2_beta);
+      if (std::isfinite(p2_loss) && p2_loss < base_loss - pillar_tie_eps) {
+        base_loss = p2_loss;
+        base_beta = p2_beta;
+        base_ep = std::move(p2_ep);
+        for (int m = 2; m < 6; ++m) w_prior[m] = p2_w[m];
+      }
+    }
     Eigen::MatrixXd best_ep = base_ep;
     double best_beta = base_beta;
     double best_cv_loss = base_loss;
 
-    const double prior_t_min = ((N < 600) ? 2.15 : ((N < 2000) ? 1.80 : ((N < 10000) ? 1.55 : 1.35))) +
+    const double prior_t_min = ((N < 600) ? 1.65 : ((N < 2000) ? 1.45 : ((N < 10000) ? 1.35 : 1.25))) +
                                (conservative_ext_val ? 0.35 : 0.0);
     const double min_rel_imp = std::max(1e-12, 1e-5 * std::abs(base_loss));
     auto try_prior_cand = [&](const double cand_w[6]) {
@@ -2111,7 +2164,6 @@ private:
           double wr_c = (m_res && id > 0) ? (1.0 - wd_c) : (m_res ? 1.0 : 0.0);
           for (int io = 0; io < 5; ++io) {
             if (io > 0 && !comp_active[4]) continue;
-            if (m_res == 0 && m_ref == 0 && id == 0 && io == 0) continue;
             if (io > 0 && m_res == 0 && wd_c + w_obv_grid[io] > 1.05) continue;
             if (conservative_ext_val && (wr_c + wd_c + w_obv_grid[io] > 1.001)) continue;
             double cand_w[6] = {w_prior[0], w_prior[1], wr_c, wd_c, w_obv_grid[io], m_ref ? 1.0 : 0.0};
