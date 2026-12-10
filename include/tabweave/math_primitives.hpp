@@ -2145,9 +2145,9 @@ inline void fit_beta_calibration_on_rows(int N, const double* eta, const double*
     double step_s = 1.0;
     bool acc = false;
     for (int ls = 0; ls < 6; ++ls) {
-      double ac = std::clamp(a - step_s * step(0), 0.05, 10.0);
-      double bc = std::clamp(b - step_s * step(1), 0.05, 10.0);
-      double cc = std::clamp(c - step_s * step(2), -3.0, 3.0);
+      double ac = std::clamp(a - step_s * step(0), 0.45, 2.25);
+      double bc = std::clamp(b - step_s * step(1), 0.45, 2.25);
+      double cc = std::clamp(c - step_s * step(2), -1.5, 1.5);
       Eigen::Vector3d dg;
       Eigen::Matrix3d dH;
       double no = eval_obj(ac, bc, cc, false, dg, dH);
@@ -2459,8 +2459,8 @@ inline AffineCalibrationResult fit_cv_affine_calibration(TaskType task, int N, i
     PairedOOFResult pr_beta_raw = eval_paired_oof_improvement(task, N, 1, eta, oof_beta.data(), y, 1.0, 1.0, sample_weight);
     PairedOOFResult pr_beta_best = eval_paired_oof_improvement(task, N, 1, cur_best_eta, oof_beta.data(), y, 1.0, 1.0, sample_weight);
     if (std::isfinite(pr_beta_raw.cand_loss) &&
-        pr_beta_raw.mean_d > 0.0 && pr_beta_raw.t_stat > 1.50 &&
-        pr_beta_best.mean_d > 0.0 && pr_beta_best.t_stat > 1.50) {
+        pr_beta_raw.mean_d > 0.0 && pr_beta_raw.t_stat > 1.80 &&
+        pr_beta_best.mean_d > 0.0 && pr_beta_best.t_stat > 1.80) {
       use_beta = true;
       cur_best_loss = pr_beta_raw.cand_loss;
     }

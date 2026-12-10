@@ -129,10 +129,10 @@ struct TrunkConfig {
   math::LogFn log_fn = nullptr;
   bool has_deadline = false;
   std::chrono::steady_clock::time_point deadline{};
-  bool adaptive_plateau_lr = false; // Warmup + ReduceLROnPlateau with best-snapshot restore for DirectTabM
-  int max_lr_drops = 2;
-  int stage_patience = 8;
-  double ref_s2_loss = -1.0;        // Step-2 SlopeTrees active-metric work loss for Fold-0 attention probe
+  bool two_cycle_cosine = false; // Intact Cycle-1 cosine + conditional Cycle-2 warm-cosine polish + SWA-2 for DirectTabM
+  bool allow_cycle2 = true;
+  int cycle1_epochs_cfg = 0;     // Primary cosine cycle length (if 0, uses max_epochs)
+  double ref_s2_loss = -1.0;     // Step-2 SlopeTrees active-metric work loss for Cycle-2 & Fold-0 attention gates
 };
 
 struct TrunkFitResult {
@@ -2280,10 +2280,14 @@ struct SubTrunk {
     int global_step = 0;
     int adam_step = 0;
     int steps_per_epoch = std::max(1, (n_tr + eff_batch - 1) / eff_batch);
-    int total_steps_dir = std::max(1, cfg.max_epochs * steps_per_epoch);
-    int dir_warmup_steps = (!use_film && cfg.adaptive_plateau_lr)
-                               ? std::clamp(2 * steps_per_epoch, 1, std::max(1, 4 * steps_per_epoch))
-                               : std::clamp(2 * steps_per_epoch, 1, std::max(1, total_steps_dir / 5));
+    const bool dir_two_cyc = (!use_film && cfg.two_cycle_cosine && cfg.cycle1_epochs_cfg > 0 &&
+                              cfg.cycle1_epochs_cfg < cfg.max_epochs);
+    const int dir_c1_epochs = dir_two_cyc ? cfg.cycle1_epochs_cfg : cfg.max_epochs;
+    const int dir_c2_epochs = dir_two_cyc ? std::max(1, cfg.max_epochs - dir_c1_epochs) : 0;
+    const int dir_c1_steps = std::max(1, dir_c1_epochs * steps_per_epoch);
+    const int dir_c2_steps = std::max(1, dir_c2_epochs * steps_per_epoch);
+    int dir_warmup_steps = std::clamp(2 * steps_per_epoch, 1, std::max(1, dir_c1_steps / 5));
+    int dir_c2_warmup = std::max(1, steps_per_epoch);
     int cycle1_epochs = std::max(4, cfg.max_epochs / 2);
     int cycle2_epochs = std::max(1, cfg.max_epochs - cycle1_epochs);
     int c1_steps = cycle1_epochs * steps_per_epoch;
@@ -2293,27 +2297,26 @@ struct SubTrunk {
     const float kEmaDecay = (steps_per_epoch <= 20) ? 0.96f : 0.985f;
     const float kDirEmaMax = (steps_per_epoch <= 20) ? 0.96f : 0.99f;
     const char* metric_lbl = math::loss_metric_name(task, use_ts);
-    double dir_lr_scale = 1.0;
-    int lr_drops = 0;
-    int stage_start_epoch = 0;
-    double stage_ref_loss = best_val_loss;
 
     auto compute_lr_mult = [&](int ep, int step_idx) -> double {
       if (!use_film) {
-        if (cfg.adaptive_plateau_lr) {
+        if (!dir_two_cyc || ep < dir_c1_epochs) {
           if (step_idx <= dir_warmup_steps) {
             double w_prog = static_cast<double>(step_idx) / static_cast<double>(dir_warmup_steps);
             return 0.10 + 0.90 * w_prog;
           }
-          return dir_lr_scale;
+          double c_prog = static_cast<double>(step_idx - dir_warmup_steps) /
+                          static_cast<double>(std::max(1, dir_c1_steps - dir_warmup_steps));
+          return 0.02 + 0.98 * 0.5 * (1.0 + std::cos(math::kPi * std::min(1.0, c_prog)));
         }
-        if (step_idx <= dir_warmup_steps) {
-          double w_prog = static_cast<double>(step_idx) / static_cast<double>(dir_warmup_steps);
-          return 0.10 + 0.90 * w_prog;
+        int step_in_c2 = std::max(1, step_idx - dir_c1_steps);
+        if (step_in_c2 <= dir_c2_warmup) {
+          double w_prog = static_cast<double>(step_in_c2) / static_cast<double>(dir_c2_warmup);
+          return 0.10 + 0.28 * w_prog;
         }
-        double c_prog = static_cast<double>(step_idx - dir_warmup_steps) /
-                        static_cast<double>(std::max(1, total_steps_dir - dir_warmup_steps));
-        return 0.02 + 0.98 * 0.5 * (1.0 + std::cos(math::kPi * std::min(1.0, c_prog)));
+        double c2_prog = static_cast<double>(step_in_c2 - dir_c2_warmup) /
+                         static_cast<double>(std::max(1, dir_c2_steps - dir_c2_warmup));
+        return 0.01 + 0.37 * 0.5 * (1.0 + std::cos(math::kPi * std::min(1.0, c2_prog)));
       }
       if (ep < cycle1_epochs) {
         if (step_idx <= warmup_steps) {
@@ -2366,8 +2369,8 @@ struct SubTrunk {
 
     int no_imp_c2 = 0;
     int no_imp_dir = 0;
-    const int dir_min_es_epoch = (!use_film && cfg.adaptive_plateau_lr)
-                                     ? ((n_va < 200) ? 8 : 4)
+    const int dir_min_es_epoch = (!use_film && cfg.two_cycle_cosine)
+                                     ? std::max(8, (dir_c1_epochs * 3) / 5)
                                      : ((n_va < 200) ? std::max(8, cfg.max_epochs / 5) : std::max(4, cfg.max_epochs / 6));
 
     bool use_metal_ok = false;
@@ -2447,9 +2450,12 @@ struct SubTrunk {
           const bool try_ema = small_val
                                    ? ((ep >= 3 && (ep % 2 == 1)) ||
                                       (use_film && ep == cycle1_epochs - 1) ||
+                                      (dir_two_cyc && ep == dir_c1_epochs - 1) ||
                                       (ep == cfg.max_epochs - 1))
                                    : (!use_film
-                                          ? ((ep >= 4 && (ep % 2 == 1)) || (ep == cfg.max_epochs - 1))
+                                          ? ((ep >= 4 && (ep % 2 == 1)) ||
+                                             (dir_two_cyc && ep == dir_c1_epochs - 1) ||
+                                             (ep == cfg.max_epochs - 1))
                                           : ((ep >= 2) &&
                                              (n_va < 30000 || (ep % 2 == 1) ||
                                               (ep == cycle1_epochs - 1) || (ep == cfg.max_epochs - 1))));
@@ -2476,18 +2482,9 @@ struct SubTrunk {
 
           if (!use_film) {
             if (checked_val) {
-              if (cfg.adaptive_plateau_lr) {
-                double meaningful_eps = std::max(1e-6, 5e-4 * std::abs(stage_ref_loss));
-                if (best_val_loss < stage_ref_loss - meaningful_eps) {
-                  stage_ref_loss = best_val_loss;
-                  no_imp_dir = 0;
-                } else if (ep >= dir_min_es_epoch) {
-                  no_imp_dir += (small_val ? 2 : 1);
-                }
-              } else {
-                if (improved) no_imp_dir = 0;
-                else if (ep >= dir_min_es_epoch) no_imp_dir += (small_val ? 2 : 1);
-              }
+              int min_es = (dir_two_cyc && ep >= dir_c1_epochs) ? (dir_c1_epochs + dir_c2_epochs / 2) : dir_min_es_epoch;
+              if (improved) no_imp_dir = 0;
+              else if (ep >= min_es) no_imp_dir += (small_val ? 2 : 1);
             }
           } else if (ep >= cycle1_epochs && checked_val) {
             if (improved) no_imp_c2 = 0;
@@ -2508,32 +2505,34 @@ struct SubTrunk {
           }
 
           if (!use_film) {
-            if (cfg.adaptive_plateau_lr) {
-              if (no_imp_dir >= std::max(4, cfg.stage_patience)) {
-                if (lr_drops < cfg.max_lr_drops && best_epoch > stage_start_epoch) {
-                  ++lr_drops;
-                  dir_lr_scale *= 0.35;
-                  if (cfg.verbose >= 2) {
-                    double b_disp = (task == TaskType::Regression)
-                                        ? (std::sqrt(std::max(0.0, 2.0 * best_val_loss)) * y_scale)
-                                        : best_val_loss;
-                    math::log_line(cfg.log_fn,
-                                   "      [%s Fold %d] Plateau at ep %d -> LR drop #%d (scale=%.3f, best_ep=%d, Val=%.4f)\n",
-                                   cfg.log_label ? cfg.log_label : "DirectTabM",
-                                   fold_idx + 1, ep + 1, lr_drops, dir_lr_scale, best_epoch, b_disp);
-                  }
-                  stage_start_epoch = ep + 1;
-                  no_imp_dir = 0;
-                  stage_ref_loss = best_val_loss;
-                  adam_step = 0;
-                  mrunner.set_theta_and_init_ema(flat_best.data());
-                  mrunner.reset_first_moments();
-                } else {
-                  break;
-                }
+            if (dir_two_cyc && ep == dir_c1_epochs - 1) {
+              bool run_c2 = cfg.allow_cycle2 && (dir_c2_epochs >= 6) && (best_epoch >= std::max(3, dir_c1_epochs / 4));
+              if (run_c2 && cfg.ref_s2_loss > 1e-12 && std::isfinite(best_val_loss)) {
+                double ratio = best_val_loss / cfg.ref_s2_loss;
+                double tol = (task == TaskType::Regression) ? 1.10 : 1.045;
+                if (ratio > tol) run_c2 = false;
               }
-            } else if (no_imp_dir >= std::max(4, cfg.patience)) {
-              break;
+              if (!run_c2) {
+                break;
+              }
+              flat_c1 = flat_best;
+              c1_best_epoch = best_epoch;
+              no_imp_dir = 0;
+              adam_step = 0;
+              mrunner.set_theta_and_init_ema(flat_best.data());
+              mrunner.reset_first_moments();
+              if (cfg.verbose >= 2) {
+                double b_disp = (task == TaskType::Regression)
+                                    ? (std::sqrt(std::max(0.0, 2.0 * best_val_loss)) * y_scale)
+                                    : best_val_loss;
+                math::log_line(cfg.log_fn,
+                               "      [%s Fold %d] Cycle 1 done (best_ep=%d, Val=%.4f) -> starting Cycle 2 polish (%d ep)\n",
+                               cfg.log_label ? cfg.log_label : "DirectTabM",
+                               fold_idx + 1, best_epoch, b_disp, dir_c2_epochs);
+              }
+            } else {
+              int pat_eff = (dir_two_cyc && ep >= dir_c1_epochs) ? std::max(5, (cfg.patience * 2) / 3) : std::max(4, cfg.patience);
+              if (no_imp_dir >= pat_eff) break;
             }
           } else {
             if (ep < cycle1_epochs - 1 && ep >= 3 && best_epoch == 0 && checked_val &&
@@ -2564,7 +2563,9 @@ struct SubTrunk {
           }
         }
 
-        if (use_film && n_va >= 200 && best_epoch > cycle1_epochs && c1_best_epoch > 0 && !flat_c1.empty()) {
+        const int eff_c1_ep_mtl = use_film ? cycle1_epochs : dir_c1_epochs;
+        if ((use_film ? (n_va >= 200) : (dir_two_cyc && n_va >= 120)) &&
+            best_epoch > eff_c1_ep_mtl && c1_best_epoch > 0 && !flat_c1.empty()) {
           std::vector<float> flat_c2 = flat_best;
           std::vector<float> flat_blend(mlay.total_params);
           const float swa_lambdas[2] = {0.5f, 0.7f};
@@ -2826,9 +2827,12 @@ struct SubTrunk {
       const bool try_ema = small_val
                                ? ((ep >= 3 && (ep % 2 == 1)) ||
                                   (use_film && ep == cycle1_epochs - 1) ||
+                                  (dir_two_cyc && ep == dir_c1_epochs - 1) ||
                                   (ep == cfg.max_epochs - 1))
                                : (!use_film
-                                      ? ((ep >= 4 && (ep % 2 == 1)) || (ep == cfg.max_epochs - 1))
+                                      ? ((ep >= 4 && (ep % 2 == 1)) ||
+                                         (dir_two_cyc && ep == dir_c1_epochs - 1) ||
+                                         (ep == cfg.max_epochs - 1))
                                       : ((ep >= 2) &&
                                          (n_va < 30000 || (ep % 2 == 1) ||
                                           (ep == cycle1_epochs - 1) || (ep == cfg.max_epochs - 1))));
@@ -2859,18 +2863,9 @@ struct SubTrunk {
 
       if (!use_film) {
         if (checked_val) {
-          if (cfg.adaptive_plateau_lr) {
-            double meaningful_eps = std::max(1e-6, 5e-4 * std::abs(stage_ref_loss));
-            if (best_val_loss < stage_ref_loss - meaningful_eps) {
-              stage_ref_loss = best_val_loss;
-              no_imp_dir = 0;
-            } else if (ep >= dir_min_es_epoch) {
-              no_imp_dir += (small_val ? 2 : 1);
-            }
-          } else {
-            if (improved) no_imp_dir = 0;
-            else if (ep >= dir_min_es_epoch) no_imp_dir += (small_val ? 2 : 1);
-          }
+          int min_es = (dir_two_cyc && ep >= dir_c1_epochs) ? (dir_c1_epochs + dir_c2_epochs / 2) : dir_min_es_epoch;
+          if (improved) no_imp_dir = 0;
+          else if (ep >= min_es) no_imp_dir += (small_val ? 2 : 1);
         }
       } else if (ep >= cycle1_epochs && checked_val) {
         if (improved) no_imp_c2 = 0;
@@ -2891,36 +2886,38 @@ struct SubTrunk {
       }
 
       if (!use_film) {
-        if (cfg.adaptive_plateau_lr) {
-          if (no_imp_dir >= std::max(4, cfg.stage_patience)) {
-            if (lr_drops < cfg.max_lr_drops && best_epoch > stage_start_epoch) {
-              ++lr_drops;
-              dir_lr_scale *= 0.35;
-              if (cfg.verbose >= 2) {
-                double b_disp = (task == TaskType::Regression)
-                                    ? (std::sqrt(std::max(0.0, 2.0 * best_val_loss)) * y_scale)
-                                    : best_val_loss;
+        if (dir_two_cyc && ep == dir_c1_epochs - 1) {
+          bool run_c2 = cfg.allow_cycle2 && (dir_c2_epochs >= 6) && (best_epoch >= std::max(3, dir_c1_epochs / 4));
+          if (run_c2 && cfg.ref_s2_loss > 1e-12 && std::isfinite(best_val_loss)) {
+            double ratio = best_val_loss / cfg.ref_s2_loss;
+            double tol = (task == TaskType::Regression) ? 1.10 : 1.045;
+            if (ratio > tol) run_c2 = false;
+          }
+          if (!run_c2) {
+            break;
+          }
+          c1_snap = best_snap;
+          c1_best_epoch = best_epoch;
+          no_imp_dir = 0;
+          adam_step = 0;
+          best_snap.restore(*this);
+          for (int ti = 0; ti < n_slots; ++ti) slots[ti].ema = slots[ti].param->val;
+          reset_first_moments();
+          if (cfg.verbose >= 2) {
+            double b_disp = (task == TaskType::Regression)
+                                ? (std::sqrt(std::max(0.0, 2.0 * best_val_loss)) * y_scale)
+                                : best_val_loss;
 #ifdef _OPENMP
 #pragma omp critical(tw_log)
 #endif
-                math::log_line(cfg.log_fn,
-                               "      [%s Fold %d] Plateau at ep %d -> LR drop #%d (scale=%.3f, best_ep=%d, Val=%.4f)\n",
-                               cfg.log_label ? cfg.log_label : "DirectTabM",
-                               fold_idx + 1, ep + 1, lr_drops, dir_lr_scale, best_epoch, b_disp);
-              }
-              stage_start_epoch = ep + 1;
-              no_imp_dir = 0;
-              stage_ref_loss = best_val_loss;
-              adam_step = 0;
-              best_snap.restore(*this);
-              for (int ti = 0; ti < n_slots; ++ti) slots[ti].ema = slots[ti].param->val;
-              reset_first_moments();
-            } else {
-              break;
-            }
+            math::log_line(cfg.log_fn,
+                           "      [%s Fold %d] Cycle 1 done (best_ep=%d, Val=%.4f) -> starting Cycle 2 polish (%d ep)\n",
+                           cfg.log_label ? cfg.log_label : "DirectTabM",
+                           fold_idx + 1, best_epoch, b_disp, dir_c2_epochs);
           }
-        } else if (no_imp_dir >= std::max(4, cfg.patience)) {
-          break;
+        } else {
+          int pat_eff = (dir_two_cyc && ep >= dir_c1_epochs) ? std::max(5, (cfg.patience * 2) / 3) : std::max(4, cfg.patience);
+          if (no_imp_dir >= pat_eff) break;
         }
       } else {
         if (ep < cycle1_epochs - 1 && ep >= 3 && best_epoch == 0 && checked_val &&
@@ -2951,8 +2948,10 @@ struct SubTrunk {
       }
     }
 
-    // Weight-Space Snapshot Averaging (SWA-2) across Cycle 1 & Cycle 2 best checkpoints (ResidualMLP only, n_va >= 200)
-    if (use_film && n_va >= 200 && best_epoch > cycle1_epochs && c1_best_epoch > 0) {
+    // Weight-Space Snapshot Averaging (SWA-2) across Cycle 1 & Cycle 2 best checkpoints
+    const int eff_c1_ep_cpu = use_film ? cycle1_epochs : dir_c1_epochs;
+    if ((use_film ? (n_va >= 200) : (dir_two_cyc && n_va >= 120)) &&
+        best_epoch > eff_c1_ep_cpu && c1_best_epoch > 0) {
       Snapshot c2_snap = best_snap;
       const float swa_lambdas[2] = {0.5f, 0.7f};
       for (float lam_b : swa_lambdas) {
@@ -4295,20 +4294,29 @@ public:
     }
 #endif
 
-    auto apply_dir_f0_probe = [&](const ModulatedTrunk& tr, TrunkConfig& dyn_cfg) {
-      if (!tr.use_film_cfg && dyn_cfg.adaptive_plateau_lr && dyn_cfg.ref_s2_loss > 1e-12) {
+    auto apply_dir_f0_probe = [&](const ModulatedTrunk& tr, TrunkConfig& dyn_cfg, bool& skip_rest) {
+      skip_rest = false;
+      if (!tr.use_film_cfg && dyn_cfg.two_cycle_cosine && dyn_cfg.ref_s2_loss > 1e-12) {
         double f0_loss = tr.fold_trunks[0].fold_best_val_loss;
         if (std::isfinite(f0_loss)) {
           double ratio = f0_loss / dyn_cfg.ref_s2_loss;
-          bool lagging_trees = (tr.task == TaskType::Regression) ? (ratio > 1.08) : (ratio > 1.035);
-          if (lagging_trees) {
-            dyn_cfg.max_lr_drops = std::min(dyn_cfg.max_lr_drops, 1);
-            dyn_cfg.stage_patience = std::max(4, (dyn_cfg.stage_patience * 2) / 3);
+          double lag_thresh = (tr.task == TaskType::Regression) ? 1.08 : 1.035;
+          double skip_thresh = (tr.task == TaskType::Regression) ? 1.32 : 1.16;
+          if (N >= 25000 && ratio > skip_thresh) {
+            skip_rest = true;
             if (dyn_cfg.verbose >= 2) {
               math::log_line(dyn_cfg.log_fn,
-                             "      [%s Fold-0 probe] val/s2=%.3f -> max_lr_drops=%d, stage_patience=%d\n",
+                             "      [%s Fold-0 probe] val/s2=%.3f > %.2f (N=%d) -> skipping remaining folds\n",
                              dyn_cfg.log_label ? dyn_cfg.log_label : "DirectTabM",
-                             ratio, dyn_cfg.max_lr_drops, dyn_cfg.stage_patience);
+                             ratio, skip_thresh, N);
+            }
+          } else if (ratio > lag_thresh) {
+            dyn_cfg.allow_cycle2 = false;
+            if (dyn_cfg.verbose >= 2) {
+              math::log_line(dyn_cfg.log_fn,
+                             "      [%s Fold-0 probe] val/s2=%.3f -> disabling Cycle 2 polish\n",
+                             dyn_cfg.log_label ? dyn_cfg.log_label : "DirectTabM",
+                             ratio);
             }
           }
         }
@@ -4359,7 +4367,11 @@ public:
           }
           break;
         }
-        if (f == 0) apply_dir_f0_probe(tr, dyn_cfg);
+        if (f == 0) {
+          bool skip_dir = false;
+          apply_dir_f0_probe(tr, dyn_cfg, skip_dir);
+          if (skip_dir) break;
+        }
         int max_possible = n_act_so_far + (tr.k_folds - 1 - f);
         if (max_possible * 2 < tr.k_folds) break;
       }
@@ -4433,8 +4445,9 @@ public:
       bool skip_res_rest = (!use_metal_res && res_trunk.use_film_cfg && has_dir && res_trunk.k_folds >= 2 &&
                             !res_trunk.fold_trunks[0].active && !res_trunk.fold_trunks[1].active);
       TrunkConfig dyn_cfg_dir = st_dir.cfg;
+      bool skip_dir_rest = false;
       if (has_dir && !use_metal_dir && dir_trunk->k_folds >= 1) {
-        apply_dir_f0_probe(*dir_trunk, dyn_cfg_dir);
+        apply_dir_f0_probe(*dir_trunk, dyn_cfg_dir, skip_dir_rest);
       }
 
       std::vector<FoldTask> stage_b;
@@ -4444,7 +4457,7 @@ public:
           stage_b.push_back({&res_trunk, &bundle_res, &st_res, &st_res.cfg, f});
         }
       }
-      if (has_dir && !use_metal_dir) {
+      if (has_dir && !use_metal_dir && !skip_dir_rest) {
         for (int f = 1; f < dir_trunk->k_folds; ++f) {
           stage_b.push_back({dir_trunk, &bundle_dir, &st_dir, &dyn_cfg_dir, f});
         }

@@ -367,7 +367,26 @@ public:
       return;
     }
 
-    // Configure scale-adaptive tree and MLP budgets (F9)
+    // Online Step-1 Surface SNR & chisel cleanliness (hoisted eta_prior)
+    Eigen::MatrixXd eta_prior = build_prior_eta_mat(n_train);
+    const double y_var_s1 = anchor.y_std * anchor.y_std;
+    const double null_raw_loss = (cfg.task == TaskType::Regression)
+                                     ? (0.5 * std::max(1e-12, y_var_s1))
+                                     : math::compute_task_loss_from_eta(cfg.task, n_train, out_dim, eta_prior.data(), y_train, w_ptr);
+    const double s1_raw_loss = math::compute_task_loss_from_eta(cfg.task, n_train, out_dim, anchor.train_loo_eta.data(), y_train, w_ptr);
+    const double dof_trust_s1 = static_cast<double>(n_train) /
+                                (static_cast<double>(n_train) + 1.5 * static_cast<double>(std::min(n_train, std::max(1, anchor.p_total))));
+    const double eta_s1 = (std::isfinite(s1_raw_loss) && null_raw_loss > 1e-12)
+                              ? (dof_trust_s1 * std::clamp(1.0 - s1_raw_loss / null_raw_loss, 0.0, 1.0))
+                              : 0.0;
+    double s_clean = (cfg.task == TaskType::Regression)
+                         ? std::clamp((eta_s1 - 0.38) / 0.42, 0.0, 1.0)
+                         : std::clamp((eta_s1 - 0.25) / 0.30, 0.0, 1.0);
+    if (n_train >= 60000) s_clean = std::max(s_clean, 0.50);
+    else if (n_train >= 20000) s_clean = std::max(s_clean, 0.25);
+    auto lerp_d = [](double a, double b, double t) -> double { return a + (b - a) * t; };
+
+    // Configure scale-adaptive & SNR-adaptive tree and MLP budgets (F9 + Master Weaver v2)
     RegimeTreeConfig leaf_cfg;
     leaf_cfg.verbose = cfg.verbose;
     leaf_cfg.log_fn = cfg.log_fn;
@@ -411,27 +430,27 @@ public:
       leaf_cfg.k_oob_folds = 5;
       leaf_cfg.n_rounds = 3500;
       leaf_cfg.max_depth = 8;
-      leaf_cfg.max_leaves = 80;
+      leaf_cfg.max_leaves = static_cast<int>(std::lround(lerp_d(64.0, 80.0, s_clean)));
       leaf_cfg.learning_rate = 0.055;
       leaf_cfg.slope_lr = 0.042;
       leaf_cfg.patience = 30;
       leaf_cfg.subsample = 0.85;
-      leaf_cfg.lambda_level = is_reg_task ? 0.85 : 1.2;
+      leaf_cfg.lambda_level = lerp_d(is_reg_task ? 1.5 : 2.0, is_reg_task ? 0.85 : 1.2, s_clean);
     } else if (n_train >= 4000) {
       leaf_cfg.k_oob_folds = 5;
       leaf_cfg.n_rounds = 3000;
-      leaf_cfg.max_depth = is_reg_task ? 8 : 7;
-      leaf_cfg.max_leaves = is_reg_task ? 64 : 48;
+      leaf_cfg.max_depth = (s_clean >= 0.5) ? (is_reg_task ? 8 : 7) : (is_reg_task ? 7 : 6);
+      leaf_cfg.max_leaves = static_cast<int>(std::lround(lerp_d(is_reg_task ? 40.0 : 32.0, is_reg_task ? 64.0 : 48.0, s_clean)));
       leaf_cfg.learning_rate = 0.055;
       leaf_cfg.slope_lr = 0.04;
       leaf_cfg.patience = 28;
       leaf_cfg.subsample = 0.80;
-      leaf_cfg.lambda_level = is_reg_task ? 0.85 : 1.2;
+      leaf_cfg.lambda_level = lerp_d(is_reg_task ? 1.5 : 2.2, is_reg_task ? 0.85 : 1.2, s_clean);
     } else if (n_train >= 1000) {
       leaf_cfg.k_oob_folds = 5;
       leaf_cfg.n_rounds = is_reg_task ? 2000 : 1500;
       leaf_cfg.max_depth = is_reg_task ? 6 : 5;
-      leaf_cfg.max_leaves = is_reg_task ? 36 : 28;
+      leaf_cfg.max_leaves = static_cast<int>(std::lround(lerp_d(is_reg_task ? 28.0 : 20.0, is_reg_task ? 36.0 : 28.0, s_clean)));
       leaf_cfg.learning_rate = 0.055;
       leaf_cfg.slope_lr = 0.04;
       leaf_cfg.patience = 24;
@@ -456,16 +475,13 @@ public:
     leaf_cfg.colsample_bynode = (std::isfinite(cfg.colsample_bynode) && cfg.colsample_bynode > 0.0)
                                     ? std::clamp(cfg.colsample_bynode, 0.15, 1.0)
                                     : ((d_cols >= 32) ? 0.80 : 1.0);
-    if (n_train >= 100000) {
-      leaf_cfg.min_split_t2 = is_reg_task ? 0.12 : 0.25;
-    } else if (n_train >= 12000) {
-      leaf_cfg.min_split_t2 = is_reg_task ? 0.15 : 0.30;
-    } else if (n_train >= 4000) {
-      leaf_cfg.min_split_t2 = is_reg_task ? 0.25 : 0.45;
-    } else if (n_train >= 1000) {
-      leaf_cfg.min_split_t2 = is_reg_task ? 0.45 : 0.85;
-    } else {
-      leaf_cfg.min_split_t2 = is_reg_task ? 0.65 : 1.25;
+    {
+      double t2_broad = is_reg_task ? 0.65 : 1.25;
+      double t2_fine = (n_train >= 100000) ? (is_reg_task ? 0.12 : 0.25)
+                       : ((n_train >= 12000) ? (is_reg_task ? 0.15 : 0.30)
+                       : ((n_train >= 4000)  ? (is_reg_task ? 0.25 : 0.45)
+                       : ((n_train >= 1000)  ? (is_reg_task ? 0.45 : 0.85) : t2_broad)));
+      leaf_cfg.min_split_t2 = lerp_d(t2_broad, t2_fine, s_clean);
     }
     if (std::isfinite(cfg.min_split_t2) && cfg.min_split_t2 >= 0.0) {
       leaf_cfg.min_split_t2 = std::clamp(cfg.min_split_t2, 0.0, 10.0);
@@ -712,8 +728,40 @@ public:
 
     // 3. Step 3: Cross-Fitted Dual-Stream True-TabM Neural Trunks (ResidualMLP + DirectTabM, F5 + Wave 5A)
     auto t_tr0 = Clock::now();
-    Eigen::MatrixXd eta_prior = build_prior_eta_mat(n_train);
+    const double s2_oob_loss = math::compute_task_loss_from_eta(cfg.task, n_train, out_dim, w1_aligned_oob.data(), y_train, w_ptr);
+    const double dof_trust_s2 = static_cast<double>(n_train) / (static_cast<double>(n_train) + 150.0);
+    const double eta_s2 = (std::isfinite(s2_oob_loss) && null_raw_loss > 1e-12)
+                              ? (dof_trust_s2 * std::clamp(1.0 - s2_oob_loss / null_raw_loss, 0.0, 1.0))
+                              : 0.0;
+    const bool high_snr_s2 = (cfg.task == TaskType::Regression) ? (eta_s2 >= 0.62) : (eta_s2 >= 0.36);
+    const bool low_snr_s2 = (cfg.task == TaskType::Regression) ? (eta_s2 < 0.35) : (eta_s2 < 0.22);
+
+    double s2_raw_loss = non_iid_shift
+                             ? math::compute_task_loss_from_eta(cfg.task, n_val, out_dim, w1_aligned_val.data(), y_val, nullptr)
+                             : s2_oob_loss;
+    const bool can_saturate = (!non_iid_shift) && (n_train >= std::max(1000, 12 * d_cols));
+    bool s2_saturated = false;
     TrunkConfig dt_cfg = t_cfg;
+    if (cfg.task == TaskType::Regression) {
+      double y_var = anchor.y_std * anchor.y_std;
+      s2_saturated = can_saturate && std::isfinite(s2_raw_loss) && (y_var > 1e-12) && ((2.0 * s2_raw_loss) < 1e-8 * y_var);
+      dt_cfg.ref_s2_loss = (y_var > 1e-12 && std::isfinite(s2_raw_loss)) ? (s2_raw_loss / y_var) : -1.0;
+    } else {
+      s2_saturated = can_saturate && std::isfinite(s2_raw_loss) && (s2_raw_loss < 5e-4);
+      double s2_eval_loss = s2_raw_loss;
+      if (use_ts) {
+        const int ref_n = non_iid_shift ? n_val : n_train;
+        const double* ref_y = non_iid_shift ? y_val : y_train;
+        const double* ref_w = non_iid_shift ? nullptr : w_ptr;
+        const Eigen::MatrixXd& ref_eta = non_iid_shift ? w1_aligned_val : w1_aligned_oob;
+        math::TSRefContext s2_ref_ctx;
+        s2_ref_ctx.init(cfg.task, ref_n, out_dim, ref_y, 1.0, ref_w);
+        double s2_ref_beta = 1.0;
+        s2_eval_loss = math::compute_ts_refinement(cfg.task, ref_n, out_dim, ref_eta.data(), ref_y, 1.0, &s2_ref_beta, &s2_ref_ctx, nullptr, nullptr, ref_w);
+      }
+      dt_cfg.ref_s2_loss = std::isfinite(s2_eval_loss) ? s2_eval_loss : -1.0;
+    }
+
     dt_cfg.use_film = false;
     dt_cfg.use_qnorm = false;
     dt_cfg.n_layers = (n_train >= 400 && eff_preset != 1) ? 3 : 2;
@@ -723,98 +771,97 @@ public:
     dt_cfg.max_periodic_cols = (n_train >= 1000) ? 48 : 24;
     dt_cfg.periodic_k_freq = (d_cols <= 16) ? 16 : 12;
     dt_cfg.periodic_d_proj = (d_cols <= 16) ? 8 : ((d_cols <= 48) ? 4 : 3);
-    dt_cfg.adaptive_plateau_lr = true;
+    dt_cfg.two_cycle_cosine = true;
     int cont_cols = 0;
     for (int j = 0; j < d_cols && j < static_cast<int>(grid_spec.cols.size()); ++j) {
       if (!grid_spec.cols[j].is_categorical && grid_spec.cols[j].n_bins >= 6) cont_cols++;
     }
     const double cont_frac = static_cast<double>(cont_cols) / static_cast<double>(std::max(1, d_cols));
-    const bool nn_favored_surface = (!non_iid_shift) && (n_train >= 2000) && (cont_frac >= 0.50) && (d_cols <= 64);
+    const bool nn_favored_surface = (!non_iid_shift) && high_snr_s2 && (cont_frac >= 0.45) && (d_cols <= 80);
     if (n_train >= 250000) {
       dt_cfg.k_folds = 3;
       dt_cfg.k_pathways = 16;
       dt_cfg.hidden_dim = 256;
-      dt_cfg.max_epochs = 100;
+      dt_cfg.cycle1_epochs_cfg = 44;
+      dt_cfg.max_epochs = 72;
       dt_cfg.batch_size = 2048;
       dt_cfg.patience = 7;
-      dt_cfg.stage_patience = 6;
-      dt_cfg.max_lr_drops = 2;
-      dt_cfg.lr = 6.0e-3;
+      dt_cfg.lr = 8.0e-3;
     } else if (n_train >= 100000) {
       dt_cfg.k_folds = 3;
       dt_cfg.k_pathways = 16;
       dt_cfg.hidden_dim = 256;
-      dt_cfg.max_epochs = 140;
+      dt_cfg.cycle1_epochs_cfg = 52;
+      dt_cfg.max_epochs = 84;
       dt_cfg.batch_size = 1024;
       dt_cfg.patience = 8;
-      dt_cfg.stage_patience = 7;
-      dt_cfg.max_lr_drops = 2;
-      dt_cfg.lr = 6.5e-3;
+      dt_cfg.lr = 8.5e-3;
     } else if (n_train >= 30000) {
       dt_cfg.k_folds = 3;
       dt_cfg.k_pathways = 16;
       dt_cfg.hidden_dim = 224;
-      dt_cfg.max_epochs = 200;
+      dt_cfg.cycle1_epochs_cfg = 64;
+      dt_cfg.max_epochs = 108;
       dt_cfg.batch_size = 512;
       dt_cfg.patience = 10;
-      dt_cfg.stage_patience = 7;
-      dt_cfg.max_lr_drops = 2;
-      dt_cfg.lr = 7.0e-3;
+      dt_cfg.lr = 9.0e-3;
     } else if (n_train >= 12000) {
-      dt_cfg.k_folds = (n_train < 25000) ? 5 : 3;
+      dt_cfg.k_folds = (n_train < 20000) ? 5 : 3;
       dt_cfg.k_pathways = 16;
       dt_cfg.hidden_dim = 224;
-      dt_cfg.max_epochs = 200;
+      dt_cfg.cycle1_epochs_cfg = 68;
+      dt_cfg.max_epochs = 112;
       dt_cfg.batch_size = 256;
       dt_cfg.patience = 11;
-      dt_cfg.stage_patience = 8;
-      dt_cfg.max_lr_drops = 2;
-      dt_cfg.lr = 7.0e-3;
+      dt_cfg.lr = 9.0e-3;
     } else if (n_train >= 4000) {
       dt_cfg.k_folds = 5;
       dt_cfg.k_pathways = 16;
       dt_cfg.hidden_dim = 192;
-      dt_cfg.max_epochs = 200;
+      dt_cfg.cycle1_epochs_cfg = 76;
+      dt_cfg.max_epochs = 124;
       dt_cfg.batch_size = 160;
       dt_cfg.patience = 14;
-      dt_cfg.stage_patience = 9;
-      dt_cfg.max_lr_drops = 2;
-      dt_cfg.lr = 7.5e-3;
+      dt_cfg.lr = 9.0e-3;
     } else if (n_train >= 1500) {
       dt_cfg.k_folds = 5;
       dt_cfg.k_pathways = 16;
       dt_cfg.hidden_dim = 192;
-      dt_cfg.max_epochs = 200;
+      dt_cfg.cycle1_epochs_cfg = is_reg_task ? 115 : 86;
+      dt_cfg.max_epochs = is_reg_task ? 175 : 130;
       dt_cfg.batch_size = 96;
-      dt_cfg.patience = 16;
-      dt_cfg.stage_patience = 11;
-      dt_cfg.max_lr_drops = 2;
-      dt_cfg.lr = (cfg.task == TaskType::Regression) ? 7.0e-3 : 8.0e-3;
+      dt_cfg.patience = is_reg_task ? 20 : 15;
+      dt_cfg.lr = is_reg_task ? 8.5e-3 : 9.0e-3;
     } else if (n_train >= 600) {
       dt_cfg.k_folds = 5;
       dt_cfg.k_pathways = 16;
-      dt_cfg.hidden_dim = (cfg.task == TaskType::Regression) ? 192 : 160;
-      dt_cfg.max_epochs = 200;
+      dt_cfg.hidden_dim = is_reg_task ? 192 : 160;
+      dt_cfg.cycle1_epochs_cfg = is_reg_task ? 135 : 96;
+      dt_cfg.max_epochs = is_reg_task ? 195 : 140;
       dt_cfg.batch_size = 48;
-      dt_cfg.patience = 18;
-      dt_cfg.stage_patience = 12;
-      dt_cfg.max_lr_drops = 2;
-      dt_cfg.lr = (cfg.task == TaskType::Regression) ? 6.5e-3 : 8.0e-3;
+      dt_cfg.patience = is_reg_task ? 22 : 16;
+      dt_cfg.lr = is_reg_task ? 8.0e-3 : 8.5e-3;
     } else {
       dt_cfg.k_folds = 5;
       dt_cfg.k_pathways = 12;
-      dt_cfg.hidden_dim = (cfg.task == TaskType::Regression) ? 128 : std::clamp(std::max(64, d_cols), 64, 112);
-      dt_cfg.max_epochs = 180;
+      dt_cfg.hidden_dim = is_reg_task ? 128 : std::clamp(std::max(96, 2 * d_cols), 96, 160);
+      dt_cfg.cycle1_epochs_cfg = is_reg_task ? 120 : 88;
+      dt_cfg.max_epochs = is_reg_task ? 170 : 124;
       dt_cfg.batch_size = 32;
-      dt_cfg.patience = 18;
-      dt_cfg.stage_patience = 14;
-      dt_cfg.max_lr_drops = 2;
-      dt_cfg.lr = (cfg.task == TaskType::Regression) ? 6.0e-3 : 7.5e-3;
+      dt_cfg.patience = is_reg_task ? 22 : 16;
+      dt_cfg.lr = is_reg_task ? 7.0e-3 : 8.0e-3;
     }
+    dt_cfg.allow_cycle2 = (!non_iid_shift) && (!low_snr_s2 || n_train < 1200);
     if (nn_favored_surface && eff_preset != 1) {
       dt_cfg.hidden_dim = (n_train >= 4000) ? 256 : dt_cfg.hidden_dim;
       dt_cfg.k_pathways = (n_train >= 30000) ? std::max(dt_cfg.k_pathways, 16) : std::max(dt_cfg.k_pathways, 24);
-      dt_cfg.lr = (n_train >= 12000) ? 7.5e-3 : 7.0e-3;
+      dt_cfg.dropout_mult = 0.35;
+      dt_cfg.wd_mult = 0.45;
+      dt_cfg.lr = std::min(1.15e-2, dt_cfg.lr * 1.18);
+    } else if ((low_snr_s2 || non_iid_shift) && n_train >= 1500 && eff_preset != 1) {
+      dt_cfg.dropout_mult = 1.25;
+      dt_cfg.wd_mult = 1.30;
+      dt_cfg.allow_cycle2 = false;
     }
     if (eff_preset == 1) {
       t_cfg.k_folds = std::min(t_cfg.k_folds, 3);
@@ -824,17 +871,16 @@ public:
       dt_cfg.n_layers = 2;
       dt_cfg.k_folds = std::min(dt_cfg.k_folds, 3);
       dt_cfg.k_pathways = std::min(dt_cfg.k_pathways, 4);
-      dt_cfg.max_epochs = std::min(dt_cfg.max_epochs, 50);
-      dt_cfg.max_lr_drops = 1;
-      dt_cfg.stage_patience = std::max(4, dt_cfg.stage_patience / 2);
+      dt_cfg.allow_cycle2 = false;
+      dt_cfg.max_epochs = std::max(6, (dt_cfg.cycle1_epochs_cfg + 1) / 2);
+      dt_cfg.cycle1_epochs_cfg = dt_cfg.max_epochs;
       dt_cfg.patience = std::max(3, dt_cfg.patience / 2);
     } else if (eff_preset == 2) {
       t_cfg.max_epochs = static_cast<int>(std::round(t_cfg.max_epochs * 1.25));
       t_cfg.patience += 2;
       dt_cfg.k_pathways = std::min(SubTrunk::kMaxPathways, std::max(dt_cfg.k_pathways, 24));
-      dt_cfg.max_epochs = static_cast<int>(std::round(dt_cfg.max_epochs * 1.25));
-      dt_cfg.max_lr_drops = 3;
-      dt_cfg.stage_patience += 2;
+      dt_cfg.cycle1_epochs_cfg = static_cast<int>(std::round(dt_cfg.cycle1_epochs_cfg * 1.20));
+      dt_cfg.max_epochs = static_cast<int>(std::round(dt_cfg.max_epochs * 1.20));
       dt_cfg.patience += 2;
     }
     if (cfg.k_folds > 0) {
@@ -868,30 +914,6 @@ public:
       double dm = std::clamp(cfg.nn_dropout_mult, 0.0, 3.0);
       t_cfg.dropout_mult = dm;
       dt_cfg.dropout_mult = dm;
-    }
-
-    double s2_raw_loss = non_iid_shift
-                             ? math::compute_task_loss_from_eta(cfg.task, n_val, out_dim, w1_aligned_val.data(), y_val, nullptr)
-                             : math::compute_task_loss_from_eta(cfg.task, n_train, out_dim, w1_aligned_oob.data(), y_train, w_ptr);
-    bool s2_saturated = false;
-    if (cfg.task == TaskType::Regression) {
-      double y_var = anchor.y_std * anchor.y_std;
-      s2_saturated = std::isfinite(s2_raw_loss) && (y_var > 1e-12) && ((2.0 * s2_raw_loss) < 1e-8 * y_var);
-      dt_cfg.ref_s2_loss = (y_var > 1e-12 && std::isfinite(s2_raw_loss)) ? (s2_raw_loss / y_var) : -1.0;
-    } else {
-      s2_saturated = std::isfinite(s2_raw_loss) && (s2_raw_loss < 0.005);
-      double s2_eval_loss = s2_raw_loss;
-      if (use_ts) {
-        const int ref_n = non_iid_shift ? n_val : n_train;
-        const double* ref_y = non_iid_shift ? y_val : y_train;
-        const double* ref_w = non_iid_shift ? nullptr : w_ptr;
-        const Eigen::MatrixXd& ref_eta = non_iid_shift ? w1_aligned_val : w1_aligned_oob;
-        math::TSRefContext s2_ref_ctx;
-        s2_ref_ctx.init(cfg.task, ref_n, out_dim, ref_y, 1.0, ref_w);
-        double s2_ref_beta = 1.0;
-        s2_eval_loss = math::compute_ts_refinement(cfg.task, ref_n, out_dim, ref_eta.data(), ref_y, 1.0, &s2_ref_beta, &s2_ref_ctx, nullptr, nullptr, ref_w);
-      }
-      dt_cfg.ref_s2_loss = std::isfinite(s2_eval_loss) ? s2_eval_loss : -1.0;
     }
 
     TrunkFitResult tr_res, dir_res;
@@ -2158,10 +2180,12 @@ private:
       return math::compute_task_loss_from_eta(cfg.task, N, out_dim, eta_ptr, y_norm.data(), sample_weight);
     };
 
-    // Active subset + parallel pillar prior search via unified multiplicity-guarded paired-t OOF gate (F5 + F7)
+    // Step-3-anchored convex prior search via unified multiplicity-guarded paired-t OOF gate (F5 + F7 + v2)
     const double w0_act = comp_active[0] ? 1.0 : 0.0;
     const double w1_act = comp_active[1] ? 1.0 : 0.0;
-    double w_prior[6] = {w0_act, w1_act, 0.0, 0.0, 0.0, 0.0};
+    const double s3_d_eff = comp_active[3] ? std::clamp(s3_dir_blend_prior, 0.0, 1.0) : 0.0;
+    const double s3_r_eff = comp_active[2] ? (1.0 - s3_d_eff) : 0.0;
+    double w_prior[6] = {w0_act, w1_act, s3_r_eff, s3_d_eff, 0.0, 0.0};
     auto make_prefix_ep = [&](const double wp[6]) -> Eigen::MatrixXd {
       Eigen::MatrixXd ep = wp[0] * d0_base + wp[1] * d1_trees + wp[2] * d2_res_nn +
                            wp[3] * d3_dir_nn + wp[4] * d4_obv + wp[5] * d5_reftrees;
@@ -2171,31 +2195,6 @@ private:
     Eigen::MatrixXd base_ep = make_prefix_ep(w_prior);
     double base_beta = 1.0;
     double base_loss = eval_loss_beta(base_ep.data(), &base_beta);
-    const double pillar_tie_eps = std::max(1e-12, 1e-4 * std::abs(base_loss));
-    if (comp_active[3]) {
-      double p1_w[6] = {w0_act, w1_act, 0.0, 1.0, 0.0, 0.0};
-      Eigen::MatrixXd p1_ep = make_prefix_ep(p1_w);
-      double p1_beta = 1.0;
-      double p1_loss = eval_loss_beta(p1_ep.data(), &p1_beta);
-      if (std::isfinite(p1_loss) && p1_loss < base_loss - pillar_tie_eps) {
-        base_loss = p1_loss;
-        base_beta = p1_beta;
-        base_ep = std::move(p1_ep);
-        for (int m = 2; m < 6; ++m) w_prior[m] = p1_w[m];
-      }
-    }
-    if (comp_active[4]) {
-      double p2_w[6] = {w0_act, w1_act, 0.0, 0.0, 1.0, 0.0};
-      Eigen::MatrixXd p2_ep = make_prefix_ep(p2_w);
-      double p2_beta = 1.0;
-      double p2_loss = eval_loss_beta(p2_ep.data(), &p2_beta);
-      if (std::isfinite(p2_loss) && p2_loss < base_loss - pillar_tie_eps) {
-        base_loss = p2_loss;
-        base_beta = p2_beta;
-        base_ep = std::move(p2_ep);
-        for (int m = 2; m < 6; ++m) w_prior[m] = p2_w[m];
-      }
-    }
     Eigen::MatrixXd best_ep = base_ep;
     double best_beta = base_beta;
     double best_cv_loss = base_loss;
@@ -2203,7 +2202,7 @@ private:
     const double prior_t_min = ((N < 600) ? 1.65 : ((N < 2000) ? 1.45 : ((N < 10000) ? 1.35 : 1.25))) +
                                (conservative_ext_val ? 0.35 : 0.0);
     const double min_rel_imp = std::max(1e-12, 1e-5 * std::abs(base_loss));
-    auto try_prior_cand = [&](const double cand_w[6]) {
+    auto try_prior_cand = [&](const double cand_w[6], double extra_t = 0.0) {
       Eigen::MatrixXd cand_ep = make_prefix_ep(cand_w);
       double cand_beta = 1.0;
       double lc = eval_loss_beta(cand_ep.data(), &cand_beta);
@@ -2211,7 +2210,7 @@ private:
       math::PairedOOFResult pr_vs_base = math::eval_paired_oof_improvement(
           cfg.task, N, out_dim, base_ep.data(), cand_ep.data(), y_norm.data(),
           base_beta, cand_beta, sample_weight);
-      if (pr_vs_base.mean_d > 0.0 && pr_vs_base.t_stat > prior_t_min) {
+      if (pr_vs_base.mean_d > 0.0 && pr_vs_base.t_stat > prior_t_min + extra_t) {
         best_cv_loss = lc;
         best_beta = cand_beta;
         best_ep = std::move(cand_ep);
@@ -2234,16 +2233,18 @@ private:
             if (io > 0 && m_res == 0 && wd_c + w_obv_grid[io] > 1.05) continue;
             if (conservative_ext_val && (wr_c + wd_c + w_obv_grid[io] > 1.001)) continue;
             double cand_w[6] = {w_prior[0], w_prior[1], wr_c, wd_c, w_obv_grid[io], m_ref ? 1.0 : 0.0};
-            try_prior_cand(cand_w);
+            bool is_pure_corner = comp_active[1] && !m_res &&
+                                  ((wd_c >= 0.999 && io == 0) || (w_obv_grid[io] >= 0.899 && id == 0));
+            try_prior_cand(cand_w, is_pure_corner ? 0.25 : 0.0);
           }
         }
       }
     }
+    if (comp_active[4]) {
+      double p2_w[6] = {w_prior[0], w_prior[1], 0.0, 0.0, 1.0, 0.0};
+      try_prior_cand(p2_w, comp_active[1] ? 0.25 : 0.0);
+    }
     if (s3_dir_blend_prior > 1e-6 && comp_active[3] && (!comp_active[2] || s3_dir_blend_prior >= 0.10)) {
-      double pure_s3[6] = {w_prior[0], w_prior[1],
-                          comp_active[2] ? (1.0 - s3_dir_blend_prior) : 0.0,
-                          s3_dir_blend_prior, 0.0, 0.0};
-      try_prior_cand(pure_s3);
       double cand_w[6] = {w_prior[0], w_prior[1],
                           comp_active[2] ? (1.0 - s3_dir_blend_prior) : 0.0,
                           s3_dir_blend_prior, conservative_ext_val ? 0.0 : w_prior[4],
