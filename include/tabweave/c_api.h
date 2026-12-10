@@ -87,6 +87,57 @@ TABWEAVE_API int tabweave_fit_predict(const double* X_train_col_major, const dou
                                       int task_type, int ablation_stage, int num_classes,
                                       int n_threads, int seed, double* preds_out_col_major);
 
+/* Standalone Geodesic Lattice Transport (GLT) C ABI */
+typedef void* glt_handle;
+typedef void (*glt_log_fn)(const char* msg);
+
+TABWEAVE_API glt_handle glt_create(int task_type, int num_classes, int n_threads, int seed);
+TABWEAVE_API int glt_set_params(glt_handle handle,
+                                int n_landmarks, int top_k, int tangent_dim,
+                                int emb_dim, int hidden_dim, int max_steps,
+                                double metric_lr, double weight_decay,
+                                double lambda_0, double bw_mult,
+                                int max_cliffs, int n_heads);
+TABWEAVE_API int glt_set_categorical_cols(glt_handle handle, const int* cat_cols, int n_cat_cols);
+TABWEAVE_API int glt_set_runtime_options(glt_handle handle,
+                                         int preset, int k_folds,
+                                         double time_limit_sec,
+                                         int surrogate_mode);
+TABWEAVE_API int glt_set_metric(glt_handle handle, int use_ts_refinement);
+TABWEAVE_API int glt_set_verbose(glt_handle handle, int verbose, glt_log_fn log_fn);
+TABWEAVE_API int glt_set_threads(glt_handle handle, int n_threads);
+TABWEAVE_API void glt_destroy(glt_handle handle);
+
+TABWEAVE_API int glt_fit(glt_handle handle, const double* X_train_col_major, const double* y_train,
+                         int n_train, int d_cols);
+TABWEAVE_API int glt_fit_weighted(glt_handle handle, const double* X_train_col_major, const double* y_train,
+                                  const double* sample_weight, int n_train, int d_cols);
+TABWEAVE_API int glt_fit_with_val(glt_handle handle, const double* X_train_col_major, const double* y_train,
+                                  const double* sample_weight, int n_train, int d_cols,
+                                  const double* X_val_col_major, const double* y_val, int n_val);
+
+TABWEAVE_API int glt_predict(glt_handle handle, const double* X_test_col_major,
+                             int n_test, int d_cols, double* preds_out_col_major);
+TABWEAVE_API int glt_predict_se(glt_handle handle, const double* X_test_col_major,
+                                int n_test, int d_cols, double* preds_out_col_major,
+                                double* se_out, double* neff_out);
+
+TABWEAVE_API int glt_out_dim(glt_handle handle);
+TABWEAVE_API int glt_n_train(glt_handle handle);
+TABWEAVE_API int glt_get_oof(glt_handle handle, double* oof_out_col_major, int n_train, int out_dim);
+TABWEAVE_API int glt_get_oof_neff(glt_handle handle, double* neff_out, int n_train);
+TABWEAVE_API int glt_importances(glt_handle handle, double* imp_out, int d_cols);
+TABWEAVE_API double glt_temp_scale(glt_handle handle);
+
+TABWEAVE_API int glt_serialize(glt_handle handle, uint8_t** out_buf, size_t* out_len);
+TABWEAVE_API glt_handle glt_deserialize(const uint8_t* buf, size_t len);
+
+TABWEAVE_API int glt_fit_predict(const double* X_train_col_major, const double* y_train,
+                                 int n_train, int d_cols,
+                                 const double* X_test_col_major, int n_test,
+                                 int task_type, int num_classes,
+                                 int n_threads, int seed, double* preds_out_col_major);
+
 #ifdef __cplusplus
 }
 #endif

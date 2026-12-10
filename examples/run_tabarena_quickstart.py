@@ -41,7 +41,7 @@ if str(_PY_BINDINGS) not in sys.path:
 
 # Import TabWeave before AutoGluon/PyTorch so libtabweave's OpenMP runtime initializes first on macOS.
 import tabweave  # noqa: F401,E402
-from tabweave_tabarena import TabWeaveTabArenaModel  # noqa: E402
+from tabweave_tabarena import GLTTabArenaModel, TabWeaveTabArenaModel  # noqa: E402
 
 from tabarena.benchmark.experiment import (  # noqa: E402
     BeyondArenaExperimentBundle,
@@ -189,6 +189,12 @@ def parse_args() -> argparse.Namespace:
         help="Print full raw AutoGluon/TabArena Stage 1/Stage 2 transform and fold logs.",
     )
     parser.add_argument(
+        "--model",
+        choices=["tabweave", "glt", "both"],
+        default="tabweave",
+        help="Which model family to benchmark: tabweave, standalone glt, or both (default: tabweave).",
+    )
+    parser.add_argument(
         "--log-file",
         type=str,
         default="",
@@ -321,17 +327,27 @@ def main() -> None:
         subset_arg = _parse_subset(args.subset)
         datasets = _resolve_datasets(args)
 
-        model_cfg = TabWeaveTabArenaModel.config_generator()
         extra_model_kwargs: dict[str, Any] = {}
         if args.num_cpus > 0:
             extra_model_kwargs["ag_args_fit"] = {"num_cpus": int(args.num_cpus)}
         if args.tabweave_verbose > 0:
             extra_model_kwargs["verbose"] = int(args.tabweave_verbose)
-        model_spec = (
-            (model_cfg, int(args.n_configs), extra_model_kwargs)
-            if extra_model_kwargs
-            else (model_cfg, int(args.n_configs))
-        )
+
+        model_specs = []
+        if args.model in ("tabweave", "both"):
+            tw_cfg = TabWeaveTabArenaModel.config_generator()
+            model_specs.append(
+                (tw_cfg, int(args.n_configs), dict(extra_model_kwargs))
+                if extra_model_kwargs
+                else (tw_cfg, int(args.n_configs))
+            )
+        if args.model in ("glt", "both"):
+            glt_cfg = GLTTabArenaModel.config_generator()
+            model_specs.append(
+                (glt_cfg, int(args.n_configs), dict(extra_model_kwargs))
+                if extra_model_kwargs
+                else (glt_cfg, int(args.n_configs))
+            )
 
         bundle_cls = (
             BeyondArenaExperimentBundle if args.suite == "beyondarena" else TabArenaV0pt1ExperimentBundle
@@ -340,7 +356,7 @@ def main() -> None:
 
         with _quiet_scope(bool(args.verbose_ag), log_fh, orig_stderr):
             experiments = bundle_cls(
-                models=[model_spec],
+                models=model_specs,
                 sequential_local_fold_fitting=bool(args.sequential_folds),
                 model_artifacts_base_path=str(ag_tmp_dir),
                 verbosity=2 if args.verbose_ag else 0,

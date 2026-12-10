@@ -10,8 +10,11 @@ from typing import Any, Dict, List, Optional
 
 try:
     from .tabweave import (
+        GLTClassifier,
+        GLTRegressor,
         TabWeaveClassifier,
         TabWeaveRegressor,
+        glt_tabarena_search_space,
         tabweave_tabarena_search_space,
     )
 except ImportError:
@@ -19,8 +22,11 @@ except ImportError:
     if _dir not in sys.path:
         sys.path.insert(0, _dir)
     from tabweave import (
+        GLTClassifier,
+        GLTRegressor,
         TabWeaveClassifier,
         TabWeaveRegressor,
+        glt_tabarena_search_space,
         tabweave_tabarena_search_space,
     )
 
@@ -97,8 +103,91 @@ _INT_HP_KEYS = frozenset(
         "k_pathways",
         "obv_depth",
         "obv_rounds",
+        "n_landmarks",
+        "top_k",
+        "tangent_dim",
+        "emb_dim",
+        "max_steps",
+        "max_cliffs",
+        "n_heads",
     }
 )
+
+def _build_ag_config_generator(cls, raw_space: Dict[str, Dict[str, Any]], manual_configs: Optional[List[Dict[str, Any]]] = None):
+    from autogluon.common.space import Categorical, Int, Real  # type: ignore
+    from tabarena.utils.config_utils import ConfigGenerator  # type: ignore
+
+    ag_space: Dict[str, Any] = {}
+    for name, spec in raw_space.items():
+        stype = spec["type"]
+        if stype == "categorical":
+            ag_space[name] = Categorical(*spec["choices"])
+        elif stype == "int":
+            ag_space[name] = Int(int(spec["lower"]), int(spec["upper"]))
+        elif stype == "float":
+            ag_space[name] = Real(
+                float(spec["lower"]),
+                float(spec["upper"]),
+                log=bool(spec.get("log", False)),
+            )
+        else:
+            raise ValueError(f"Unsupported search space type {stype!r} for {name!r}")
+
+    return ConfigGenerator(
+        model_cls=cls,
+        manual_configs=manual_configs if manual_configs is not None else [{}],
+        search_space=ag_space,
+    )
+
+
+def get_glt_search_space() -> Dict[str, Dict[str, Any]]:
+    """Return the 10D TabArena hyperparameter search space for standalone GLT."""
+    return glt_tabarena_search_space()
+
+
+def get_glt_portfolio_configs(
+    n_configs: int = 25, seed: int = 42
+) -> List[Dict[str, Any]]:
+    """Generate deterministic diverse standalone GLT portfolio configs."""
+    if n_configs <= 0:
+        return []
+    configs: List[Dict[str, Any]] = [
+        {"preset": "balanced", "seed": int(seed), "config_name": "GLT_default"}
+    ]
+    if n_configs == 1:
+        return configs
+    space = get_glt_search_space()
+    rng = random.Random(seed + 2003)
+    n_rem = n_configs - 1
+    keys = list(space.keys())
+    strata: Dict[str, List[Any]] = {}
+    for k in keys:
+        spec = space[k]
+        st = spec["type"]
+        vals: List[Any] = []
+        if st == "categorical":
+            choices = list(spec["choices"])
+            vals = [choices[i % len(choices)] for i in range(n_rem)]
+        elif st == "int":
+            lo, hi = int(spec["lower"]), int(spec["upper"])
+            for i in range(n_rem):
+                u = (i + rng.random()) / float(n_rem)
+                vals.append(min(hi, max(lo, int(round(lo + u * (hi - lo))))))
+        else:
+            lo, hi = float(spec["lower"]), float(spec["upper"])
+            is_log = bool(spec.get("log", False))
+            for i in range(n_rem):
+                u = (i + rng.random()) / float(n_rem)
+                vals.append(math.exp(math.log(lo) + u * (math.log(hi) - math.log(lo))) if is_log else (lo + u * (hi - lo)))
+        rng.shuffle(vals)
+        strata[k] = vals
+    for i in range(n_rem):
+        cfg = {k: strata[k][i] for k in keys}
+        cfg["preset"] = "balanced"
+        cfg["seed"] = int(seed + 19 * (i + 1))
+        cfg["config_name"] = f"GLT_portfolio_{i + 1}"
+        configs.append(cfg)
+    return configs
 
 
 def get_tabarena_search_space() -> Dict[str, Dict[str, Any]]:
@@ -202,31 +291,7 @@ class TabWeaveTabArenaModel(_AGAbstractModel):
     @classmethod
     def config_generator(cls, manual_configs: Optional[List[Dict[str, Any]]] = None):
         """Return TabArena ConfigGenerator wrapping the 17D TabWeave search space."""
-        from autogluon.common.space import Categorical, Int, Real  # type: ignore
-        from tabarena.utils.config_utils import ConfigGenerator  # type: ignore
-
-        raw_space = tabweave_tabarena_search_space()
-        ag_space: Dict[str, Any] = {}
-        for name, spec in raw_space.items():
-            stype = spec["type"]
-            if stype == "categorical":
-                ag_space[name] = Categorical(*spec["choices"])
-            elif stype == "int":
-                ag_space[name] = Int(int(spec["lower"]), int(spec["upper"]))
-            elif stype == "float":
-                ag_space[name] = Real(
-                    float(spec["lower"]),
-                    float(spec["upper"]),
-                    log=bool(spec.get("log", False)),
-                )
-            else:
-                raise ValueError(f"Unsupported search space type {stype!r} for {name!r}")
-
-        return ConfigGenerator(
-            model_cls=cls,
-            manual_configs=manual_configs if manual_configs is not None else [{}],
-            search_space=ag_space,
-        )
+        return _build_ag_config_generator(cls, tabweave_tabarena_search_space(), manual_configs)
 
     def _set_default_params(self) -> None:
         default_params: Dict[str, Any] = {
@@ -331,6 +396,75 @@ class TabWeaveTabArenaModel(_AGAbstractModel):
         return oof
 
 
+class GLTTabArenaModel(TabWeaveTabArenaModel):
+    """AutoGluon AbstractModel adapter implementing TabArena contract for standalone GLT."""
+
+    ag_key = "GLT"
+    ag_name = "GLT"
+    ag_priority = 100
+
+    @classmethod
+    def config_generator(cls, manual_configs: Optional[List[Dict[str, Any]]] = None):
+        """Return TabArena ConfigGenerator wrapping the 10D GLT search space."""
+        return _build_ag_config_generator(cls, glt_tabarena_search_space(), manual_configs)
+
+    def _set_default_params(self) -> None:
+        default_params: Dict[str, Any] = {
+            "preset": "balanced",
+            "k_folds": -1,
+            "n_threads": 4,
+            "seed": 42,
+            "use_ts_refinement": True,
+            "surrogate_mode": False,
+            "verbose": 0,
+        }
+        for param, val in default_params.items():
+            self._set_default_param_value(param, val)
+
+    def _fit(
+        self,
+        X,
+        y,
+        X_val=None,
+        y_val=None,
+        time_limit: Optional[float] = None,
+        sample_weight=None,
+        num_cpus: Any = None,
+        **kwargs: Any,
+    ) -> "GLTTabArenaModel":
+        X = self.preprocess(X, y=y, is_train=True)
+        X_val_proc = self.preprocess(X_val) if (X_val is not None and y_val is not None) else None
+
+        ptype = str(getattr(self, "problem_type", "regression")).lower()
+        est_cls = GLTRegressor if ptype == "regression" else GLTClassifier
+        valid_param_names = set(est_cls._get_param_names())
+
+        raw_params = dict(self._get_model_params())
+        if isinstance(num_cpus, (int, float)) and not isinstance(num_cpus, bool) and int(num_cpus) > 0:
+            raw_params["n_threads"] = int(num_cpus)
+        if isinstance(time_limit, (int, float)) and not isinstance(time_limit, bool) and float(time_limit) > 0.0:
+            raw_params["time_limit_sec"] = float(time_limit)
+        if "categorical_features" in kwargs and kwargs["categorical_features"] is not None:
+            raw_params["categorical_features"] = kwargs["categorical_features"]
+
+        params: Dict[str, Any] = {}
+        for k, v in raw_params.items():
+            if k not in valid_param_names:
+                continue
+            params[k] = int(v) if (k in _INT_HP_KEYS and v is not None) else v
+
+        est = est_cls(**params)
+        est.fit(X, y, sample_weight=sample_weight, X_val=X_val_proc, y_val=y_val)
+        self.model = est
+        if ptype == "regression":
+            self._is_binary = False
+            self._fitted_classes = []
+        else:
+            self._fitted_classes = list(est.classes_)
+            self._is_binary = ptype == "binary" or len(self._fitted_classes) == 2
+        return self
+
+
 def _self_test() -> None:
     rng = random.Random(101)
     X_tr = [[rng.gauss(0.0, 1.0), rng.gauss(0.0, 1.0), float(i % 4)] for i in range(180)]
@@ -380,6 +514,28 @@ def _self_test() -> None:
         m_tl._fit(X_tr, y_reg, time_limit=0.002, num_cpus="auto")
         assert len(m_tl._predict_proba(X_te)) == len(X_te)
     print(f"[TabArena Adapter Test] portfolio={len(port)}, space_dims={len(get_tabarena_search_space())}, OK")
+
+    glt_port = get_glt_portfolio_configs(n_configs=5, seed=42)
+    assert len(glt_port) == 5 and glt_port[0]["config_name"] == "GLT_default"
+    for ptype, yv in [("regression", y_reg), ("binary", y_bin), ("multiclass", y_mc)]:
+        gm = GLTTabArenaModel(problem_type=ptype, hyperparameters=dict(glt_port[0]))
+        if ptype == "multiclass":
+            gm.num_classes = 3
+        if _HAS_AUTOGLUON:
+            import pandas as pd  # type: ignore
+
+            X_tr_df = pd.DataFrame(X_tr, columns=["f0", "f1", "cat0"])
+            X_tr_df["cat0"] = X_tr_df["cat0"].astype("category")
+            X_te_df = pd.DataFrame(X_te, columns=["f0", "f1", "cat0"])
+            X_te_df["cat0"] = X_te_df["cat0"].astype("category")
+            gm.fit(X=X_tr_df, y=pd.Series(yv), num_cpus=2)
+            gp = gm.predict_proba(X=X_te_df)
+        else:
+            gm._fit(X_tr, yv, num_cpus=2, categorical_features=[2])
+            gp = gm._predict_proba(X_te)
+        goof = gm.get_oof_pred_proba()
+        assert len(gp) == len(X_te) and len(goof) == len(X_tr)
+    print(f"[GLT TabArena Adapter Test] portfolio={len(glt_port)}, space_dims={len(get_glt_search_space())}, OK")
 
 
 if __name__ == "__main__":

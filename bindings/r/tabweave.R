@@ -33,7 +33,7 @@
       fr <- sys.frame(i)
       for (sym in c("ofile", "file")) {
         if (exists(sym, envir = fr, inherits = FALSE)) {
-          val <- get(sym, envir = fr, inherits = FALSE)
+          val <- tryCatch(get(sym, envir = fr, inherits = FALSE), error = function(e) NULL)
           if (is.character(val) && length(val) >= 1L && !is.na(val[1L]) && nzchar(val[1L])) {
             found <- .walk_up_for_tabweave_root(val[1L], max_up = 4L)
             if (!is.null(found)) return(found)
@@ -150,7 +150,15 @@ tabweave_set_root <- function(path) {
   "r_tabweave_serialize",
   "r_tabweave_deserialize",
   "r_tabweave_is_null_ptr",
-  "r_tabweave_destroy"
+  "r_tabweave_destroy",
+  "r_glt_fit_predict",
+  "r_glt_train",
+  "r_glt_predict",
+  "r_glt_predict_se",
+  "r_glt_serialize",
+  "r_glt_deserialize",
+  "r_glt_is_null_ptr",
+  "r_glt_destroy"
 )
 
 .tabweave_parse_preset <- function(preset = "balanced") {
@@ -382,8 +390,13 @@ load_tabweave <- function(force_rebuild = FALSE, root_dir = NULL) {
 .tabweave_prepare_x_matrix <- function(X, feature_names = NULL, cat_levels = NULL) {
   if (is.null(X)) return(list(mat = NULL, cat_levels = cat_levels, cat_cols = integer(0)))
   out_cat_levels <- cat_levels
+  schema <- attr(X, "cat_schema", exact = TRUE)
+  one_based_cats <- isTRUE(attr(out_cat_levels, "one_based"))
   detected_cat <- integer(0)
   if (is.data.frame(X)) {
+    if (inherits(X, "data.table")) {
+      X <- as.data.frame(X)
+    }
     cn <- names(X)
     if (!is.null(cn) && anyDuplicated(cn)) {
       stop("Input data.frame contains duplicate column names.")
@@ -430,7 +443,12 @@ load_tabweave <- function(force_rebuild = FALSE, root_dir = NULL) {
         lv <- if (!is.null(cname) && cname %in% names(out_cat_levels)) out_cat_levels[[cname]] else if (idx <= length(out_cat_levels)) out_cat_levels[[idx]] else NULL
         if (!is.null(lv)) {
           detected_cat <<- c(detected_cat, as.integer(idx - 1L))
-          as.double(match(as.character(col), lv) - 1L)
+          if (is.factor(col) || is.character(col) || !one_based_cats) {
+            offset <- if (one_based_cats) 0L else 1L
+            as.double(match(as.character(col), lv) - offset)
+          } else {
+            as.double(col)
+          }
         } else if (is.factor(col)) {
           detected_cat <<- c(detected_cat, as.integer(idx - 1L))
           as.double(as.integer(col) - 1L)
@@ -467,6 +485,27 @@ load_tabweave <- function(force_rebuild = FALSE, root_dir = NULL) {
         mat <- cbind(mat, add_mat)
       }
       mat <- mat[, feature_names, drop = FALSE]
+    }
+    if (is.null(out_cat_levels) && !is.null(schema) && is.list(schema$levels) &&
+        length(schema$levels) > 0L && !is.null(colnames(mat))) {
+      out_cat_levels <- vector("list", ncol(mat))
+      names(out_cat_levels) <- colnames(mat)
+      for (nm in intersect(names(schema$levels), colnames(mat))) {
+        out_cat_levels[[nm]] <- schema$levels[[nm]]
+      }
+      attr(out_cat_levels, "one_based") <- TRUE
+    }
+  }
+  if (length(detected_cat) == 0L && !is.null(schema)) {
+    mat_cn <- colnames(mat)
+    if (!is.null(schema$names) && length(schema$names) > 0L && !is.null(mat_cn)) {
+      m_idx <- match(as.character(schema$names), mat_cn)
+      m_idx <- m_idx[!is.na(m_idx)]
+      if (length(m_idx) > 0L) detected_cat <- as.integer(m_idx - 1L)
+    } else if (!is.null(schema$cols) && length(schema$cols) > 0L) {
+      c_idx <- suppressWarnings(as.integer(schema$cols))
+      c_idx <- c_idx[is.finite(c_idx) & c_idx >= 1L & c_idx <= ncol(mat)]
+      if (length(c_idx) > 0L) detected_cat <- as.integer(c_idx - 1L)
     }
   }
   list(mat = mat, cat_levels = out_cat_levels, cat_cols = as.integer(detected_cat))
@@ -1155,6 +1194,424 @@ register_tabweave_evaluator <- function(name = "tabweave", stage = 5L,
         nn_wd_mult         = list(type = "numeric", lower = 0.08, upper = 3.0, log = TRUE),
         nn_dropout_mult    = list(type = "numeric", lower = 0.0, upper = 1.4),
         obv_depth          = list(type = "integer", lower = 4L, upper = 7L)
+      ),
+      tuner_name = paste0(name, "_tabarena")
+    )
+  }
+
+  invisible(evoFE::list_evaluators())
+}
+
+# ---------------------------------------------------------------------------
+# Standalone Geodesic Lattice Transport (GLT) R API + evoFE Evaluator Registration
+# ---------------------------------------------------------------------------
+
+.glt_extract_model <- function(model) {
+  if (is.list(model) && !inherits(model, "glt_model") && inherits(model$model, "glt_model")) {
+    return(model$model)
+  }
+  model
+}
+
+.glt_ensure_handle <- function(model) {
+  load_tabweave()
+  if (is.null(model) || !is.list(model)) {
+    stop("Invalid GLT model object.")
+  }
+  if (!is.null(model$handle) && !isTRUE(.tw_call("r_glt_is_null_ptr", model$handle))) {
+    return(model$handle)
+  }
+  if (is.environment(model$.cache) && !is.null(model$.cache$handle) &&
+      !isTRUE(.tw_call("r_glt_is_null_ptr", model$.cache$handle))) {
+    return(model$.cache$handle)
+  }
+  if (!is.null(model$raw_blob) && is.raw(model$raw_blob) && length(model$raw_blob) >= 16L) {
+    h_new <- .tw_call("r_glt_deserialize", model$raw_blob)
+    if (is.environment(model$.cache)) {
+      model$.cache$handle <- h_new
+    }
+    return(h_new)
+  }
+  stop("GLT model handle is NULL and no serialized raw_blob is available (train with serializable = TRUE or use glt_pack()).")
+}
+
+glt_train <- function(X_train, y_train, X_val = NULL,
+                      task = c("regression", "binary", "classification", "multiclass"),
+                      num_classes = 1L,
+                      n_threads = tabweave_default_threads(), seed = 42L,
+                      verbose = 0L, metric = "auto", use_ts_refinement = NULL,
+                      n_landmarks = -1L, top_k = -1L, tangent_dim = -1L,
+                      emb_dim = -1L, hidden_dim = -1L, max_steps = -1L,
+                      metric_lr = -1.0, weight_decay = -1.0,
+                      lambda_0 = -1.0, bw_mult = -1.0,
+                      max_cliffs = -1L, n_heads = -1L,
+                      preset = "balanced", k_folds = -1L,
+                      time_limit_sec = 0.0, surrogate_mode = FALSE,
+                      cat_cols = NULL, weights = NULL, serializable = TRUE,
+                      y_val = NULL) {
+  load_tabweave()
+  task_id <- .tabweave_task_id(task)
+  use_ts <- .tabweave_resolve_use_ts(metric, task_id, use_ts_refinement = use_ts_refinement)
+  tr_prep <- .tabweave_prepare_x_matrix(X_train)
+  X_tr <- tr_prep$mat
+  fnames <- colnames(X_tr)
+  cat_levels <- tr_prep$cat_levels
+  cat_cols_0 <- .tabweave_resolve_cat_cols(cat_cols, fnames, tr_prep$cat_cols, ncol(X_tr))
+  X_va <- .tabweave_prepare_x_matrix(X_val, feature_names = fnames, cat_levels = cat_levels)$mat
+
+  w_vec <- NULL
+  if (!is.null(weights)) {
+    w_vec <- as.double(weights)
+    if (length(w_vec) != nrow(X_tr)) stop(sprintf("weights length (%d) does not match nrow(X_train) (%d).", length(w_vec), nrow(X_tr)))
+    if (any(!is.finite(w_vec)) || any(w_vec < 0.0) || sum(w_vec) <= 0.0) stop("weights must be finite, non-negative, with positive sum.")
+  }
+
+  tgt <- .tabweave_prepare_target(y_train, task_id, num_class = num_classes)
+  nc_use <- if (task_id == 2L) tgt$num_classes else 1L
+  n_threads <- suppressWarnings(as.integer(n_threads[1L]))
+  if (is.na(n_threads) || n_threads < 1L) n_threads <- 1L
+  verbose_int <- .tabweave_parse_verbose(verbose, 0L)
+
+  params_vec <- as.double(c(
+    .tabweave_opt_num(n_landmarks, -1.0),
+    .tabweave_opt_num(top_k, -1.0),
+    .tabweave_opt_num(tangent_dim, -1.0),
+    .tabweave_opt_num(emb_dim, -1.0),
+    .tabweave_opt_num(hidden_dim, -1.0),
+    .tabweave_opt_num(max_steps, -1.0),
+    .tabweave_opt_num(metric_lr, -1.0),
+    .tabweave_opt_num(weight_decay, -1.0),
+    .tabweave_opt_num(lambda_0, -1.0),
+    .tabweave_opt_num(bw_mult, -1.0),
+    .tabweave_opt_num(max_cliffs, -1.0),
+    .tabweave_opt_num(n_heads, -1.0),
+    as.double(.tabweave_parse_preset(preset)),
+    .tabweave_opt_num(k_folds, -1.0),
+    .tabweave_opt_num(time_limit_sec, 0.0),
+    if (isTRUE(surrogate_mode)) 1.0 else 0.0
+  ))
+
+  y_va_num <- NULL
+  if (!is.null(X_va) && !is.null(y_val) && length(y_val) == nrow(X_va)) {
+    y_va_try <- tryCatch({
+      if (task_id == 0L) as.double(y_val)
+      else if (task_id == 1L) {
+        if (!is.null(tgt$levels_target) && length(tgt$levels_target) == 2L && (is.factor(y_val) || is.character(y_val))) {
+          as.double(as.character(y_val) == tgt$levels_target[2L])
+        } else as.double(as.numeric(y_val) > 0.5)
+      } else {
+        if (!is.null(tgt$levels_target) && (is.factor(y_val) || is.character(y_val))) {
+          idx <- match(as.character(y_val), tgt$levels_target) - 1L
+          if (any(is.na(idx))) NULL else as.double(idx)
+        } else as.double(as.integer(y_val))
+      }
+    }, error = function(e) NULL)
+    if (!is.null(y_va_try) && length(y_va_try) == nrow(X_va) && all(is.finite(y_va_try))) y_va_num <- y_va_try
+  }
+
+  cat_arg <- if (length(cat_cols_0) > 0L) as.integer(cat_cols_0) else NULL
+  raw <- .tw_call("r_glt_train",
+                  X_tr, tgt$y_num, X_va,
+                  as.integer(task_id), as.integer(nc_use),
+                  as.integer(n_threads), as.integer(seed), params_vec,
+                  as.integer(verbose_int), as.integer(use_ts), w_vec, cat_arg, y_va_num)
+
+  imp <- as.numeric(raw$importances)
+  if (!is.null(fnames) && length(fnames) == length(imp)) names(imp) <- fnames
+
+  preds <- .tabweave_format_preds(raw$predictions, task_id, tgt$levels_target)
+  oof_preds <- .tabweave_format_preds(raw$oof_predictions, task_id, tgt$levels_target)
+  oof_neff <- if (!is.null(raw$oof_neff)) as.numeric(raw$oof_neff) else NULL
+  temp_scale <- as.numeric(raw$temp_scale)
+  raw_blob <- if (isTRUE(serializable)) .tw_call("r_glt_serialize", raw$handle) else NULL
+
+  model_obj <- list(
+    handle = raw$handle,
+    raw_blob = raw_blob,
+    .cache = new.env(parent = emptyenv()),
+    d_cols = as.integer(raw$d_cols),
+    out_dim = as.integer(raw$out_dim),
+    task_id = as.integer(task_id),
+    n_threads = as.integer(n_threads),
+    temp_scale = temp_scale,
+    feature_names = fnames,
+    cat_levels = cat_levels,
+    cat_cols = as.integer(cat_cols_0),
+    levels_target = tgt$levels_target
+  )
+  class(model_obj) <- "glt_model"
+
+  list(
+    model = model_obj,
+    predictions = preds,
+    oof_predictions = oof_preds,
+    oof_neff = oof_neff,
+    importances = imp,
+    temp_scale = temp_scale,
+    best_iteration = NA_integer_
+  )
+}
+
+glt_predict <- function(model, X_test, n_threads = NULL) {
+  load_tabweave()
+  model <- .glt_extract_model(model)
+  h <- .glt_ensure_handle(model)
+  th <- if (!is.null(n_threads) && length(n_threads) == 1L && is.finite(n_threads)) max(1L, as.integer(n_threads))
+        else if (!is.null(model$n_threads) && length(model$n_threads) == 1L && is.finite(model$n_threads)) max(1L, as.integer(model$n_threads))
+        else tabweave_default_threads()
+  X_te <- .tabweave_prepare_x_matrix(X_test, feature_names = model$feature_names, cat_levels = model$cat_levels)$mat
+  d_cols_use <- if (!is.null(model$d_cols)) as.integer(model$d_cols) else as.integer(ncol(X_te))
+  out_dim_use <- if (!is.null(model$out_dim)) as.integer(model$out_dim) else 1L
+  preds <- .tw_call("r_glt_predict", h, X_te, d_cols_use, out_dim_use, as.integer(th))
+  .tabweave_format_preds(preds, model$task_id, model$levels_target)
+}
+
+predict.glt_model <- function(object, newdata, n_threads = NULL, ...) {
+  glt_predict(object, newdata, n_threads = n_threads)
+}
+
+glt_predict_se <- function(model, X_test, n_threads = NULL) {
+  load_tabweave()
+  model <- .glt_extract_model(model)
+  h <- .glt_ensure_handle(model)
+  th <- if (!is.null(n_threads) && length(n_threads) == 1L && is.finite(n_threads)) max(1L, as.integer(n_threads))
+        else if (!is.null(model$n_threads) && length(model$n_threads) == 1L && is.finite(model$n_threads)) max(1L, as.integer(model$n_threads))
+        else tabweave_default_threads()
+  X_te <- .tabweave_prepare_x_matrix(X_test, feature_names = model$feature_names, cat_levels = model$cat_levels)$mat
+  d_cols_use <- if (!is.null(model$d_cols)) as.integer(model$d_cols) else as.integer(ncol(X_te))
+  out_dim_use <- if (!is.null(model$out_dim)) as.integer(model$out_dim) else 1L
+  res <- .tw_call("r_glt_predict_se", h, X_te, d_cols_use, out_dim_use, as.integer(th))
+  list(
+    predictions = .tabweave_format_preds(res$predictions, model$task_id, model$levels_target),
+    se = as.numeric(res$se),
+    neff = as.numeric(res$neff)
+  )
+}
+
+glt_serialize <- function(model) {
+  load_tabweave()
+  model <- .glt_extract_model(model)
+  if (!is.null(model$raw_blob) && is.raw(model$raw_blob) && length(model$raw_blob) >= 16L) {
+    return(model$raw_blob)
+  }
+  .tw_call("r_glt_serialize", .glt_ensure_handle(model))
+}
+
+glt_pack <- function(model) {
+  load_tabweave()
+  m <- .glt_extract_model(model)
+  if (is.null(m$raw_blob) || !is.raw(m$raw_blob) || length(m$raw_blob) < 16L) {
+    m$raw_blob <- .tw_call("r_glt_serialize", .glt_ensure_handle(m))
+  }
+  if (!is.environment(m$.cache)) m$.cache <- new.env(parent = emptyenv())
+  if (is.list(model) && !inherits(model, "glt_model") && inherits(model$model, "glt_model")) {
+    model$model <- m
+    return(model)
+  }
+  m
+}
+
+glt_deserialize <- function(raw_blob,
+                            task = c("regression", "binary", "classification", "multiclass"),
+                            d_cols = NULL, out_dim = NULL,
+                            n_threads = tabweave_default_threads(),
+                            feature_names = NULL, cat_levels = NULL, levels_target = NULL) {
+  load_tabweave()
+  if (!is.raw(raw_blob) || length(raw_blob) < 16L) stop("raw_blob must be a non-empty raw vector (>= 16 bytes).")
+  task_id <- .tabweave_task_id(task)
+  h <- .tw_call("r_glt_deserialize", raw_blob)
+  d_use <- if (!is.null(d_cols)) as.integer(d_cols) else if (!is.null(feature_names)) as.integer(length(feature_names)) else NULL
+  od_use <- if (!is.null(out_dim)) as.integer(out_dim) else if (task_id == 2L && !is.null(levels_target)) as.integer(length(levels_target)) else 1L
+  model_obj <- list(
+    handle = h, raw_blob = raw_blob, .cache = new.env(parent = emptyenv()),
+    d_cols = d_use, out_dim = od_use, task_id = as.integer(task_id),
+    n_threads = as.integer(n_threads), temp_scale = 1.0,
+    feature_names = feature_names, cat_levels = cat_levels, levels_target = levels_target
+  )
+  class(model_obj) <- "glt_model"
+  model_obj
+}
+
+glt_save <- function(model, path) {
+  saveRDS(glt_pack(model), file = path)
+  invisible(path)
+}
+
+glt_load <- function(path) {
+  m <- readRDS(path)
+  load_tabweave()
+  invisible(.glt_ensure_handle(.glt_extract_model(m)))
+  m
+}
+
+glt_fit_predict <- function(X_train, y_train, X_test,
+                            task = c("regression", "binary", "classification", "multiclass"),
+                            num_classes = 1L, n_threads = tabweave_default_threads(), seed = 42L,
+                            verbose = 0L, metric = "auto", use_ts_refinement = NULL,
+                            preset = "balanced", k_folds = -1L, time_limit_sec = 0.0,
+                            surrogate_mode = FALSE, cat_cols = NULL, weights = NULL) {
+  load_tabweave()
+  preset_id <- .tabweave_parse_preset(preset)
+  k_folds_int <- suppressWarnings(as.integer(k_folds[1L]))
+  if (is.na(k_folds_int)) k_folds_int <- -1L
+  tl <- suppressWarnings(as.double(time_limit_sec[1L]))
+  if (!is.finite(tl) || tl < 0.0) tl <- 0.0
+  if (!is.null(weights) || preset_id != 0L || k_folds_int > 0L || tl > 0.0 || isTRUE(surrogate_mode)) {
+    fit <- glt_train(
+      X_train = X_train, y_train = y_train, X_val = X_test,
+      task = task, num_classes = num_classes, n_threads = n_threads, seed = seed,
+      verbose = verbose, metric = metric, use_ts_refinement = use_ts_refinement,
+      preset = preset_id, k_folds = k_folds_int, time_limit_sec = tl,
+      surrogate_mode = isTRUE(surrogate_mode), cat_cols = cat_cols, weights = weights,
+      serializable = FALSE
+    )
+    on.exit({
+      pkg <- .tabweave_env$dll_name
+      has_destroy <- if (!is.null(pkg) && nzchar(pkg)) is.loaded("r_glt_destroy", PACKAGE = pkg) else is.loaded("r_glt_destroy")
+      if (is.list(fit) && is.list(fit$model) && !is.null(fit$model$handle) && isTRUE(has_destroy)) {
+        try(.tw_call("r_glt_destroy", fit$model$handle), silent = TRUE)
+      }
+    }, add = TRUE)
+    return(fit$predictions)
+  }
+  task_id <- .tabweave_task_id(task)
+  use_ts <- .tabweave_resolve_use_ts(metric, task_id, use_ts_refinement = use_ts_refinement)
+  verbose_int <- .tabweave_parse_verbose(verbose, 0L)
+  tr_prep <- .tabweave_prepare_x_matrix(X_train)
+  X_tr <- tr_prep$mat
+  fnames <- colnames(X_tr)
+  cat_cols_0 <- .tabweave_resolve_cat_cols(cat_cols, fnames, tr_prep$cat_cols, ncol(X_tr))
+  X_te <- .tabweave_prepare_x_matrix(X_test, feature_names = fnames, cat_levels = tr_prep$cat_levels)$mat
+  tgt <- .tabweave_prepare_target(y_train, task_id, num_class = num_classes)
+  nc_use <- if (task_id == 2L) tgt$num_classes else 1L
+  th_int <- suppressWarnings(as.integer(n_threads[1L]))
+  if (is.na(th_int) || th_int < 1L) th_int <- 1L
+  cat_arg <- if (length(cat_cols_0) > 0L) as.integer(cat_cols_0) else NULL
+  out <- .tw_call("r_glt_fit_predict",
+                  X_tr, tgt$y_num, X_te,
+                  as.integer(task_id), as.integer(nc_use),
+                  th_int, as.integer(seed), as.integer(use_ts), as.integer(verbose_int), cat_arg)
+  .tabweave_format_preds(out, task_id, tgt$levels_target)
+}
+
+register_glt_evaluator <- function(name = "glt", preset = "balanced",
+                                   register_presets = TRUE, register_tuners = TRUE) {
+  if (!requireNamespace("evoFE", quietly = TRUE)) {
+    stop("The 'evoFE' package must be installed to register GLT as an evaluator.")
+  }
+  load_tabweave()
+
+  make_train_fn <- function(default_preset) {
+    function(x_train, y_train, x_val = NULL, task = "regression",
+             threads = tabweave_default_threads(), num_class = NULL, nrounds = 50, ...) {
+      extra <- list(...)
+      th <- threads
+      for (k in c("threads", "nthreads", "nthread", "num_threads", "n_jobs")) {
+        if (!is.null(extra[[k]]) && length(extra[[k]]) == 1L && is.finite(extra[[k]])) th <- as.integer(extra[[k]])
+      }
+      seed_val <- if (!is.null(extra$glt_seed) && length(extra$glt_seed) == 1L && is.finite(extra$glt_seed)) as.integer(extra$glt_seed)
+                  else if (!is.null(extra$seed) && length(extra$seed) == 1L && is.finite(extra$seed)) as.integer(extra$seed)
+                  else 42L
+      metric_val <- if (!is.null(extra$metric)) extra$metric else "auto"
+      verbose_int <- .tabweave_resolve_verbose(extra)
+      w_val <- NULL
+      for (wk in c("weights", "sample_weight", "sample_weights", "adv_weights", "obs_weights")) {
+        if (!is.null(extra[[wk]])) { w_val <- extra[[wk]]; break }
+      }
+      ser_flag <- if (!is.null(extra$serializable)) isTRUE(extra$serializable) else TRUE
+      fit <- glt_train(
+        X_train = x_train, y_train = y_train, X_val = x_val, task = task,
+        num_classes = if (!is.null(num_class)) as.integer(num_class) else 1L,
+        n_threads = max(1L, as.integer(th)), seed = seed_val,
+        verbose = verbose_int, metric = metric_val, use_ts_refinement = extra$use_ts_refinement,
+        n_landmarks = .tabweave_opt_num(extra$n_landmarks, -1.0),
+        top_k = .tabweave_opt_num(extra$top_k, -1.0),
+        tangent_dim = .tabweave_opt_num(extra$tangent_dim, -1.0),
+        emb_dim = .tabweave_opt_num(extra$emb_dim, -1.0),
+        hidden_dim = .tabweave_opt_num(extra$hidden_dim, -1.0),
+        max_steps = .tabweave_opt_num(extra$max_steps, -1.0),
+        metric_lr = .tabweave_opt_num(extra$metric_lr, -1.0),
+        weight_decay = .tabweave_opt_num(extra$weight_decay, -1.0),
+        lambda_0 = .tabweave_opt_num(extra$lambda_0, -1.0),
+        bw_mult = .tabweave_opt_num(extra$bw_mult, -1.0),
+        max_cliffs = .tabweave_opt_num(extra$max_cliffs, -1.0),
+        n_heads = .tabweave_opt_num(extra$n_heads, -1.0),
+        preset = if (!is.null(extra$preset)) extra$preset else default_preset,
+        k_folds = .tabweave_opt_num(extra$k_folds, -1.0),
+        time_limit_sec = .tabweave_opt_num(extra$time_limit_sec, 0.0),
+        surrogate_mode = isTRUE(extra$surrogate_mode),
+        cat_cols = extra$cat_cols, weights = w_val, serializable = ser_flag, y_val = extra$y_val
+      )
+      if (isFALSE(extra$compute_importances)) fit$importances <- NULL
+      fit
+    }
+  }
+
+  predict_fn <- function(model, x_new, task, ...) {
+    extra <- list(...)
+    th <- NULL
+    for (k in c("threads", "nthreads", "nthread", "num_threads", "n_jobs")) {
+      if (!is.null(extra[[k]]) && length(extra[[k]]) == 1L && is.finite(extra[[k]])) th <- as.integer(extra[[k]])
+    }
+    glt_predict(model, x_new, n_threads = th)
+  }
+
+  cleanup_fn <- function(model) {
+    m <- .glt_extract_model(model)
+    pkg <- .tabweave_env$dll_name
+    has_destroy <- if (!is.null(pkg) && nzchar(pkg)) is.loaded("r_glt_destroy", PACKAGE = pkg) else is.loaded("r_glt_destroy")
+    if (is.list(m) && isTRUE(has_destroy)) {
+      if (!is.null(m$handle)) try(.tw_call("r_glt_destroy", m$handle), silent = TRUE)
+      if (is.environment(m$.cache) && !is.null(m$.cache$handle)) {
+        try(.tw_call("r_glt_destroy", m$.cache$handle), silent = TRUE)
+        m$.cache$handle <- NULL
+      }
+    }
+    invisible(NULL)
+  }
+
+  traits <- list(is_tree = FALSE, iteration_param = NULL, scale_iterations_with_data = FALSE)
+  evoFE::register_evaluator(name = name, train_func = make_train_fn(preset),
+                          predict_func = predict_fn, cleanup_func = cleanup_fn, traits = traits)
+
+  if (isTRUE(register_presets)) {
+    for (pr_id in c("fast", "best")) {
+      pr_name <- paste0(name, "_", pr_id)
+      if (pr_name != name) {
+        evoFE::register_evaluator(name = pr_name, train_func = make_train_fn(pr_id),
+                                predict_func = predict_fn, cleanup_func = cleanup_fn, traits = traits)
+      }
+    }
+  }
+
+  if (isTRUE(register_tuners) && exists("make_tunable", envir = asNamespace("evoFE"), inherits = FALSE)) {
+    evoFE::make_tunable(
+      base_model_name = name,
+      param_ranges = list(
+        top_k       = list(type = "integer", lower = 24L, upper = 128L),
+        tangent_dim = list(type = "integer", lower = 0L, upper = 8L),
+        emb_dim     = list(type = "integer", lower = 4L, upper = 24L),
+        hidden_dim  = list(type = "integer", lower = 16L, upper = 64L),
+        metric_lr   = list(type = "numeric", lower = 8e-3, upper = 8e-2, log = TRUE),
+        lambda_0    = list(type = "numeric", lower = 0.05, upper = 2.0, log = TRUE),
+        bw_mult     = list(type = "numeric", lower = 0.5, upper = 2.0, log = TRUE),
+        max_cliffs  = list(type = "integer", lower = 4L, upper = 32L)
+      ),
+      tuner_name = paste0(name, "_mbo")
+    )
+    evoFE::make_tunable(
+      base_model_name = name,
+      param_ranges = list(
+        top_k        = list(type = "integer", lower = 24L, upper = 128L),
+        tangent_dim  = list(type = "integer", lower = 0L, upper = 8L),
+        emb_dim      = list(type = "integer", lower = 4L, upper = 24L),
+        hidden_dim   = list(type = "integer", lower = 16L, upper = 64L),
+        metric_lr    = list(type = "numeric", lower = 8e-3, upper = 8e-2, log = TRUE),
+        weight_decay = list(type = "numeric", lower = 1e-5, upper = 1e-2, log = TRUE),
+        lambda_0     = list(type = "numeric", lower = 0.05, upper = 2.0, log = TRUE),
+        bw_mult      = list(type = "numeric", lower = 0.5, upper = 2.0, log = TRUE),
+        max_cliffs   = list(type = "integer", lower = 4L, upper = 32L),
+        n_heads      = list(type = "integer", lower = 1L, upper = 3L)
       ),
       tuner_name = paste0(name, "_tabarena")
     )

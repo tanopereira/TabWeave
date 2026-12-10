@@ -306,3 +306,220 @@ tabweave_mlr3mbo_surrogate <- function(stage = 3L, preset = "fast", n_threads = 
   )
   mlr3mbo::srlrn(learner)
 }
+
+# ---------------------------------------------------------------------------
+# Native mlr3 & mlr3mbo integration for Standalone GLT
+# ---------------------------------------------------------------------------
+
+.glt_mlr3_param_set <- function(is_classif = FALSE) {
+  if (!requireNamespace("paradox", quietly = TRUE)) {
+    stop("Package 'paradox' is required for GLT mlr3 integration.")
+  }
+  args <- list(
+    preset = paradox::p_fct(levels = c("balanced", "fast", "best"), default = "balanced", tags = "train"),
+    k_folds = paradox::p_int(lower = -1L, upper = 10L, default = -1L, tags = "train"),
+    time_limit_sec = paradox::p_dbl(lower = 0.0, default = 0.0, tags = "train"),
+    surrogate_mode = paradox::p_lgl(default = FALSE, tags = "train"),
+    n_threads = paradox::p_int(lower = 1L, default = tabweave_default_threads(), tags = c("train", "predict", "threads")),
+    seed = paradox::p_int(default = 42L, tags = "train"),
+    verbose = paradox::p_int(lower = 0L, upper = 3L, default = 0L, tags = "train"),
+    n_landmarks = paradox::p_int(lower = -1L, upper = 10000L, default = -1L, tags = "train"),
+    top_k = paradox::p_int(lower = -1L, upper = 512L, default = -1L, tags = "train"),
+    tangent_dim = paradox::p_int(lower = -1L, upper = 12L, default = -1L, tags = "train"),
+    emb_dim = paradox::p_int(lower = -1L, upper = 64L, default = -1L, tags = "train"),
+    hidden_dim = paradox::p_int(lower = -1L, upper = 256L, default = -1L, tags = "train"),
+    max_steps = paradox::p_int(lower = -1L, upper = 500L, default = -1L, tags = "train"),
+    metric_lr = paradox::p_dbl(lower = -1.0, upper = 1.0, default = -1.0, tags = "train"),
+    weight_decay = paradox::p_dbl(lower = -1.0, upper = 1.0, default = -1.0, tags = "train"),
+    lambda_0 = paradox::p_dbl(lower = -1.0, upper = 100.0, default = -1.0, tags = "train"),
+    bw_mult = paradox::p_dbl(lower = -1.0, upper = 10.0, default = -1.0, tags = "train"),
+    max_cliffs = paradox::p_int(lower = -1L, upper = 64L, default = -1L, tags = "train"),
+    n_heads = paradox::p_int(lower = -1L, upper = 4L, default = -1L, tags = "train"),
+    cat_cols = paradox::p_uty(default = NULL, tags = "train")
+  )
+  if (isTRUE(is_classif)) {
+    args$use_ts_refinement <- paradox::p_lgl(default = TRUE, tags = "train")
+  }
+  do.call(paradox::ps, args)
+}
+
+if (requireNamespace("mlr3", quietly = TRUE) && requireNamespace("R6", quietly = TRUE)) {
+  LearnerRegrGLT <- R6::R6Class(
+    "LearnerRegrGLT",
+    inherit = mlr3::LearnerRegr,
+    public = list(
+      initialize = function() {
+        super$initialize(
+          id = "regr.glt",
+          packages = character(),
+          feature_types = c("logical", "integer", "numeric", "factor", "character", "ordered"),
+          predict_types = c("response", "se"),
+          param_set = .glt_mlr3_param_set(is_classif = FALSE),
+          properties = c("missings", "importance", "weights"),
+          label = "Geodesic Lattice Transport Regression"
+        )
+      },
+      importance = function() {
+        if (is.null(self$model)) stop("Learner 'regr.glt' has not been trained yet.")
+        imp <- self$model$importances
+        if (is.null(imp)) {
+          fnames <- self$state$feature_names
+          imp <- stats::setNames(numeric(length(fnames)), fnames)
+        }
+        sort(imp, decreasing = TRUE)
+      }
+    ),
+    private = list(
+      .train = function(task) {
+        pv <- self$param_set$get_values(tags = "train")
+        x_df <- as.data.frame(task$data(cols = task$feature_names))
+        y_num <- as.numeric(task$truth())
+        w_vec <- if ("weights_learner" %in% task$properties && !is.null(task$weights_learner)) {
+          as.numeric(task$weights_learner$weight)
+        } else NULL
+        do.call(glt_train, c(list(X_train = x_df, y_train = y_num, task = "regression",
+                                  weights = w_vec, serializable = TRUE), pv))
+      },
+      .predict = function(task) {
+        pv <- self$param_set$get_values(tags = "predict")
+        th <- pv$n_threads %||% self$model$model$n_threads %||% tabweave_default_threads()
+        fcols <- self$state$feature_names
+        if (is.null(fcols) || length(fcols) == 0L) fcols <- self$model$model$feature_names
+        newdata <- as.data.frame(task$data(cols = fcols))
+        if (self$predict_type == "se") {
+          res <- glt_predict_se(self$model$model, newdata, n_threads = th)
+          return(list(response = as.numeric(res$predictions), se = as.numeric(res$se)))
+        }
+        list(response = as.numeric(glt_predict(self$model$model, newdata, n_threads = th)))
+      }
+    )
+  )
+
+  LearnerClassifGLT <- R6::R6Class(
+    "LearnerClassifGLT",
+    inherit = mlr3::LearnerClassif,
+    public = list(
+      initialize = function() {
+        super$initialize(
+          id = "classif.glt",
+          packages = character(),
+          feature_types = c("logical", "integer", "numeric", "factor", "character", "ordered"),
+          predict_types = c("response", "prob"),
+          param_set = .glt_mlr3_param_set(is_classif = TRUE),
+          properties = c("twoclass", "multiclass", "missings", "importance", "weights"),
+          label = "Geodesic Lattice Transport Classification"
+        )
+      },
+      importance = function() {
+        if (is.null(self$model)) stop("Learner 'classif.glt' has not been trained yet.")
+        imp <- self$model$importances
+        if (is.null(imp)) {
+          fnames <- self$state$feature_names
+          imp <- stats::setNames(numeric(length(fnames)), fnames)
+        }
+        sort(imp, decreasing = TRUE)
+      }
+    ),
+    private = list(
+      .train = function(task) {
+        pv <- self$param_set$get_values(tags = "train")
+        x_df <- as.data.frame(task$data(cols = task$feature_names))
+        y_fac <- task$truth()
+        w_vec <- if ("weights_learner" %in% task$properties && !is.null(task$weights_learner)) {
+          as.numeric(task$weights_learner$weight)
+        } else NULL
+        is_binary <- ("twoclass" %in% task$properties)
+        task_str <- if (is_binary) "binary" else "multiclass"
+        y_pass <- if (is_binary) factor(ifelse(as.character(y_fac) == task$positive, task$positive, task$negative),
+                                        levels = c(task$negative, task$positive)) else y_fac
+        fit <- do.call(glt_train, c(list(X_train = x_df, y_train = y_pass, task = task_str,
+                                         num_classes = if (is_binary) 1L else length(task$class_names),
+                                         weights = w_vec, serializable = TRUE), pv))
+        fit$.class_names <- task$class_names
+        fit$.positive <- if (is_binary) task$positive else NULL
+        fit$.negative <- if (is_binary) task$negative else NULL
+        fit
+      },
+      .predict = function(task) {
+        pv <- self$param_set$get_values(tags = "predict")
+        th <- pv$n_threads %||% self$model$model$n_threads %||% tabweave_default_threads()
+        fcols <- self$state$feature_names
+        if (is.null(fcols) || length(fcols) == 0L) fcols <- self$model$model$feature_names
+        newdata <- as.data.frame(task$data(cols = fcols))
+        cnames <- self$model$.class_names
+        preds <- glt_predict(self$model$model, newdata, n_threads = th)
+        if (!is.null(self$model$.positive)) {
+          p1 <- pmin(1.0, pmax(0.0, as.numeric(preds)))
+          pos <- self$model$.positive; neg <- self$model$.negative
+          if (self$predict_type == "prob") {
+            prob <- cbind(p1, 1.0 - p1); colnames(prob) <- c(pos, neg)
+            return(list(prob = prob[, cnames, drop = FALSE]))
+          }
+          return(list(response = factor(ifelse(p1 >= 0.5, pos, neg), levels = cnames)))
+        }
+        prob <- as.matrix(preds)
+        if (is.null(colnames(prob)) || ncol(prob) != length(cnames)) colnames(prob) <- cnames
+        prob <- prob[, cnames, drop = FALSE]
+        if (self$predict_type == "prob") return(list(prob = prob))
+        list(response = factor(cnames[max.col(prob, ties.method = "first")], levels = cnames))
+      }
+    )
+  )
+}
+
+register_glt_mlr3 <- function() {
+  if (!requireNamespace("mlr3", quietly = TRUE)) {
+    stop("Package 'mlr3' must be installed to register GLT learners.")
+  }
+  load_tabweave()
+  mlr3::mlr_learners$add("regr.glt", LearnerRegrGLT)
+  mlr3::mlr_learners$add("classif.glt", LearnerClassifGLT)
+  invisible(c("regr.glt", "classif.glt"))
+}
+
+glt_mlr3_search_space <- function(space = c("mbo", "tabarena")) {
+  if (!requireNamespace("paradox", quietly = TRUE)) {
+    stop("Package 'paradox' must be installed to construct GLT search spaces.")
+  }
+  space <- match.arg(space)
+  if (space == "mbo") {
+    return(paradox::ps(
+      top_k       = paradox::p_int(lower = 24L, upper = 128L),
+      tangent_dim = paradox::p_int(lower = 0L, upper = 8L),
+      emb_dim     = paradox::p_int(lower = 4L, upper = 24L),
+      hidden_dim  = paradox::p_int(lower = 16L, upper = 64L),
+      metric_lr   = paradox::p_dbl(lower = 8e-3, upper = 8e-2, logscale = TRUE),
+      lambda_0    = paradox::p_dbl(lower = 0.05, upper = 2.0, logscale = TRUE),
+      bw_mult     = paradox::p_dbl(lower = 0.5, upper = 2.0, logscale = TRUE),
+      max_cliffs  = paradox::p_int(lower = 4L, upper = 32L)
+    ))
+  }
+  paradox::ps(
+    top_k        = paradox::p_int(lower = 24L, upper = 128L),
+    tangent_dim  = paradox::p_int(lower = 0L, upper = 8L),
+    emb_dim      = paradox::p_int(lower = 4L, upper = 24L),
+    hidden_dim   = paradox::p_int(lower = 16L, upper = 64L),
+    metric_lr    = paradox::p_dbl(lower = 8e-3, upper = 8e-2, logscale = TRUE),
+    weight_decay = paradox::p_dbl(lower = 1e-5, upper = 1e-2, logscale = TRUE),
+    lambda_0     = paradox::p_dbl(lower = 0.05, upper = 2.0, logscale = TRUE),
+    bw_mult      = paradox::p_dbl(lower = 0.5, upper = 2.0, logscale = TRUE),
+    max_cliffs   = paradox::p_int(lower = 4L, upper = 32L),
+    n_heads      = paradox::p_int(lower = 1L, upper = 3L)
+  )
+}
+
+glt_mlr3mbo_surrogate <- function(preset = "fast", n_threads = 1L, ...) {
+  if (!requireNamespace("mlr3mbo", quietly = TRUE)) {
+    stop("Package 'mlr3mbo' must be installed to construct a GLT MBO surrogate.")
+  }
+  register_glt_mlr3()
+  learner <- mlr3::lrn(
+    "regr.glt",
+    predict_type = "se",
+    surrogate_mode = TRUE,
+    preset = preset,
+    n_threads = as.integer(n_threads),
+    ...
+  )
+  mlr3mbo::srlrn(learner)
+}

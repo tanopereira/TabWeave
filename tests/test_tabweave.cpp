@@ -1,4 +1,5 @@
 #include "tabweave/c_api.h"
+#include "tabweave/geodesic_transport.hpp"
 #include "tabweave/tabweave_model.hpp"
 #include <cassert>
 #include <cmath>
@@ -2513,6 +2514,240 @@ void run_test17_wave8_beast_mode() {
   }
 }
 
+void run_test18_standalone_glt() {
+  std::printf("\n[Test 18] Standalone Geodesic Lattice Transport (GLT) Gradients, Cliff Manifold, Uncertainty & ABI...\n");
+
+  // 18a. Analytical vs central finite-difference gradient check (Regression + Multiclass)
+  {
+    std::mt19937 rng(18100);
+    std::normal_distribution<float> nf(0.0f, 1.0f);
+    for (int task_i : {0, 2}) {
+      const tabweave::TaskType task = (task_i == 0) ? tabweave::TaskType::Regression : tabweave::TaskType::Multiclass;
+      const int C = (task_i == 0) ? 1 : 3;
+      const int B = 8, R = 14, P_c = 3, M_c = 2, D_t = 2, C_n = 2;
+      const int D_in = P_c + D_t;
+      const int r_t = 2, emb = 3, hid = 4;
+
+      tabweave::GLTHead H;
+      H.head_id = 0; H.r_tang = r_t; H.emb_dim = emb; H.hid_dim = hid;
+      H.d_tot = M_c + P_c + emb + D_t; H.top_k = 10;
+      H.tang_chan_idx = {0, 1};
+      H.tau_gate = 0.25; H.reg_p0 = 0.04;
+      H.W1.resize(hid, D_in); for (int i = 0; i < H.W1.size(); ++i) H.W1.data()[i] = 0.4f * nf(rng);
+      H.b1.resize(hid); for (int i = 0; i < H.b1.size(); ++i) H.b1.data()[i] = 0.2f * nf(rng);
+      H.W2.resize(emb, hid); for (int i = 0; i < H.W2.size(); ++i) H.W2.data()[i] = 0.35f * nf(rng);
+      H.V_lin.resize(emb, D_in); for (int i = 0; i < H.V_lin.size(); ++i) H.V_lin.data()[i] = 0.35f * nf(rng);
+      H.log_s_cont = Eigen::VectorXf::Constant(P_c, -0.35f);
+      H.log_omega_cliff = Eigen::VectorXf::Constant(M_c, -0.25f);
+      H.log_gamma_te = Eigen::VectorXf::Constant(D_t, -0.30f);
+      H.log_nu_nom = Eigen::VectorXf::Constant(C_n, -0.20f);
+      H.log_lambda0 = -1.1f;
+
+      Eigen::MatrixXf U_q(B, D_in), cliff_q(B, M_c), T_q(B, r_t);
+      Eigen::MatrixXf U_lm(R, D_in), cliff_lm(R, M_c), T_lm(R, r_t);
+      for (int i = 0; i < B; ++i) {
+        for (int j = 0; j < D_in; ++j) U_q(i, j) = nf(rng);
+        for (int j = 0; j < M_c; ++j) cliff_q(i, j) = 0.8f * nf(rng);
+        for (int j = 0; j < r_t; ++j) T_q(i, j) = U_q(i, j);
+      }
+      for (int i = 0; i < R; ++i) {
+        for (int j = 0; j < D_in; ++j) U_lm(i, j) = nf(rng);
+        for (int j = 0; j < M_c; ++j) cliff_lm(i, j) = 0.8f * nf(rng);
+        for (int j = 0; j < r_t; ++j) T_lm(i, j) = U_lm(i, j);
+      }
+      std::vector<uint8_t> cmiss_q(static_cast<size_t>(B) * M_c, 0u);
+      std::vector<uint8_t> cmiss_lm(static_cast<size_t>(R) * M_c, 0u);
+      std::vector<uint16_t> q_ns(B * C_n), lm_ns(R * C_n);
+      std::vector<float> q_nr(B * C_n, 0.85f), lm_nr(R * C_n, 0.90f);
+      for (int i = 0; i < B * C_n; ++i) q_ns[i] = static_cast<uint16_t>(rng() % 4);
+      for (int i = 0; i < R * C_n; ++i) lm_ns[i] = static_cast<uint16_t>(rng() % 4);
+
+      Eigen::MatrixXd eta_q = Eigen::MatrixXd::Zero(B, C);
+      Eigen::VectorXd y_q(B), lm_h = Eigen::VectorXd::Ones(R);
+      Eigen::MatrixXd lm_g(R, C);
+      for (int i = 0; i < B; ++i) y_q(i) = (C == 1) ? static_cast<double>(nf(rng)) : static_cast<double>(rng() % C);
+      for (int i = 0; i < R; ++i) {
+        double s = 0.0;
+        for (int c = 0; c < C; ++c) { lm_g(i, c) = 0.5 * nf(rng); s += lm_g(i, c); }
+        if (C > 1) for (int c = 0; c < C; ++c) lm_g(i, c) -= s / C;
+      }
+
+      Eigen::MatrixXf gW1, gW2, gV;
+      Eigen::VectorXf gb1, gs, gw, gg, gnu;
+      float glam0 = 0.0f;
+      double loss0 = tabweave::GeodesicTransport::eval_head_batch_fwd_bwd(
+          task, C, B, R, D_in, P_c, M_c, D_t, C_n, H,
+          U_q, cliff_q, cmiss_q.data(), q_ns.data(), q_nr.data(), T_q, eta_q, y_q.data(), nullptr,
+          U_lm, cliff_lm, cmiss_lm.data(), lm_ns.data(), lm_nr.data(), T_lm, lm_h, lm_g,
+          nullptr, nullptr, nullptr, nullptr, nullptr, false, true,
+          nullptr, nullptr, nullptr, &gW1, &gb1, &gW2, &gV, &gs, &gw, &gg, &gnu, &glam0);
+
+      auto eval_only = [&](const tabweave::GLTHead& Hc) -> double {
+        return tabweave::GeodesicTransport::eval_head_batch_fwd_bwd(
+            task, C, B, R, D_in, P_c, M_c, D_t, C_n, Hc,
+            U_q, cliff_q, cmiss_q.data(), q_ns.data(), q_nr.data(), T_q, eta_q, y_q.data(), nullptr,
+            U_lm, cliff_lm, cmiss_lm.data(), lm_ns.data(), lm_nr.data(), T_lm, lm_h, lm_g,
+            nullptr, nullptr, nullptr, nullptr, nullptr, false, false,
+            nullptr, nullptr, nullptr);
+      };
+
+      const float eps = 1e-3f;
+      double max_abs_err = 0.0;
+      auto check_scalar_grad = [&](float& p_ref, double ana_g) {
+        float orig = p_ref;
+        p_ref = orig + eps; double lp = eval_only(H);
+        p_ref = orig - eps; double lm = eval_only(H);
+        p_ref = orig;
+        double fd = (lp - lm) / (2.0 * eps);
+        double err = std::abs(ana_g - fd) / std::max(1.0, std::abs(fd));
+        if (err > max_abs_err) max_abs_err = err;
+      };
+      check_scalar_grad(H.log_lambda0, static_cast<double>(glam0));
+      for (int i = 0; i < P_c; ++i) check_scalar_grad(H.log_s_cont(i), static_cast<double>(gs(i)));
+      for (int i = 0; i < M_c; ++i) check_scalar_grad(H.log_omega_cliff(i), static_cast<double>(gw(i)));
+      for (int i = 0; i < D_t; ++i) check_scalar_grad(H.log_gamma_te(i), static_cast<double>(gg(i)));
+      for (int i = 0; i < C_n; ++i) check_scalar_grad(H.log_nu_nom(i), static_cast<double>(gnu(i)));
+      for (int i = 0; i < hid; ++i) check_scalar_grad(H.b1(i), static_cast<double>(gb1(i)));
+      for (int i = 0; i < std::min(6, static_cast<int>(H.W1.size())); ++i) {
+        check_scalar_grad(H.W1.data()[i], static_cast<double>(gW1.data()[i]));
+        check_scalar_grad(H.W2.data()[i], static_cast<double>(gW2.data()[i]));
+        check_scalar_grad(H.V_lin.data()[i], static_cast<double>(gV.data()[i]));
+      }
+      std::printf("  Test18a (task=%d) -> loss=%.4f, max_rel_grad_err=%.3e\n", task_i, loss0, max_abs_err);
+      check_cond(std::isfinite(loss0) && max_abs_err < 2e-3,
+                 (task_i == 0) ? "Test18a Regression GLT analytical vs FD gradient matches"
+                               : "Test18a Multiclass GLT analytical vs FD gradient matches");
+    }
+  }
+
+  // 18b. Piecewise-smooth cliff + curved interior regression + boundary isolation
+  {
+    std::mt19937 rng(18200);
+    std::normal_distribution<double> nf(0.0, 1.0);
+    std::normal_distribution<double> noise(0.0, 0.15);
+    const int N_tr = 1600, N_te = 400, D = 8;
+    std::vector<double> X_tr(N_tr * D), y_tr(N_tr), X_te(N_te * D), y_te(N_te);
+    auto target_fn = [](double x0, double x1, double x2) -> double {
+      return (x0 > 0.0)
+                 ? (3.2 + 2.2 * std::sin(1.3 * x1) + 0.7 * x2 * x2)
+                 : (-2.8 - 1.9 * std::cos(1.2 * x1) - 0.5 * x2 * x2);
+    };
+    auto gen = [&](int N, std::vector<double>& X, std::vector<double>& y, bool noisy) {
+      for (int i = 0; i < N; ++i) {
+        for (int j = 0; j < D; ++j) X[static_cast<size_t>(j) * N + i] = nf(rng);
+        y[i] = target_fn(X[i], X[N + i], X[2 * N + i]) + (noisy ? noise(rng) : 0.0);
+      }
+    };
+    gen(N_tr, X_tr, y_tr, true);
+    gen(N_te, X_te, y_te, false);
+
+    tabweave::GLTConfig gcfg;
+    gcfg.task = tabweave::TaskType::Regression;
+    gcfg.n_threads = 4;
+    gcfg.seed = 42;
+    tabweave::GeodesicTransport glt;
+    glt.fit(X_tr.data(), y_tr.data(), N_tr, D, gcfg);
+    Eigen::MatrixXd p_te = glt.predict(X_te.data(), N_te, D);
+    double r2 = tabweave::math::compute_r2(N_te, y_te.data(), p_te.data());
+
+    // Cliff isolation check across x0 = +0.02 vs x0 = -0.02 with identical x1=0.6, x2=0.5
+    std::vector<double> X_cliff(2 * D, 0.0);
+    X_cliff[0] = 0.02; X_cliff[1] = -0.02;
+    X_cliff[2] = 0.6;  X_cliff[3] = 0.6;
+    X_cliff[4] = 0.5;  X_cliff[5] = 0.5;
+    Eigen::MatrixXd p_cliff = glt.predict(X_cliff.data(), 2, D);
+    double diff_cliff = p_cliff(0, 0) - p_cliff(1, 0);
+    std::printf("  Test18b (Cliff + Curved Manifold) -> R2=%.4f, cliff_jump=%.3f (true=8.26), cliffs=%zu\n",
+                r2, diff_cliff, glt.cliffs.size());
+    check_cond(r2 > 0.94, "Test18b GLT achieves R2 > 0.94 on discontinuous curved manifold");
+    check_cond(diff_cliff > 4.5, "Test18b GLT preserves sharp cliff jump without smoothing across boundary");
+  }
+
+  // 18c. Grouped/duplicate Binary + Hi-Card Multiclass + OOD SE/Neff + 1T==8T + GLTV1 + C ABI
+  {
+    std::mt19937 rng(18300);
+    std::normal_distribution<double> nf(0.0, 1.0);
+    const int N_tr = 360, N_te = 120, D = 16;
+    std::vector<double> X_tr(N_tr * D), y_tr(N_tr);
+    std::vector<double> X_te(N_te * D), y_te(N_te);
+    for (int i = 0; i < N_tr; ++i) {
+      int grp = i / 4; // 4 correlated repeats per entity (Parkinsons-like)
+      double z0 = std::sin(grp * 0.7), z1 = std::cos(grp * 0.5);
+      X_tr[i] = z0 + 0.03 * nf(rng);
+      X_tr[N_tr + i] = z1 + 0.03 * nf(rng);
+      for (int j = 2; j < D; ++j) X_tr[static_cast<size_t>(j) * N_tr + i] = nf(rng);
+      y_tr[i] = ((1.5 * z0 - 1.2 * z1) > 0.0) ? 1.0 : 0.0;
+    }
+    for (int i = 0; i < N_te; ++i) {
+      double z0 = nf(rng), z1 = nf(rng);
+      X_te[i] = z0; X_te[N_te + i] = z1;
+      for (int j = 2; j < D; ++j) X_te[static_cast<size_t>(j) * N_te + i] = nf(rng);
+      y_te[i] = ((1.5 * z0 - 1.2 * z1) > 0.0) ? 1.0 : 0.0;
+    }
+
+    tabweave::GLTConfig cfg1;
+    cfg1.task = tabweave::TaskType::Binary;
+    cfg1.n_threads = 1;
+    cfg1.seed = 18301;
+    tabweave::GeodesicTransport g1;
+    g1.fit(X_tr.data(), y_tr.data(), N_tr, D, cfg1);
+
+    tabweave::GLTConfig cfg8 = cfg1;
+    cfg8.n_threads = 8;
+    tabweave::GeodesicTransport g8;
+    g8.fit(X_tr.data(), y_tr.data(), N_tr, D, cfg8);
+
+    Eigen::MatrixXd p1 = g1.predict(X_te.data(), N_te, D);
+    Eigen::MatrixXd p8, se8, neff8;
+    Eigen::VectorXd v_se, v_neff;
+    g8.predict_with_se(X_te.data(), N_te, D, p8, v_se, &v_neff);
+
+    std::vector<uint8_t> blob = g8.serialize();
+    tabweave::GeodesicTransport g_des = tabweave::GeodesicTransport::deserialize(blob.data(), blob.size());
+    Eigen::MatrixXd p_des = g_des.predict(X_te.data(), N_te, D);
+
+    int corr = 0;
+    for (int i = 0; i < N_te; ++i) if ((p8(i, 0) >= 0.5 ? 1 : 0) == static_cast<int>(y_te[i])) ++corr;
+    double acc = static_cast<double>(corr) / N_te;
+    double d_thr = (p1 - p8).cwiseAbs().maxCoeff();
+    double d_ser = (p8 - p_des).cwiseAbs().maxCoeff();
+
+    // OOD SE & Neff check
+    std::vector<double> X_ood(4 * D, 8.0);
+    Eigen::MatrixXd p_ood;
+    Eigen::VectorXd se_ood, neff_ood;
+    g8.predict_with_se(X_ood.data(), 4, D, p_ood, se_ood, &neff_ood);
+    double mean_se_id = v_se.mean(), mean_se_ood = se_ood.mean();
+    double mean_neff_id = v_neff.mean(), mean_neff_ood = neff_ood.mean();
+
+    std::printf("  Test18c (Grouped Binary) -> acc=%.3f, |1T-8T|=%.3e, |ser|=%.3e, neff(ID=%.1f,OOD=%.1f)\n",
+                acc, d_thr, d_ser, mean_neff_id, mean_neff_ood);
+    check_cond(acc > 0.85, "Test18c GLT generalizes cleanly on grouped duplicate binary data");
+    check_cond(d_thr == 0.0, "Test18c GLT is bitwise identical 1T vs 8T (0.0)");
+    check_cond(d_ser == 0.0, "Test18c GLT GLTV1 serialization round-trip is exact (0.0)");
+    check_cond(mean_se_ood >= mean_se_id && mean_neff_id > mean_neff_ood,
+               "Test18c GLT Neff drops and SE increases under covariate OOD shift");
+
+    // Multiclass + C ABI + hi-card sanity via glt_fit_predict
+    std::vector<double> X_mc(300 * 4), y_mc(300), X_mc_te(60 * 4);
+    for (int i = 0; i < 300; ++i) {
+      X_mc[i] = static_cast<double>(i % 45);
+      X_mc[300 + i] = nf(rng); X_mc[600 + i] = nf(rng); X_mc[900 + i] = nf(rng);
+      y_mc[i] = static_cast<double>((i % 3));
+    }
+    for (int i = 0; i < 60; ++i) {
+      X_mc_te[i] = static_cast<double>(i % 45);
+      X_mc_te[60 + i] = nf(rng); X_mc_te[120 + i] = nf(rng); X_mc_te[180 + i] = nf(rng);
+    }
+    std::vector<double> mc_out(60 * 3, 0.0);
+    int rc = glt_fit_predict(X_mc.data(), y_mc.data(), 300, 4, X_mc_te.data(), 60, 2, 3, 2, 42, mc_out.data());
+    double sum_p0 = mc_out[0] + mc_out[60] + mc_out[120];
+    check_cond(rc == 0 && std::abs(sum_p0 - 1.0) < 1e-6, "Test18c glt_fit_predict Multiclass C ABI works cleanly");
+    check_cond(glt_create(-1, 1, 2, 42) == nullptr && glt_predict(nullptr, X_mc_te.data(), 1, 4, mc_out.data()) == -1,
+               "Test18c GLT C ABI safely rejects invalid arguments");
+  }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2553,6 +2788,7 @@ int main(int argc, char** argv) {
   if (should_run(16, "metal_parity_and_benchmark")) run_test16_metal_parity_and_benchmark();
 #endif
   if (should_run(17, "wave8_beast_mode")) run_test17_wave8_beast_mode();
+  if (should_run(18, "standalone_glt")) run_test18_standalone_glt();
   std::printf("=== ALL TESTS PASSED ===\n");
   return 0;
 }

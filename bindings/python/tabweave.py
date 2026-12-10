@@ -301,6 +301,90 @@ class _TabWeaveLib:
         ]
         self.lib.tabweave_fit_predict.restype = ctypes.c_int
 
+        # Standalone Geodesic Lattice Transport (GLT) C ABI
+        self.lib.glt_create.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        self.lib.glt_create.restype = ctypes.c_void_p
+
+        self.lib.glt_set_params.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_double, ctypes.c_double,
+            ctypes.c_double, ctypes.c_double,
+            ctypes.c_int, ctypes.c_int,
+        ]
+        self.lib.glt_set_params.restype = ctypes.c_int
+
+        self.lib.glt_set_categorical_cols.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+        self.lib.glt_set_categorical_cols.restype = ctypes.c_int
+
+        self.lib.glt_set_runtime_options.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_double, ctypes.c_int]
+        self.lib.glt_set_runtime_options.restype = ctypes.c_int
+
+        self.lib.glt_set_metric.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self.lib.glt_set_metric.restype = ctypes.c_int
+
+        self.lib.glt_set_verbose.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+        self.lib.glt_set_verbose.restype = ctypes.c_int
+
+        self.lib.glt_set_threads.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self.lib.glt_set_threads.restype = ctypes.c_int
+
+        self.lib.glt_destroy.argtypes = [ctypes.c_void_p]
+        self.lib.glt_destroy.restype = None
+
+        self.lib.glt_fit.argtypes = [ctypes.c_void_p, c_double_p, c_double_p, ctypes.c_int, ctypes.c_int]
+        self.lib.glt_fit.restype = ctypes.c_int
+
+        self.lib.glt_fit_weighted.argtypes = [ctypes.c_void_p, c_double_p, c_double_p, c_double_p, ctypes.c_int, ctypes.c_int]
+        self.lib.glt_fit_weighted.restype = ctypes.c_int
+
+        self.lib.glt_fit_with_val.argtypes = [
+            ctypes.c_void_p, c_double_p, c_double_p, c_double_p,
+            ctypes.c_int, ctypes.c_int, c_double_p, c_double_p, ctypes.c_int,
+        ]
+        self.lib.glt_fit_with_val.restype = ctypes.c_int
+
+        self.lib.glt_predict.argtypes = [ctypes.c_void_p, c_double_p, ctypes.c_int, ctypes.c_int, c_double_p]
+        self.lib.glt_predict.restype = ctypes.c_int
+
+        self.lib.glt_predict_se.argtypes = [
+            ctypes.c_void_p, c_double_p, ctypes.c_int, ctypes.c_int,
+            c_double_p, c_double_p, c_double_p,
+        ]
+        self.lib.glt_predict_se.restype = ctypes.c_int
+
+        self.lib.glt_out_dim.argtypes = [ctypes.c_void_p]
+        self.lib.glt_out_dim.restype = ctypes.c_int
+
+        self.lib.glt_n_train.argtypes = [ctypes.c_void_p]
+        self.lib.glt_n_train.restype = ctypes.c_int
+
+        self.lib.glt_get_oof.argtypes = [ctypes.c_void_p, c_double_p, ctypes.c_int, ctypes.c_int]
+        self.lib.glt_get_oof.restype = ctypes.c_int
+
+        self.lib.glt_get_oof_neff.argtypes = [ctypes.c_void_p, c_double_p, ctypes.c_int]
+        self.lib.glt_get_oof_neff.restype = ctypes.c_int
+
+        self.lib.glt_importances.argtypes = [ctypes.c_void_p, c_double_p, ctypes.c_int]
+        self.lib.glt_importances.restype = ctypes.c_int
+
+        self.lib.glt_temp_scale.argtypes = [ctypes.c_void_p]
+        self.lib.glt_temp_scale.restype = ctypes.c_double
+
+        self.lib.glt_serialize.argtypes = [ctypes.c_void_p, ctypes.POINTER(c_uint8_p), ctypes.POINTER(ctypes.c_size_t)]
+        self.lib.glt_serialize.restype = ctypes.c_int
+
+        self.lib.glt_deserialize.argtypes = [c_uint8_p, ctypes.c_size_t]
+        self.lib.glt_deserialize.restype = ctypes.c_void_p
+
+        self.lib.glt_fit_predict.argtypes = [
+            c_double_p, c_double_p, ctypes.c_int, ctypes.c_int,
+            c_double_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, c_double_p,
+        ]
+        self.lib.glt_fit_predict.restype = ctypes.c_int
+
 
 _LIB_SINGLETON: Optional[_TabWeaveLib] = None
 
@@ -1547,6 +1631,614 @@ def _smoke_test() -> None:
         f"McAcc={mc_acc:.4f} (T_scale={mc.temp_scale_:.3f}), imp_len={len(clf.feature_importances_)}, "
         f"Wave5C+6A/6B+6C(preset/tl/surrogate/se)=OK"
     )
+
+    # Standalone GLT smoke checks
+    glt_reg = GLTRegressor(n_threads=2, seed=42).fit(X_tr, y_tr)
+    glt_p, glt_se, glt_neff = glt_reg.predict_with_se(X_te, return_neff=True)
+    glt_rmse = math.sqrt(sum((a - b) ** 2 for a, b in zip(y_te, glt_p)) / len(y_te))
+    assert glt_rmse < 0.85 and len(glt_se) == len(X_te) and len(glt_neff) == len(X_te)
+    assert all(math.isfinite(float(v)) and float(v) > 0.0 for v in glt_se)
+    assert glt_reg.oof_predictions_ is not None and len(glt_reg.oof_predictions_) == len(X_tr)
+    assert glt_reg.oof_neff_ is not None and len(glt_reg.oof_neff_) == len(X_tr)
+
+    glt_bin = GLTClassifier(n_threads=2, seed=42).fit(X_tr, yc_tr)
+    glt_acc = glt_bin.score(X_te, yc_te)
+    assert glt_acc > 0.80 and len(glt_bin.oof_predictions_[0]) == 2
+
+    glt_mc = GLTClassifier(n_threads=2, seed=42).fit(X_tr, ym_tr)
+    glt_mc_acc = glt_mc.score(X_te, ym_te)
+    assert glt_mc_acc > 0.72 and len(glt_mc.oof_predictions_[0]) == 3
+
+    glt_pkl = pickle.loads(pickle.dumps(glt_reg))
+    assert _max_abs_diff(glt_p, glt_pkl.predict(X_te)) == 0.0
+    glt_pkl.close()
+    glt_reg.close()
+    glt_bin.close()
+    glt_mc.close()
+
+    try:
+        import pandas as pd  # type: ignore
+
+        angles = [0.0, 1.5, 2.7, 3.3, 4.8, 6.2]
+        df_numcat_tr = pd.DataFrame(
+            {
+                "angle": pd.Categorical([angles[i % len(angles)] for i in range(180)]),
+                "label": pd.Categorical([["a", "b", "c"][i % 3] for i in range(180)]),
+                "x": [r[0] for r in X_tr[:180]],
+            }
+        )
+        y_numcat_tr = [
+            0.9 * float(a) + (1.2 if l == "b" else -0.4) + 0.5 * x
+            for a, l, x in zip(df_numcat_tr["angle"], df_numcat_tr["label"], df_numcat_tr["x"])
+        ]
+        df_numcat_te = pd.DataFrame(
+            {
+                "angle": pd.Categorical([1.5, 4.8, 3.3]),
+                "label": pd.Categorical(["a", "b", "c"]),
+                "x": [0.2, -0.3, 0.5],
+            }
+        )
+        glt_nc = GLTRegressor(n_threads=2, seed=42).fit(df_numcat_tr, y_numcat_tr)
+        assert glt_nc._glt_numeric_cat_cols_ == [0]
+        assert glt_nc.cat_col_indices_ == [1]
+        p_nc = glt_nc.predict(df_numcat_te)
+        assert p_nc[1] > p_nc[0] + 1.0 and all(math.isfinite(float(v)) for v in p_nc)
+        glt_nc_pkl = pickle.loads(pickle.dumps(glt_nc))
+        assert _max_abs_diff(p_nc, glt_nc_pkl.predict(df_numcat_te)) == 0.0
+        glt_nc_pkl.close()
+        glt_nc.close()
+    except ImportError:
+        pass
+
+    print(f"[Python GLT Smoke Test] RMSE={glt_rmse:.4f}, BinAcc={glt_acc:.4f}, McAcc={glt_mc_acc:.4f}, GLTV1+SE+Neff=OK")
+
+
+class _BaseGLT(_SkBaseEstimator):
+    def __init__(
+        self,
+        task_type: int = 0,
+        n_threads: int = 4,
+        seed: int = 42,
+        use_ts_refinement: bool = True,
+        verbose: int = 0,
+        n_landmarks: int = -1,
+        top_k: int = -1,
+        tangent_dim: int = -1,
+        emb_dim: int = -1,
+        hidden_dim: int = -1,
+        max_steps: int = -1,
+        metric_lr: float = -1.0,
+        weight_decay: float = -1.0,
+        lambda_0: float = -1.0,
+        bw_mult: float = -1.0,
+        max_cliffs: int = -1,
+        n_heads: int = -1,
+        preset: str = "balanced",
+        k_folds: int = -1,
+        time_limit_sec: float = 0.0,
+        surrogate_mode: bool = False,
+        categorical_features: Optional[Any] = None,
+    ) -> None:
+        self.task_type = task_type
+        self.n_threads = n_threads
+        self.seed = seed
+        self.use_ts_refinement = use_ts_refinement
+        self.verbose = verbose
+        self.n_landmarks = n_landmarks
+        self.top_k = top_k
+        self.tangent_dim = tangent_dim
+        self.emb_dim = emb_dim
+        self.hidden_dim = hidden_dim
+        self.max_steps = max_steps
+        self.metric_lr = metric_lr
+        self.weight_decay = weight_decay
+        self.lambda_0 = lambda_0
+        self.bw_mult = bw_mult
+        self.max_cliffs = max_cliffs
+        self.n_heads = n_heads
+        self.preset = preset
+        self.k_folds = k_folds
+        self.time_limit_sec = time_limit_sec
+        self.surrogate_mode = surrogate_mode
+        self.categorical_features = categorical_features
+        self._lib = _get_lib().lib
+        self._handle: Optional[int] = None
+        self.n_features_: int = 0
+        self.n_features_in_: int = 0
+        self.out_dim_: int = 1
+        self.temp_scale_: float = 1.0
+        self.feature_importances_: Any = []
+        self.oof_predictions_: Any = None
+        self.oof_neff_: Any = None
+        self.feature_names_: Optional[List[str]] = None
+        self._df_columns_: Optional[List[Any]] = None
+        self.cat_col_indices_: List[int] = []
+        self.cat_categories_: Dict[int, Dict[Any, int]] = {}
+        self._glt_numeric_cat_cols_: List[int] = []
+
+    _get_param_names = classmethod(_BaseTabWeave._get_param_names.__func__)
+    get_params = _BaseTabWeave.get_params
+    set_params = _BaseTabWeave.set_params
+    _resolve_cat_indices = _BaseTabWeave._resolve_cat_indices
+
+    def _prepare_X(self, X, fit: bool):
+        if fit:
+            self._glt_numeric_cat_cols_ = []
+            if hasattr(X, "iloc") and hasattr(X, "dtypes") and self.categorical_features is None:
+                n_cols = X.shape[1]
+                for j in range(n_cols):
+                    if str(X.dtypes.iloc[j]).lower() == "category" and hasattr(X.iloc[:, j], "cat"):
+                        cats = [v for v in X.iloc[:, j].cat.categories if not _is_missing_scalar(v)]
+                        if len(cats) >= 4:
+                            all_num = True
+                            has_frac = False
+                            for v in cats:
+                                if isinstance(v, bool):
+                                    all_num = False
+                                    break
+                                try:
+                                    fv = float(v)
+                                except (TypeError, ValueError):
+                                    all_num = False
+                                    break
+                                if not math.isfinite(fv):
+                                    all_num = False
+                                    break
+                                if abs(fv - round(fv)) > 1e-6:
+                                    has_frac = True
+                            if all_num and has_frac:
+                                self._glt_numeric_cat_cols_.append(j)
+        if getattr(self, "_glt_numeric_cat_cols_", None) and hasattr(X, "iloc"):
+            X = X.copy()
+            n_cols = X.shape[1]
+            for j in self._glt_numeric_cat_cols_:
+                if 0 <= j < n_cols:
+                    col_name = X.columns[j]
+                    try:
+                        X[col_name] = X.iloc[:, j].astype(float)
+                    except (TypeError, ValueError):
+                        X[col_name] = [
+                            math.nan if _is_missing_scalar(v) else float(v)
+                            for v in X.iloc[:, j].tolist()
+                        ]
+        return _BaseTabWeave._prepare_X(self, X, fit=fit)
+
+    __copy__ = _BaseTabWeave.__copy__
+    __deepcopy__ = _BaseTabWeave.__deepcopy__
+    save = _BaseTabWeave.save
+
+    @classmethod
+    def load(cls, path):
+        with open(path, "rb") as f:
+            obj = pickle.load(f)
+        if not isinstance(obj, cls):
+            raise TypeError(f"Expected {cls.__name__}, got {type(obj).__name__}")
+        return obj
+
+    def __del__(self) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if getattr(self, "_handle", None):
+            self._lib.glt_destroy(self._handle)
+            self._handle = None
+
+    def _free(self) -> None:
+        self.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def to_bytes(self) -> bytes:
+        if not self._handle:
+            raise RuntimeError("GLT model is not fitted yet")
+        buf_ptr = ctypes.POINTER(ctypes.c_uint8)()
+        length = ctypes.c_size_t(0)
+        rc = self._lib.glt_serialize(self._handle, ctypes.byref(buf_ptr), ctypes.byref(length))
+        try:
+            if rc != 0 or not buf_ptr or int(length.value) == 0:
+                raise RuntimeError(f"glt_serialize failed with code {rc}")
+            return ctypes.string_at(buf_ptr, int(length.value))
+        finally:
+            if buf_ptr:
+                self._lib.tabweave_free_buffer(buf_ptr)
+
+    def _restore_from_bytes(self, blob: bytes) -> None:
+        self.close()
+        if not isinstance(blob, (bytes, bytearray, memoryview)) or len(blob) < 16:
+            raise ValueError("Serialized GLT payload must be >= 16 bytes")
+        raw = bytes(blob)
+        arr = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw)
+        h = self._lib.glt_deserialize(arr, ctypes.c_size_t(len(raw)))
+        if not h:
+            raise RuntimeError("glt_deserialize failed (corrupt or incompatible blob)")
+        self._handle = h
+
+    def __getstate__(self):
+        state = dict(self.__dict__)
+        state.pop("_lib", None)
+        state.pop("_handle", None)
+        state["_serialized_bytes"] = self.to_bytes() if self._handle else None
+        return state
+
+    def __setstate__(self, state):
+        s = dict(state)
+        blob = s.pop("_serialized_bytes", None)
+        self.__dict__.update(s)
+        self._lib = _get_lib().lib
+        self._handle = None
+        if blob is not None:
+            self._restore_from_bytes(blob)
+
+    def _fit_core(self, X, y, num_classes: int, sample_weight=None, X_val=None, y_val=None) -> None:
+        self.close()
+        x_ptr, n_rows, n_cols, _x_keep = self._prepare_X(X, fit=True)
+        y_ptr, n_y, _y_keep = _to_double_vec(y)
+        if n_y != n_rows:
+            raise ValueError(f"y length ({n_y}) != X rows ({n_rows})")
+        w_ptr = None
+        _w_keep = None
+        if sample_weight is not None:
+            w_ptr, n_w, _w_keep = _to_double_vec(sample_weight)
+            if n_w != n_rows:
+                raise ValueError(f"sample_weight length ({n_w}) != X rows ({n_rows})")
+        xv_ptr = None
+        yv_ptr = None
+        n_val = 0
+        _xv_keep = None
+        _yv_keep = None
+        if X_val is not None and y_val is not None:
+            xv_ptr, n_val_x, n_cols_v, _xv_keep = self._prepare_X(X_val, fit=False)
+            yv_ptr, n_val_y, _yv_keep = _to_double_vec(y_val)
+            if n_cols_v == n_cols and n_val_x == n_val_y and n_val_x >= 16:
+                n_val = n_val_x
+
+        handle = self._lib.glt_create(int(self.task_type), int(num_classes), int(self.n_threads), int(self.seed))
+        if not handle:
+            raise RuntimeError("glt_create failed")
+        try:
+            self._lib.glt_set_params(
+                handle,
+                int(self.n_landmarks), int(self.top_k), int(self.tangent_dim),
+                int(self.emb_dim), int(self.hidden_dim), int(self.max_steps),
+                float(self.metric_lr), float(self.weight_decay),
+                float(self.lambda_0), float(self.bw_mult),
+                int(self.max_cliffs), int(self.n_heads),
+            )
+            self._lib.glt_set_metric(handle, 1 if (self.use_ts_refinement and self.task_type != 0) else 0)
+            self._lib.glt_set_verbose(handle, int(self.verbose), None)
+            self._lib.glt_set_runtime_options(
+                handle, _parse_preset(self.preset), int(self.k_folds),
+                float(self.time_limit_sec), 1 if self.surrogate_mode else 0,
+            )
+            if self.cat_col_indices_:
+                cc_arr = (ctypes.c_int * len(self.cat_col_indices_))(*self.cat_col_indices_)
+                self._lib.glt_set_categorical_cols(handle, cc_arr, len(self.cat_col_indices_))
+            if n_val > 0 and xv_ptr is not None and yv_ptr is not None:
+                rc = self._lib.glt_fit_with_val(handle, x_ptr, y_ptr, w_ptr, n_rows, n_cols, xv_ptr, yv_ptr, n_val)
+            elif w_ptr is not None:
+                rc = self._lib.glt_fit_weighted(handle, x_ptr, y_ptr, w_ptr, n_rows, n_cols)
+            else:
+                rc = self._lib.glt_fit(handle, x_ptr, y_ptr, n_rows, n_cols)
+            if rc != 0:
+                raise RuntimeError(f"glt_fit failed with code {rc}")
+        except Exception:
+            self._lib.glt_destroy(handle)
+            raise
+        self._handle = handle
+        self.n_features_ = n_cols
+        self.n_features_in_ = n_cols
+        self.out_dim_ = int(self._lib.glt_out_dim(handle))
+        self.temp_scale_ = float(self._lib.glt_temp_scale(handle))
+
+        imp_buf = (ctypes.c_double * n_cols)()
+        if self._lib.glt_importances(handle, imp_buf, n_cols) == 0:
+            vals = [float(imp_buf[j]) for j in range(n_cols)]
+            self.feature_importances_ = np.asarray(vals, dtype=np.float64) if _HAS_NUMPY else vals
+        else:
+            self.feature_importances_ = []
+
+        n_oof = int(self._lib.glt_n_train(handle))
+        if n_oof == n_rows and self.out_dim_ > 0:
+            if _HAS_NUMPY:
+                oof_arr = np.empty((n_rows, self.out_dim_), dtype=np.float64, order="F")
+                if self._lib.glt_get_oof(handle, oof_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), n_rows, self.out_dim_) == 0:
+                    self.oof_predictions_ = oof_arr.ravel() if self.out_dim_ == 1 else np.ascontiguousarray(oof_arr)
+                else:
+                    self.oof_predictions_ = None
+                neff_arr = np.empty(n_rows, dtype=np.float64)
+                if self._lib.glt_get_oof_neff(handle, neff_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), n_rows) == 0:
+                    self.oof_neff_ = neff_arr
+                else:
+                    self.oof_neff_ = None
+            else:
+                oof_buf = (ctypes.c_double * (n_rows * self.out_dim_))()
+                if self._lib.glt_get_oof(handle, oof_buf, n_rows, self.out_dim_) == 0:
+                    if self.out_dim_ == 1:
+                        self.oof_predictions_ = [float(oof_buf[i]) for i in range(n_rows)]
+                    else:
+                        self.oof_predictions_ = [[float(oof_buf[c * n_rows + i]) for c in range(self.out_dim_)] for i in range(n_rows)]
+                else:
+                    self.oof_predictions_ = None
+                neff_buf = (ctypes.c_double * n_rows)()
+                if self._lib.glt_get_oof_neff(handle, neff_buf, n_rows) == 0:
+                    self.oof_neff_ = [float(neff_buf[i]) for i in range(n_rows)]
+                else:
+                    self.oof_neff_ = None
+        else:
+            self.oof_predictions_ = None
+            self.oof_neff_ = None
+
+    def _predict_raw(self, X):
+        if not self._handle:
+            raise RuntimeError("GLT model is not fitted yet")
+        x_ptr, n_rows, n_cols, _x_keep = self._prepare_X(X, fit=False)
+        if n_cols != self.n_features_:
+            raise ValueError(f"Expected {self.n_features_} features, got {n_cols}")
+        if _HAS_NUMPY:
+            out = np.empty((n_rows, self.out_dim_), dtype=np.float64, order="F")
+            rc = self._lib.glt_predict(self._handle, x_ptr, n_rows, n_cols, out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)))
+            if rc != 0:
+                raise RuntimeError(f"glt_predict failed with code {rc}")
+            return out.ravel() if self.out_dim_ == 1 else np.ascontiguousarray(out)
+        buf = (ctypes.c_double * (n_rows * self.out_dim_))()
+        rc = self._lib.glt_predict(self._handle, x_ptr, n_rows, n_cols, buf)
+        if rc != 0:
+            raise RuntimeError(f"glt_predict failed with code {rc}")
+        if self.out_dim_ == 1:
+            return [float(buf[i]) for i in range(n_rows)]
+        return [[float(buf[c * n_rows + i]) for c in range(self.out_dim_)] for i in range(n_rows)]
+
+    def _predict_with_se_raw(self, X, return_neff: bool = False):
+        if not self._handle:
+            raise RuntimeError("GLT model is not fitted yet")
+        x_ptr, n_rows, n_cols, _x_keep = self._prepare_X(X, fit=False)
+        if n_cols != self.n_features_:
+            raise ValueError(f"Expected {self.n_features_} features, got {n_cols}")
+        if _HAS_NUMPY:
+            out = np.empty((n_rows, self.out_dim_), dtype=np.float64, order="F")
+            se = np.empty(n_rows, dtype=np.float64)
+            neff = np.empty(n_rows, dtype=np.float64) if return_neff else None
+            rc = self._lib.glt_predict_se(
+                self._handle, x_ptr, n_rows, n_cols,
+                out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                se.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                neff.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if neff is not None else None,
+            )
+            if rc != 0:
+                raise RuntimeError(f"glt_predict_se failed with code {rc}")
+            preds = out.ravel() if self.out_dim_ == 1 else np.ascontiguousarray(out)
+            return (preds, se, neff) if return_neff else (preds, se)
+        buf = (ctypes.c_double * (n_rows * self.out_dim_))()
+        se_buf = (ctypes.c_double * n_rows)()
+        neff_buf = (ctypes.c_double * n_rows)() if return_neff else None
+        rc = self._lib.glt_predict_se(self._handle, x_ptr, n_rows, n_cols, buf, se_buf, neff_buf)
+        if rc != 0:
+            raise RuntimeError(f"glt_predict_se failed with code {rc}")
+        preds = ([float(buf[i]) for i in range(n_rows)] if self.out_dim_ == 1
+                 else [[float(buf[c * n_rows + i]) for c in range(self.out_dim_)] for i in range(n_rows)])
+        se_l = [float(se_buf[i]) for i in range(n_rows)]
+        if return_neff:
+            return preds, se_l, [float(neff_buf[i]) for i in range(n_rows)]
+        return preds, se_l
+
+
+class GLTRegressor(_SkRegressorMixin, _BaseGLT):
+    _estimator_type = "regressor"
+
+    def __init__(
+        self,
+        n_threads: int = 4,
+        seed: int = 42,
+        verbose: int = 0,
+        n_landmarks: int = -1,
+        top_k: int = -1,
+        tangent_dim: int = -1,
+        emb_dim: int = -1,
+        hidden_dim: int = -1,
+        max_steps: int = -1,
+        metric_lr: float = -1.0,
+        weight_decay: float = -1.0,
+        lambda_0: float = -1.0,
+        bw_mult: float = -1.0,
+        max_cliffs: int = -1,
+        n_heads: int = -1,
+        preset: str = "balanced",
+        k_folds: int = -1,
+        time_limit_sec: float = 0.0,
+        surrogate_mode: bool = False,
+        categorical_features: Optional[Any] = None,
+    ) -> None:
+        super().__init__(
+            task_type=0,
+            n_threads=n_threads,
+            seed=seed,
+            use_ts_refinement=False,
+            verbose=verbose,
+            n_landmarks=n_landmarks,
+            top_k=top_k,
+            tangent_dim=tangent_dim,
+            emb_dim=emb_dim,
+            hidden_dim=hidden_dim,
+            max_steps=max_steps,
+            metric_lr=metric_lr,
+            weight_decay=weight_decay,
+            lambda_0=lambda_0,
+            bw_mult=bw_mult,
+            max_cliffs=max_cliffs,
+            n_heads=n_heads,
+            preset=preset,
+            k_folds=k_folds,
+            time_limit_sec=time_limit_sec,
+            surrogate_mode=surrogate_mode,
+            categorical_features=categorical_features,
+        )
+
+    def fit(self, X, y, sample_weight=None, X_val=None, y_val=None) -> "GLTRegressor":
+        self._fit_core(X, y, num_classes=1, sample_weight=sample_weight, X_val=X_val, y_val=y_val)
+        return self
+
+    def predict(self, X):
+        return self._predict_raw(X)
+
+    def predict_with_se(self, X, return_neff: bool = False):
+        return self._predict_with_se_raw(X, return_neff=return_neff)
+
+    def predict_mean_and_std(self, X):
+        return self._predict_with_se_raw(X, return_neff=False)
+
+    def score(self, X, y, sample_weight=None) -> float:
+        preds = list(self.predict(X))
+        yt = [float(v) for v in y]
+        n = len(yt)
+        if n == 0:
+            return 0.0
+        wt = [float(w) for w in sample_weight] if sample_weight is not None else [1.0] * n
+        w_sum = sum(wt)
+        if w_sum <= 0.0:
+            return 0.0
+        mean_y = sum(w * v for w, v in zip(wt, yt)) / w_sum
+        ss_res = sum(w * (v - p) ** 2 for w, v, p in zip(wt, yt, preds))
+        ss_tot = sum(w * (v - mean_y) ** 2 for w, v in zip(wt, yt))
+        return (1.0 - ss_res / ss_tot) if ss_tot > 1e-18 else 0.0
+
+
+class GLTClassifier(_SkClassifierMixin, _BaseGLT):
+    _estimator_type = "classifier"
+
+    def __init__(
+        self,
+        n_threads: int = 4,
+        seed: int = 42,
+        use_ts_refinement: bool = True,
+        verbose: int = 0,
+        n_landmarks: int = -1,
+        top_k: int = -1,
+        tangent_dim: int = -1,
+        emb_dim: int = -1,
+        hidden_dim: int = -1,
+        max_steps: int = -1,
+        metric_lr: float = -1.0,
+        weight_decay: float = -1.0,
+        lambda_0: float = -1.0,
+        bw_mult: float = -1.0,
+        max_cliffs: int = -1,
+        n_heads: int = -1,
+        preset: str = "balanced",
+        k_folds: int = -1,
+        time_limit_sec: float = 0.0,
+        surrogate_mode: bool = False,
+        categorical_features: Optional[Any] = None,
+    ) -> None:
+        super().__init__(
+            task_type=1,
+            n_threads=n_threads,
+            seed=seed,
+            use_ts_refinement=use_ts_refinement,
+            verbose=verbose,
+            n_landmarks=n_landmarks,
+            top_k=top_k,
+            tangent_dim=tangent_dim,
+            emb_dim=emb_dim,
+            hidden_dim=hidden_dim,
+            max_steps=max_steps,
+            metric_lr=metric_lr,
+            weight_decay=weight_decay,
+            lambda_0=lambda_0,
+            bw_mult=bw_mult,
+            max_cliffs=max_cliffs,
+            n_heads=n_heads,
+            preset=preset,
+            k_folds=k_folds,
+            time_limit_sec=time_limit_sec,
+            surrogate_mode=surrogate_mode,
+            categorical_features=categorical_features,
+        )
+        self.classes_ = []
+
+    _raw_to_proba = TabWeaveClassifier._raw_to_proba
+
+    def fit(self, X, y, sample_weight=None, X_val=None, y_val=None) -> "GLTClassifier":
+        y_list = list(y)
+        uniq = sorted(set(y_list))
+        self.classes_ = np.asarray(uniq) if _HAS_NUMPY else uniq
+        yv_encoded = None
+        xv_use = None
+        if X_val is not None and y_val is not None:
+            xv_use = X_val
+            if len(uniq) <= 2:
+                yv_encoded = [1.0 if v == uniq[-1] else 0.0 for v in y_val]
+            else:
+                cls_map_v = {v: idx for idx, v in enumerate(uniq)}
+                yv_encoded = [float(cls_map_v.get(v, -1)) for v in y_val]
+                if any(v < 0.0 for v in yv_encoded):
+                    xv_use = None
+                    yv_encoded = None
+        if len(uniq) <= 2:
+            self.task_type = 1
+            y_bin = [1.0 if v == uniq[-1] else 0.0 for v in y_list]
+            self._fit_core(X, y_bin, num_classes=1, sample_weight=sample_weight, X_val=xv_use, y_val=yv_encoded)
+            if self.oof_predictions_ is not None:
+                self.oof_predictions_ = self._raw_to_proba(self.oof_predictions_)
+        else:
+            self.task_type = 2
+            cls_map = {v: idx for idx, v in enumerate(uniq)}
+            y_mc = [float(cls_map[v]) for v in y_list]
+            self._fit_core(X, y_mc, num_classes=len(uniq), sample_weight=sample_weight, X_val=xv_use, y_val=yv_encoded)
+        return self
+
+    def predict_proba(self, X):
+        return self._raw_to_proba(self._predict_raw(X))
+
+    def predict_with_se(self, X, return_neff: bool = False):
+        res = self._predict_with_se_raw(X, return_neff=return_neff)
+        if return_neff:
+            return self._raw_to_proba(res[0]), res[1], res[2]
+        return self._raw_to_proba(res[0]), res[1]
+
+    def predict(self, X):
+        probs = self.predict_proba(X)
+        if _HAS_NUMPY:
+            idx = np.argmax(probs, axis=1)
+            return np.asarray([self.classes_[int(i)] for i in idx])
+        return [self.classes_[max(range(len(r)), key=lambda c: r[c])] for r in probs]
+
+    def score(self, X, y, sample_weight=None) -> float:
+        return TabWeaveClassifier.score(self, X, y, sample_weight=sample_weight)
+
+
+def glt_fit_predict(X_train, y_train, X_test, task: str = "regression",
+                    n_threads: int = 4, seed: int = 42, preset: str = "balanced", **kwargs):
+    t = task.strip().lower()
+    if t in ("regression", "reg"):
+        return GLTRegressor(n_threads=n_threads, seed=seed, preset=preset, **kwargs).fit(X_train, y_train).predict(X_test)
+    clf = GLTClassifier(n_threads=n_threads, seed=seed, preset=preset, **kwargs).fit(X_train, y_train)
+    return clf.predict_proba(X_test)
+
+
+def glt_mbo_search_space() -> Dict[str, Dict[str, Any]]:
+    """Compact 8D search space aligned with R glt_mbo."""
+    return {
+        "top_k": {"type": "int", "lower": 24, "upper": 128},
+        "tangent_dim": {"type": "int", "lower": 0, "upper": 8},
+        "emb_dim": {"type": "int", "lower": 4, "upper": 24},
+        "hidden_dim": {"type": "int", "lower": 16, "upper": 64},
+        "metric_lr": {"type": "float", "lower": 8e-3, "upper": 8e-2, "log": True},
+        "lambda_0": {"type": "float", "lower": 0.05, "upper": 2.0, "log": True},
+        "bw_mult": {"type": "float", "lower": 0.5, "upper": 2.0, "log": True},
+        "max_cliffs": {"type": "int", "lower": 4, "upper": 32},
+    }
+
+
+def glt_tabarena_search_space() -> Dict[str, Dict[str, Any]]:
+    """Diverse 10D portfolio search space aligned with R glt_tabarena."""
+    sp = glt_mbo_search_space()
+    sp["weight_decay"] = {"type": "float", "lower": 1e-5, "upper": 1e-2, "log": True}
+    sp["n_heads"] = {"type": "int", "lower": 1, "upper": 3}
+    return sp
 
 
 if __name__ == "__main__":
