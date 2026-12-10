@@ -376,86 +376,97 @@ public:
     leaf_cfg.lambda_l1 = (std::isfinite(cfg.lambda_l1) && cfg.lambda_l1 >= 0.0)
                              ? std::clamp(cfg.lambda_l1, 0.0, 20.0)
                              : ((d_cols >= 24) ? 0.20 : 0.0);
+    const bool is_reg_task = (cfg.task == TaskType::Regression);
     if (n_train >= 250000) {
       leaf_cfg.k_oob_folds = 3;
-      leaf_cfg.n_rounds = 2000;
+      leaf_cfg.n_rounds = 3500;
       leaf_cfg.max_depth = 9;
       leaf_cfg.max_leaves = 96;
       leaf_cfg.learning_rate = 0.075;
       leaf_cfg.slope_lr = 0.055;
-      leaf_cfg.patience = 30;
+      leaf_cfg.patience = 32;
       leaf_cfg.subsample = 0.78;
-      leaf_cfg.lambda_level = 1.2;
+      leaf_cfg.lambda_level = 1.0;
     } else if (n_train >= 100000) {
       leaf_cfg.k_oob_folds = 3;
-      leaf_cfg.n_rounds = 2000;
+      leaf_cfg.n_rounds = 3500;
+      leaf_cfg.max_depth = 8;
+      leaf_cfg.max_leaves = 80;
+      leaf_cfg.learning_rate = 0.055;
+      leaf_cfg.slope_lr = 0.042;
+      leaf_cfg.patience = 32;
+      leaf_cfg.subsample = 0.82;
+      leaf_cfg.lambda_level = 1.0;
+    } else if (n_train >= 60000) {
+      leaf_cfg.k_oob_folds = 4;
+      leaf_cfg.n_rounds = 3500;
       leaf_cfg.max_depth = 8;
       leaf_cfg.max_leaves = 80;
       leaf_cfg.learning_rate = 0.055;
       leaf_cfg.slope_lr = 0.042;
       leaf_cfg.patience = 30;
-      leaf_cfg.subsample = 0.82;
-      leaf_cfg.lambda_level = 1.2;
-    } else if (n_train >= 60000) {
-      leaf_cfg.k_oob_folds = 4;
-      leaf_cfg.n_rounds = 2000;
-      leaf_cfg.max_depth = 8;
-      leaf_cfg.max_leaves = 64;
-      leaf_cfg.learning_rate = 0.055;
-      leaf_cfg.slope_lr = 0.042;
-      leaf_cfg.patience = 28;
       leaf_cfg.subsample = 0.85;
-      leaf_cfg.lambda_level = 1.2;
+      leaf_cfg.lambda_level = 1.0;
     } else if (n_train >= 12000) {
       leaf_cfg.k_oob_folds = 5;
-      leaf_cfg.n_rounds = 2000;
+      leaf_cfg.n_rounds = 3500;
       leaf_cfg.max_depth = 8;
-      leaf_cfg.max_leaves = 64;
+      leaf_cfg.max_leaves = 80;
       leaf_cfg.learning_rate = 0.055;
       leaf_cfg.slope_lr = 0.042;
-      leaf_cfg.patience = 28;
+      leaf_cfg.patience = 30;
       leaf_cfg.subsample = 0.85;
-      leaf_cfg.lambda_level = 2.0;
+      leaf_cfg.lambda_level = is_reg_task ? 0.85 : 1.2;
     } else if (n_train >= 4000) {
       leaf_cfg.k_oob_folds = 5;
-      leaf_cfg.n_rounds = (cfg.task == TaskType::Regression) ? 1600 : 1200;
-      leaf_cfg.max_depth = (cfg.task == TaskType::Regression) ? 7 : 6;
-      leaf_cfg.max_leaves = (cfg.task == TaskType::Regression) ? 40 : 32;
+      leaf_cfg.n_rounds = 3000;
+      leaf_cfg.max_depth = is_reg_task ? 8 : 7;
+      leaf_cfg.max_leaves = is_reg_task ? 64 : 48;
+      leaf_cfg.learning_rate = 0.055;
+      leaf_cfg.slope_lr = 0.04;
+      leaf_cfg.patience = 28;
+      leaf_cfg.subsample = 0.80;
+      leaf_cfg.lambda_level = is_reg_task ? 0.85 : 1.2;
+    } else if (n_train >= 1000) {
+      leaf_cfg.k_oob_folds = 5;
+      leaf_cfg.n_rounds = is_reg_task ? 2000 : 1500;
+      leaf_cfg.max_depth = is_reg_task ? 6 : 5;
+      leaf_cfg.max_leaves = is_reg_task ? 36 : 28;
       leaf_cfg.learning_rate = 0.055;
       leaf_cfg.slope_lr = 0.04;
       leaf_cfg.patience = 24;
-      leaf_cfg.subsample = (n_train >= 10000) ? 0.85 : 0.80;
-      leaf_cfg.lambda_level = (cfg.task == TaskType::Regression) ? 1.5 : 2.2;
-    } else if (n_train >= 1000) {
-      leaf_cfg.k_oob_folds = 5;
-      leaf_cfg.n_rounds = (cfg.task == TaskType::Regression) ? 1200 : 900;
-      leaf_cfg.max_depth = (cfg.task == TaskType::Regression) ? 6 : 5;
-      leaf_cfg.max_leaves = (cfg.task == TaskType::Regression) ? 28 : 20;
-      leaf_cfg.learning_rate = 0.055;
-      leaf_cfg.slope_lr = 0.04;
-      leaf_cfg.patience = 22;
       leaf_cfg.subsample = 0.80;
-      leaf_cfg.lambda_level = (cfg.task == TaskType::Regression) ? 1.2 : 2.0;
+      leaf_cfg.lambda_level = is_reg_task ? 1.2 : 2.0;
     } else {
       leaf_cfg.k_oob_folds = 5;
-      leaf_cfg.n_rounds = (cfg.task == TaskType::Regression) ? 800 : 600;
-      leaf_cfg.max_depth = (n_train < 400) ? 4 : ((cfg.task == TaskType::Regression) ? 6 : 5);
-      leaf_cfg.max_leaves = (n_train < 400) ? 10 : ((cfg.task == TaskType::Regression) ? 22 : 16);
+      leaf_cfg.n_rounds = is_reg_task ? 800 : 600;
+      leaf_cfg.max_depth = (n_train < 400) ? 4 : (is_reg_task ? 6 : 5);
+      leaf_cfg.max_leaves = (n_train < 400) ? 10 : (is_reg_task ? 22 : 16);
       leaf_cfg.learning_rate = 0.075;
       leaf_cfg.slope_lr = 0.055;
       leaf_cfg.patience = 20;
       leaf_cfg.subsample = 0.80;
-      leaf_cfg.lambda_level = (n_train < 400) ? 2.8 : ((cfg.task == TaskType::Regression) ? 1.2 : 2.2);
+      leaf_cfg.lambda_level = (n_train < 400) ? 2.8 : (is_reg_task ? 1.2 : 2.2);
     }
     leaf_cfg.lambda_slope = (n_train < 500) ? 14.0 : 9.0;
-    leaf_cfg.min_child_hess = (cfg.task == TaskType::Regression)
+    leaf_cfg.min_child_hess = is_reg_task
                                   ? ((n_train < 2000) ? 1.5 : 2.5)
                                   : ((n_train < 500) ? 4.0 : 3.0);
     leaf_cfg.colsample = (d_cols > 20) ? 0.75 : 0.90;
     leaf_cfg.colsample_bynode = (std::isfinite(cfg.colsample_bynode) && cfg.colsample_bynode > 0.0)
                                     ? std::clamp(cfg.colsample_bynode, 0.15, 1.0)
                                     : ((d_cols >= 32) ? 0.80 : 1.0);
-    leaf_cfg.min_split_t2 = (cfg.task == TaskType::Regression) ? 0.65 : 1.25;
+    if (n_train >= 100000) {
+      leaf_cfg.min_split_t2 = is_reg_task ? 0.12 : 0.25;
+    } else if (n_train >= 12000) {
+      leaf_cfg.min_split_t2 = is_reg_task ? 0.15 : 0.30;
+    } else if (n_train >= 4000) {
+      leaf_cfg.min_split_t2 = is_reg_task ? 0.25 : 0.45;
+    } else if (n_train >= 1000) {
+      leaf_cfg.min_split_t2 = is_reg_task ? 0.45 : 0.85;
+    } else {
+      leaf_cfg.min_split_t2 = is_reg_task ? 0.65 : 1.25;
+    }
     if (std::isfinite(cfg.min_split_t2) && cfg.min_split_t2 >= 0.0) {
       leaf_cfg.min_split_t2 = std::clamp(cfg.min_split_t2, 0.0, 10.0);
     }
@@ -712,70 +723,98 @@ public:
     dt_cfg.max_periodic_cols = (n_train >= 1000) ? 48 : 24;
     dt_cfg.periodic_k_freq = (d_cols <= 16) ? 16 : 12;
     dt_cfg.periodic_d_proj = (d_cols <= 16) ? 8 : ((d_cols <= 48) ? 4 : 3);
+    dt_cfg.adaptive_plateau_lr = true;
+    int cont_cols = 0;
+    for (int j = 0; j < d_cols && j < static_cast<int>(grid_spec.cols.size()); ++j) {
+      if (!grid_spec.cols[j].is_categorical && grid_spec.cols[j].n_bins >= 6) cont_cols++;
+    }
+    const double cont_frac = static_cast<double>(cont_cols) / static_cast<double>(std::max(1, d_cols));
+    const bool nn_favored_surface = (!non_iid_shift) && (n_train >= 2000) && (cont_frac >= 0.50) && (d_cols <= 64);
     if (n_train >= 250000) {
       dt_cfg.k_folds = 3;
       dt_cfg.k_pathways = 16;
       dt_cfg.hidden_dim = 256;
-      dt_cfg.max_epochs = 32;
+      dt_cfg.max_epochs = 100;
       dt_cfg.batch_size = 2048;
       dt_cfg.patience = 7;
-      dt_cfg.lr = 8.0e-3;
+      dt_cfg.stage_patience = 6;
+      dt_cfg.max_lr_drops = 2;
+      dt_cfg.lr = 6.0e-3;
     } else if (n_train >= 100000) {
       dt_cfg.k_folds = 3;
       dt_cfg.k_pathways = 16;
       dt_cfg.hidden_dim = 256;
-      dt_cfg.max_epochs = 38;
+      dt_cfg.max_epochs = 140;
       dt_cfg.batch_size = 1024;
       dt_cfg.patience = 8;
-      dt_cfg.lr = 8.5e-3;
+      dt_cfg.stage_patience = 7;
+      dt_cfg.max_lr_drops = 2;
+      dt_cfg.lr = 6.5e-3;
     } else if (n_train >= 30000) {
       dt_cfg.k_folds = 3;
       dt_cfg.k_pathways = 16;
       dt_cfg.hidden_dim = 224;
-      dt_cfg.max_epochs = 48;
+      dt_cfg.max_epochs = 200;
       dt_cfg.batch_size = 512;
       dt_cfg.patience = 10;
-      dt_cfg.lr = 9.0e-3;
+      dt_cfg.stage_patience = 7;
+      dt_cfg.max_lr_drops = 2;
+      dt_cfg.lr = 7.0e-3;
     } else if (n_train >= 12000) {
-      dt_cfg.k_folds = 3;
+      dt_cfg.k_folds = (n_train < 25000) ? 5 : 3;
       dt_cfg.k_pathways = 16;
       dt_cfg.hidden_dim = 224;
-      dt_cfg.max_epochs = 56;
+      dt_cfg.max_epochs = 200;
       dt_cfg.batch_size = 256;
       dt_cfg.patience = 11;
-      dt_cfg.lr = 9.5e-3;
+      dt_cfg.stage_patience = 8;
+      dt_cfg.max_lr_drops = 2;
+      dt_cfg.lr = 7.0e-3;
     } else if (n_train >= 4000) {
       dt_cfg.k_folds = 5;
       dt_cfg.k_pathways = 16;
       dt_cfg.hidden_dim = 192;
-      dt_cfg.max_epochs = 80;
+      dt_cfg.max_epochs = 200;
       dt_cfg.batch_size = 160;
       dt_cfg.patience = 14;
-      dt_cfg.lr = 9.5e-3;
+      dt_cfg.stage_patience = 9;
+      dt_cfg.max_lr_drops = 2;
+      dt_cfg.lr = 7.5e-3;
     } else if (n_train >= 1500) {
       dt_cfg.k_folds = 5;
       dt_cfg.k_pathways = 16;
       dt_cfg.hidden_dim = 192;
-      dt_cfg.max_epochs = (cfg.task == TaskType::Regression) ? 150 : 100;
+      dt_cfg.max_epochs = 200;
       dt_cfg.batch_size = 96;
-      dt_cfg.patience = (cfg.task == TaskType::Regression) ? 22 : 16;
-      dt_cfg.lr = (cfg.task == TaskType::Regression) ? 8.0e-3 : 9.5e-3;
+      dt_cfg.patience = 16;
+      dt_cfg.stage_patience = 11;
+      dt_cfg.max_lr_drops = 2;
+      dt_cfg.lr = (cfg.task == TaskType::Regression) ? 7.0e-3 : 8.0e-3;
     } else if (n_train >= 600) {
       dt_cfg.k_folds = 5;
       dt_cfg.k_pathways = 16;
       dt_cfg.hidden_dim = (cfg.task == TaskType::Regression) ? 192 : 160;
-      dt_cfg.max_epochs = (cfg.task == TaskType::Regression) ? 180 : 130;
+      dt_cfg.max_epochs = 200;
       dt_cfg.batch_size = 48;
-      dt_cfg.patience = (cfg.task == TaskType::Regression) ? 24 : 18;
-      dt_cfg.lr = (cfg.task == TaskType::Regression) ? 7.5e-3 : 9.0e-3;
+      dt_cfg.patience = 18;
+      dt_cfg.stage_patience = 12;
+      dt_cfg.max_lr_drops = 2;
+      dt_cfg.lr = (cfg.task == TaskType::Regression) ? 6.5e-3 : 8.0e-3;
     } else {
       dt_cfg.k_folds = 5;
       dt_cfg.k_pathways = 12;
       dt_cfg.hidden_dim = (cfg.task == TaskType::Regression) ? 128 : std::clamp(std::max(64, d_cols), 64, 112);
-      dt_cfg.max_epochs = (cfg.task == TaskType::Regression) ? 150 : 110;
+      dt_cfg.max_epochs = 180;
       dt_cfg.batch_size = 32;
-      dt_cfg.patience = (cfg.task == TaskType::Regression) ? 24 : 18;
-      dt_cfg.lr = (cfg.task == TaskType::Regression) ? 6.5e-3 : 8.5e-3;
+      dt_cfg.patience = 18;
+      dt_cfg.stage_patience = 14;
+      dt_cfg.max_lr_drops = 2;
+      dt_cfg.lr = (cfg.task == TaskType::Regression) ? 6.0e-3 : 7.5e-3;
+    }
+    if (nn_favored_surface && eff_preset != 1) {
+      dt_cfg.hidden_dim = (n_train >= 4000) ? 256 : dt_cfg.hidden_dim;
+      dt_cfg.k_pathways = (n_train >= 30000) ? std::max(dt_cfg.k_pathways, 16) : std::max(dt_cfg.k_pathways, 24);
+      dt_cfg.lr = (n_train >= 12000) ? 7.5e-3 : 7.0e-3;
     }
     if (eff_preset == 1) {
       t_cfg.k_folds = std::min(t_cfg.k_folds, 3);
@@ -785,13 +824,17 @@ public:
       dt_cfg.n_layers = 2;
       dt_cfg.k_folds = std::min(dt_cfg.k_folds, 3);
       dt_cfg.k_pathways = std::min(dt_cfg.k_pathways, 4);
-      dt_cfg.max_epochs = std::max(6, (dt_cfg.max_epochs + 1) / 2);
+      dt_cfg.max_epochs = std::min(dt_cfg.max_epochs, 50);
+      dt_cfg.max_lr_drops = 1;
+      dt_cfg.stage_patience = std::max(4, dt_cfg.stage_patience / 2);
       dt_cfg.patience = std::max(3, dt_cfg.patience / 2);
     } else if (eff_preset == 2) {
       t_cfg.max_epochs = static_cast<int>(std::round(t_cfg.max_epochs * 1.25));
       t_cfg.patience += 2;
       dt_cfg.k_pathways = std::min(SubTrunk::kMaxPathways, std::max(dt_cfg.k_pathways, 24));
       dt_cfg.max_epochs = static_cast<int>(std::round(dt_cfg.max_epochs * 1.25));
+      dt_cfg.max_lr_drops = 3;
+      dt_cfg.stage_patience += 2;
       dt_cfg.patience += 2;
     }
     if (cfg.k_folds > 0) {
@@ -834,8 +877,21 @@ public:
     if (cfg.task == TaskType::Regression) {
       double y_var = anchor.y_std * anchor.y_std;
       s2_saturated = std::isfinite(s2_raw_loss) && (y_var > 1e-12) && ((2.0 * s2_raw_loss) < 1e-8 * y_var);
+      dt_cfg.ref_s2_loss = (y_var > 1e-12 && std::isfinite(s2_raw_loss)) ? (s2_raw_loss / y_var) : -1.0;
     } else {
       s2_saturated = std::isfinite(s2_raw_loss) && (s2_raw_loss < 0.005);
+      double s2_eval_loss = s2_raw_loss;
+      if (use_ts) {
+        const int ref_n = non_iid_shift ? n_val : n_train;
+        const double* ref_y = non_iid_shift ? y_val : y_train;
+        const double* ref_w = non_iid_shift ? nullptr : w_ptr;
+        const Eigen::MatrixXd& ref_eta = non_iid_shift ? w1_aligned_val : w1_aligned_oob;
+        math::TSRefContext s2_ref_ctx;
+        s2_ref_ctx.init(cfg.task, ref_n, out_dim, ref_y, 1.0, ref_w);
+        double s2_ref_beta = 1.0;
+        s2_eval_loss = math::compute_ts_refinement(cfg.task, ref_n, out_dim, ref_eta.data(), ref_y, 1.0, &s2_ref_beta, &s2_ref_ctx, nullptr, nullptr, ref_w);
+      }
+      dt_cfg.ref_s2_loss = std::isfinite(s2_eval_loss) ? s2_eval_loss : -1.0;
     }
 
     TrunkFitResult tr_res, dir_res;
@@ -1100,26 +1156,31 @@ public:
       obv_cfg.lambda_l1 = 0.0;
       if (n_train >= 250000) {
         obv_cfg.max_depth = 6;
-        obv_cfg.n_rounds = 2000;
+        obv_cfg.n_rounds = 3500;
         obv_cfg.subsample = 0.72;
         obv_cfg.learning_rate = 0.085;
-        obv_cfg.patience = 24;
+        obv_cfg.patience = 28;
       } else if (n_train >= 100000) {
         obv_cfg.max_depth = 6;
-        obv_cfg.n_rounds = 2500;
+        obv_cfg.n_rounds = 3500;
         obv_cfg.subsample = 0.80;
         obv_cfg.learning_rate = 0.08;
-        obv_cfg.patience = 24;
+        obv_cfg.patience = 28;
       } else if (n_train >= 12000) {
         obv_cfg.max_depth = 6;
-        obv_cfg.n_rounds = 2500;
+        obv_cfg.n_rounds = 3500;
+        obv_cfg.learning_rate = 0.075;
+        obv_cfg.patience = 28;
+      } else if (n_train >= 4000) {
+        obv_cfg.max_depth = 6;
+        obv_cfg.n_rounds = 3500;
         obv_cfg.learning_rate = 0.075;
         obv_cfg.patience = 24;
       } else {
         obv_cfg.max_depth = (n_train >= 500) ? 6 : 4;
-        obv_cfg.n_rounds = (cfg.task == TaskType::Regression) ? 2000 : 1600;
+        obv_cfg.n_rounds = 2500;
         obv_cfg.learning_rate = 0.075;
-        obv_cfg.patience = 22;
+        obv_cfg.patience = 24;
       }
       if (eff_preset == 1) {
         obv_cfg.n_rounds = std::clamp(obv_cfg.n_rounds / 4, 20, 200);
@@ -1144,6 +1205,12 @@ public:
         obv_cfg.lr_decay_floor = 1.0;
         obv_cfg.fold_perm_seed = cfg.seed + 701;
         obv_cfg.lambda_level = (cfg.task == TaskType::Regression) ? 1.5 : ((n_train < 500) ? 4.0 : 2.5);
+        if (non_iid_shift && w1.best_rounds < 80 && cfg.obv_depth <= 0) {
+          obv_cfg.max_depth = 4;
+          obv_cfg.learning_rate = 0.035;
+          obv_cfg.lambda_level = std::max(obv_cfg.lambda_level, 5.0);
+          obv_cfg.patience = 28;
+        }
         ExternalValData obv_ext_val;
         if (has_ext_val) {
           obv_ext_val.grid = &val_grid;
@@ -1201,12 +1268,12 @@ public:
         std::sort(feat_order.begin(), feat_order.end(), [&](int a, int b) {
           return (comb_score[a] != comb_score[b]) ? (comb_score[a] > comb_score[b]) : (a < b);
         });
-        int k_raw = std::min(d_cols, 12);
+        int k_raw = std::min(d_cols, (n_train >= 4000) ? 20 : 14);
         refine_raw_cols.assign(feat_order.begin(), feat_order.begin() + k_raw);
 
-        refine_psi_nn_src = (trunk.active_model && tr_res.train_psi_nn.cols() > 0)
-                                ? 1
-                                : ((direct_trunk.active_model && dir_res.train_psi_nn.cols() > 0) ? 2 : 0);
+        const bool dir_psi_ok = direct_trunk.active_model && dir_res.train_psi_nn.cols() > 0;
+        const bool res_psi_ok = trunk.active_model && tr_res.train_psi_nn.cols() > 0;
+        refine_psi_nn_src = (dir_psi_ok && (!res_psi_ok || s3_dir_blend >= 0.5)) ? 2 : (res_psi_ok ? 1 : 0);
         refine_uses_psi_nn = (refine_psi_nn_src != 0);
         refine_uses_sigma_res = trunk.active_model && (tr_res.train_sigma_nn.size() == n_train);
         refine_uses_sigma_dir = direct_trunk.active_model && (dir_res.train_sigma_nn.size() == n_train);
@@ -1235,7 +1302,7 @@ public:
         w2_cfg.lambda_l1 = 0.0;
         w2_cfg.max_depth = (n_train >= 12000) ? 4 : 3;
         w2_cfg.max_leaves = (n_train >= 12000) ? 14 : ((n_train >= 2000) ? 10 : 6);
-        w2_cfg.n_rounds = (n_train >= 12000) ? 120 : 80;
+        w2_cfg.n_rounds = (n_train >= 12000) ? 240 : ((n_train >= 4000) ? 180 : 120);
         if (eff_preset == 1) {
           w2_cfg.n_rounds = std::clamp(w2_cfg.n_rounds / 3, 12, 40);
         } else if (eff_preset == 2) {
@@ -1248,7 +1315,7 @@ public:
         w2_cfg.fold_perm_seed = cfg.seed + 907;
         w2_cfg.lambda_level = (n_train < 500) ? 10.0 : 6.0;
         w2_cfg.lambda_slope = (n_train < 500) ? 24.0 : 16.0;
-        w2_cfg.patience = (n_train >= 12000) ? 16 : 12;
+        w2_cfg.patience = (n_train >= 12000) ? 18 : 14;
         if (has_deadline) {
           w2_cfg.has_deadline = true;
           w2_cfg.deadline = deadline;
@@ -2043,7 +2110,7 @@ private:
       base_active[m] = (base_comps[m]->rows() == N && base_comps[m]->cols() == out_dim && base_comps[m]->size() > 0) &&
                        (base_comps[m]->cwiseAbs().maxCoeff() > 1e-12);
     }
-    cons_gate_src = base_active[2] ? 2 : 3;
+    cons_gate_src = (base_active[3] && (!base_active[2] || s3_dir_blend_prior >= 0.5)) ? 3 : 2;
 
     // Fit row-wise uncertainty gate standardization from SlopeTrees inter-fold spread
     Eigen::MatrixXd d6_gate = Eigen::MatrixXd::Zero(N, out_dim);
@@ -2173,6 +2240,10 @@ private:
       }
     }
     if (s3_dir_blend_prior > 1e-6 && comp_active[3] && (!comp_active[2] || s3_dir_blend_prior >= 0.10)) {
+      double pure_s3[6] = {w_prior[0], w_prior[1],
+                          comp_active[2] ? (1.0 - s3_dir_blend_prior) : 0.0,
+                          s3_dir_blend_prior, 0.0, 0.0};
+      try_prior_cand(pure_s3);
       double cand_w[6] = {w_prior[0], w_prior[1],
                           comp_active[2] ? (1.0 - s3_dir_blend_prior) : 0.0,
                           s3_dir_blend_prior, conservative_ext_val ? 0.0 : w_prior[4],

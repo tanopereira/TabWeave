@@ -129,6 +129,10 @@ struct TrunkConfig {
   math::LogFn log_fn = nullptr;
   bool has_deadline = false;
   std::chrono::steady_clock::time_point deadline{};
+  bool adaptive_plateau_lr = false; // Warmup + ReduceLROnPlateau with best-snapshot restore for DirectTabM
+  int max_lr_drops = 2;
+  int stage_patience = 8;
+  double ref_s2_loss = -1.0;        // Step-2 SlopeTrees active-metric work loss for Fold-0 attention probe
 };
 
 struct TrunkFitResult {
@@ -2277,7 +2281,9 @@ struct SubTrunk {
     int adam_step = 0;
     int steps_per_epoch = std::max(1, (n_tr + eff_batch - 1) / eff_batch);
     int total_steps_dir = std::max(1, cfg.max_epochs * steps_per_epoch);
-    int dir_warmup_steps = std::clamp(2 * steps_per_epoch, 1, std::max(1, total_steps_dir / 5));
+    int dir_warmup_steps = (!use_film && cfg.adaptive_plateau_lr)
+                               ? std::clamp(2 * steps_per_epoch, 1, std::max(1, 4 * steps_per_epoch))
+                               : std::clamp(2 * steps_per_epoch, 1, std::max(1, total_steps_dir / 5));
     int cycle1_epochs = std::max(4, cfg.max_epochs / 2);
     int cycle2_epochs = std::max(1, cfg.max_epochs - cycle1_epochs);
     int c1_steps = cycle1_epochs * steps_per_epoch;
@@ -2287,9 +2293,20 @@ struct SubTrunk {
     const float kEmaDecay = (steps_per_epoch <= 20) ? 0.96f : 0.985f;
     const float kDirEmaMax = (steps_per_epoch <= 20) ? 0.96f : 0.99f;
     const char* metric_lbl = math::loss_metric_name(task, use_ts);
+    double dir_lr_scale = 1.0;
+    int lr_drops = 0;
+    int stage_start_epoch = 0;
+    double stage_ref_loss = best_val_loss;
 
     auto compute_lr_mult = [&](int ep, int step_idx) -> double {
       if (!use_film) {
+        if (cfg.adaptive_plateau_lr) {
+          if (step_idx <= dir_warmup_steps) {
+            double w_prog = static_cast<double>(step_idx) / static_cast<double>(dir_warmup_steps);
+            return 0.10 + 0.90 * w_prog;
+          }
+          return dir_lr_scale;
+        }
         if (step_idx <= dir_warmup_steps) {
           double w_prog = static_cast<double>(step_idx) / static_cast<double>(dir_warmup_steps);
           return 0.10 + 0.90 * w_prog;
@@ -2349,7 +2366,9 @@ struct SubTrunk {
 
     int no_imp_c2 = 0;
     int no_imp_dir = 0;
-    const int dir_min_es_epoch = (n_va < 200) ? std::max(8, cfg.max_epochs / 5) : std::max(4, cfg.max_epochs / 6);
+    const int dir_min_es_epoch = (!use_film && cfg.adaptive_plateau_lr)
+                                     ? ((n_va < 200) ? 8 : 4)
+                                     : ((n_va < 200) ? std::max(8, cfg.max_epochs / 5) : std::max(4, cfg.max_epochs / 6));
 
     bool use_metal_ok = false;
 #ifdef TABWEAVE_USE_METAL
@@ -2457,8 +2476,18 @@ struct SubTrunk {
 
           if (!use_film) {
             if (checked_val) {
-              if (improved) no_imp_dir = 0;
-              else if (ep >= dir_min_es_epoch) no_imp_dir += (small_val ? 2 : 1);
+              if (cfg.adaptive_plateau_lr) {
+                double meaningful_eps = std::max(1e-6, 5e-4 * std::abs(stage_ref_loss));
+                if (best_val_loss < stage_ref_loss - meaningful_eps) {
+                  stage_ref_loss = best_val_loss;
+                  no_imp_dir = 0;
+                } else if (ep >= dir_min_es_epoch) {
+                  no_imp_dir += (small_val ? 2 : 1);
+                }
+              } else {
+                if (improved) no_imp_dir = 0;
+                else if (ep >= dir_min_es_epoch) no_imp_dir += (small_val ? 2 : 1);
+              }
             }
           } else if (ep >= cycle1_epochs && checked_val) {
             if (improved) no_imp_c2 = 0;
@@ -2479,10 +2508,40 @@ struct SubTrunk {
           }
 
           if (!use_film) {
-            if (no_imp_dir >= std::max(4, cfg.patience)) break;
+            if (cfg.adaptive_plateau_lr) {
+              if (no_imp_dir >= std::max(4, cfg.stage_patience)) {
+                if (lr_drops < cfg.max_lr_drops && best_epoch > stage_start_epoch) {
+                  ++lr_drops;
+                  dir_lr_scale *= 0.35;
+                  if (cfg.verbose >= 2) {
+                    double b_disp = (task == TaskType::Regression)
+                                        ? (std::sqrt(std::max(0.0, 2.0 * best_val_loss)) * y_scale)
+                                        : best_val_loss;
+                    math::log_line(cfg.log_fn,
+                                   "      [%s Fold %d] Plateau at ep %d -> LR drop #%d (scale=%.3f, best_ep=%d, Val=%.4f)\n",
+                                   cfg.log_label ? cfg.log_label : "DirectTabM",
+                                   fold_idx + 1, ep + 1, lr_drops, dir_lr_scale, best_epoch, b_disp);
+                  }
+                  stage_start_epoch = ep + 1;
+                  no_imp_dir = 0;
+                  stage_ref_loss = best_val_loss;
+                  adam_step = 0;
+                  mrunner.set_theta_and_init_ema(flat_best.data());
+                  mrunner.reset_first_moments();
+                } else {
+                  break;
+                }
+              }
+            } else if (no_imp_dir >= std::max(4, cfg.patience)) {
+              break;
+            }
           } else {
             if (ep < cycle1_epochs - 1 && ep >= 3 && best_epoch == 0 && checked_val &&
                 (!std::isfinite(val_loss) || val_loss > base_val_loss * 1.05)) {
+              break;
+            }
+            if (ep < cycle1_epochs - 1 && ep >= 5 && best_epoch == 0 && checked_val &&
+                (!std::isfinite(val_loss) || val_loss >= base_val_loss * 1.001)) {
               break;
             }
             if (ep == cycle1_epochs - 1) {
@@ -2800,8 +2859,18 @@ struct SubTrunk {
 
       if (!use_film) {
         if (checked_val) {
-          if (improved) no_imp_dir = 0;
-          else if (ep >= dir_min_es_epoch) no_imp_dir += (small_val ? 2 : 1);
+          if (cfg.adaptive_plateau_lr) {
+            double meaningful_eps = std::max(1e-6, 5e-4 * std::abs(stage_ref_loss));
+            if (best_val_loss < stage_ref_loss - meaningful_eps) {
+              stage_ref_loss = best_val_loss;
+              no_imp_dir = 0;
+            } else if (ep >= dir_min_es_epoch) {
+              no_imp_dir += (small_val ? 2 : 1);
+            }
+          } else {
+            if (improved) no_imp_dir = 0;
+            else if (ep >= dir_min_es_epoch) no_imp_dir += (small_val ? 2 : 1);
+          }
         }
       } else if (ep >= cycle1_epochs && checked_val) {
         if (improved) no_imp_c2 = 0;
@@ -2822,10 +2891,44 @@ struct SubTrunk {
       }
 
       if (!use_film) {
-        if (no_imp_dir >= std::max(4, cfg.patience)) break;
+        if (cfg.adaptive_plateau_lr) {
+          if (no_imp_dir >= std::max(4, cfg.stage_patience)) {
+            if (lr_drops < cfg.max_lr_drops && best_epoch > stage_start_epoch) {
+              ++lr_drops;
+              dir_lr_scale *= 0.35;
+              if (cfg.verbose >= 2) {
+                double b_disp = (task == TaskType::Regression)
+                                    ? (std::sqrt(std::max(0.0, 2.0 * best_val_loss)) * y_scale)
+                                    : best_val_loss;
+#ifdef _OPENMP
+#pragma omp critical(tw_log)
+#endif
+                math::log_line(cfg.log_fn,
+                               "      [%s Fold %d] Plateau at ep %d -> LR drop #%d (scale=%.3f, best_ep=%d, Val=%.4f)\n",
+                               cfg.log_label ? cfg.log_label : "DirectTabM",
+                               fold_idx + 1, ep + 1, lr_drops, dir_lr_scale, best_epoch, b_disp);
+              }
+              stage_start_epoch = ep + 1;
+              no_imp_dir = 0;
+              stage_ref_loss = best_val_loss;
+              adam_step = 0;
+              best_snap.restore(*this);
+              for (int ti = 0; ti < n_slots; ++ti) slots[ti].ema = slots[ti].param->val;
+              reset_first_moments();
+            } else {
+              break;
+            }
+          }
+        } else if (no_imp_dir >= std::max(4, cfg.patience)) {
+          break;
+        }
       } else {
         if (ep < cycle1_epochs - 1 && ep >= 3 && best_epoch == 0 && checked_val &&
             (!std::isfinite(val_loss) || val_loss > base_val_loss * 1.05)) {
+          break;
+        }
+        if (ep < cycle1_epochs - 1 && ep >= 5 && best_epoch == 0 && checked_val &&
+            (!std::isfinite(val_loss) || val_loss >= base_val_loss * 1.001)) {
           break;
         }
         if (ep == cycle1_epochs - 1) {
@@ -4192,28 +4295,71 @@ public:
     }
 #endif
 
+    auto apply_dir_f0_probe = [&](const ModulatedTrunk& tr, TrunkConfig& dyn_cfg) {
+      if (!tr.use_film_cfg && dyn_cfg.adaptive_plateau_lr && dyn_cfg.ref_s2_loss > 1e-12) {
+        double f0_loss = tr.fold_trunks[0].fold_best_val_loss;
+        if (std::isfinite(f0_loss)) {
+          double ratio = f0_loss / dyn_cfg.ref_s2_loss;
+          bool lagging_trees = (tr.task == TaskType::Regression) ? (ratio > 1.08) : (ratio > 1.035);
+          if (lagging_trees) {
+            dyn_cfg.max_lr_drops = std::min(dyn_cfg.max_lr_drops, 1);
+            dyn_cfg.stage_patience = std::max(4, (dyn_cfg.stage_patience * 2) / 3);
+            if (dyn_cfg.verbose >= 2) {
+              math::log_line(dyn_cfg.log_fn,
+                             "      [%s Fold-0 probe] val/s2=%.3f -> max_lr_drops=%d, stage_patience=%d\n",
+                             dyn_cfg.log_label ? dyn_cfg.log_label : "DirectTabM",
+                             ratio, dyn_cfg.max_lr_drops, dyn_cfg.stage_patience);
+            }
+          }
+        }
+      }
+    };
+
     auto run_seq = [&](ModulatedTrunk& tr, const InputBundle& bnd, const FitState& st,
                        bool par_slices, bool use_mtl) {
       int n_act_so_far = 0;
+      TrunkConfig dyn_cfg = st.cfg;
       for (int f = 0; f < tr.k_folds; ++f) {
-        if (st.cfg.has_deadline && f > 0 && std::chrono::steady_clock::now() >= st.cfg.deadline) break;
-        TrunkConfig fold_cfg = st.cfg;
+        if (dyn_cfg.has_deadline && f > 0 && std::chrono::steady_clock::now() >= dyn_cfg.deadline) break;
+        TrunkConfig fold_cfg = dyn_cfg;
         if (fold_cfg.has_deadline) {
           auto now = std::chrono::steady_clock::now();
           int rem_folds = std::max(1, tr.k_folds - f);
-          if (st.cfg.deadline > now) {
-            fold_cfg.deadline = now + (st.cfg.deadline - now) / rem_folds;
+          if (dyn_cfg.deadline > now) {
+            fold_cfg.deadline = now + (dyn_cfg.deadline - now) / rem_folds;
           } else {
             fold_cfg.deadline = now;
           }
         }
         const auto& va_use = st.es_va_rows.empty() ? st.va_rows[f] : st.es_va_rows;
+        auto t_f0 = std::chrono::steady_clock::now();
         tr.fold_trunks[f].train_fold(bnd.X_st_rm, bnd.ple_m_rm, bnd.ple_f_rm, bnd.X_per_rm, bnd.cat_b_rm, st.C_ctx_rm,
                                      tr.ple_mean, tr.ple_mult, st.y_work, st.base_work,
                                      st.tr_rows[f], va_use, tr.task, fold_cfg, st.eff_wd, st.huber_delta,
                                      st.out_lr_scale, st.seed + 1777 + f * 313, f, tr.y_std, par_slices,
                                      st.sample_weight, tr.n_cols, use_mtl);
+        if (st.cfg.verbose >= 2) {
+          double f_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_f0).count();
+          double f_val = (tr.task == TaskType::Regression)
+                             ? (std::sqrt(std::max(0.0, 2.0 * tr.fold_trunks[f].fold_best_val_loss)) * tr.y_std)
+                             : tr.fold_trunks[f].fold_best_val_loss;
+          math::log_line(st.cfg.log_fn,
+                         "      [%s Fold %d/%d] live done (%.1fs) | best_ep=%d | active=%d | Val=%.4f\n",
+                         st.cfg.log_label ? st.cfg.log_label : "ResidualMLP",
+                         f + 1, tr.k_folds, f_sec, tr.fold_trunks[f].best_epoch,
+                         tr.fold_trunks[f].active ? 1 : 0, f_val);
+        }
         if (tr.fold_trunks[f].active) n_act_so_far++;
+        if (tr.use_film_cfg && has_dir && f >= 1 && n_act_so_far == 0) {
+          if (st.cfg.verbose >= 2 && f + 1 < tr.k_folds) {
+            math::log_line(st.cfg.log_fn,
+                           "      [%s] short-circuiting remaining %d folds (0/%d active)\n",
+                           st.cfg.log_label ? st.cfg.log_label : "ResidualMLP",
+                           tr.k_folds - 1 - f, f + 1);
+          }
+          break;
+        }
+        if (f == 0) apply_dir_f0_probe(tr, dyn_cfg);
         int max_possible = n_act_so_far + (tr.k_folds - 1 - f);
         if (max_possible * 2 < tr.k_folds) break;
       }
@@ -4232,47 +4378,78 @@ public:
         ModulatedTrunk* trunk = nullptr;
         const InputBundle* bnd = nullptr;
         const FitState* st = nullptr;
+        const TrunkConfig* cfg = nullptr;
         int f = 0;
       };
-      std::vector<FoldTask> tasks;
-      if (!use_metal_res) {
-        for (int f = 0; f < res_trunk.k_folds; ++f) tasks.push_back({&res_trunk, &bundle_res, &st_res, f});
-      }
-      if (has_dir && !use_metal_dir) {
-        for (int f = 0; f < dir_trunk->k_folds; ++f) tasks.push_back({dir_trunk, &bundle_dir, &st_dir, f});
-      }
-      const int n_tasks = static_cast<int>(tasks.size());
+      auto run_cpu_tasks = [&](const std::vector<FoldTask>& tasks) {
+        const int n_tasks = static_cast<int>(tasks.size());
+        if (n_tasks == 0) return;
 #ifdef _OPENMP
-      const bool par = (omp_in_parallel() == 0) && (n_tasks >= 2) && (N >= 200);
+        const bool par = (omp_in_parallel() == 0) && (n_tasks >= 2) && (N >= 200);
 #pragma omp parallel if (par)
 #endif
-      {
+        {
 #ifdef _OPENMP
-        if (par) {
+          if (par) {
 #  if defined(TABWEAVE_HAS_ACCELERATE_THREAD_API)
-          if (__builtin_available(macOS 15.0, *)) {
-            BLASSetThreading(BLAS_THREADING_SINGLE_THREADED);
-          }
+            if (__builtin_available(macOS 15.0, *)) {
+              BLASSetThreading(BLAS_THREADING_SINGLE_THREADED);
+            }
 #  endif
-        }
+          }
 #endif
 #ifdef _OPENMP
 #pragma omp for schedule(dynamic, 1)
 #endif
-        for (int ti = 0; ti < n_tasks; ++ti) {
-          ModulatedTrunk* tr = tasks[ti].trunk;
-          const InputBundle* bnd = tasks[ti].bnd;
-          const FitState* st = tasks[ti].st;
-          int f = tasks[ti].f;
-          if (st->cfg.has_deadline && f > 0 && std::chrono::steady_clock::now() >= st->cfg.deadline) continue;
-          const auto& va_use = st->es_va_rows.empty() ? st->va_rows[f] : st->es_va_rows;
-          tr->fold_trunks[f].train_fold(bnd->X_st_rm, bnd->ple_m_rm, bnd->ple_f_rm, bnd->X_per_rm, bnd->cat_b_rm, st->C_ctx_rm,
-                                        tr->ple_mean, tr->ple_mult, st->y_work, st->base_work,
-                                        st->tr_rows[f], va_use, tr->task, st->cfg, st->eff_wd, st->huber_delta,
-                                        st->out_lr_scale, st->seed + 1777 + f * 313, f, tr->y_std, false,
-                                        st->sample_weight, tr->n_cols, false);
+          for (int ti = 0; ti < n_tasks; ++ti) {
+            ModulatedTrunk* tr = tasks[ti].trunk;
+            const InputBundle* bnd = tasks[ti].bnd;
+            const FitState* st = tasks[ti].st;
+            const TrunkConfig* fcfg = tasks[ti].cfg;
+            int f = tasks[ti].f;
+            if (fcfg->has_deadline && f > 0 && std::chrono::steady_clock::now() >= fcfg->deadline) continue;
+            const auto& va_use = st->es_va_rows.empty() ? st->va_rows[f] : st->es_va_rows;
+            tr->fold_trunks[f].train_fold(bnd->X_st_rm, bnd->ple_m_rm, bnd->ple_f_rm, bnd->X_per_rm, bnd->cat_b_rm, st->C_ctx_rm,
+                                          tr->ple_mean, tr->ple_mult, st->y_work, st->base_work,
+                                          st->tr_rows[f], va_use, tr->task, *fcfg, st->eff_wd, st->huber_delta,
+                                          st->out_lr_scale, st->seed + 1777 + f * 313, f, tr->y_std, false,
+                                          st->sample_weight, tr->n_cols, false);
+          }
+        }
+      };
+
+      std::vector<FoldTask> stage_a;
+      if (!use_metal_res) {
+        if (res_trunk.k_folds >= 1) stage_a.push_back({&res_trunk, &bundle_res, &st_res, &st_res.cfg, 0});
+        if (res_trunk.k_folds >= 2 && res_trunk.use_film_cfg && has_dir) {
+          stage_a.push_back({&res_trunk, &bundle_res, &st_res, &st_res.cfg, 1});
         }
       }
+      if (has_dir && !use_metal_dir && dir_trunk->k_folds >= 1) {
+        stage_a.push_back({dir_trunk, &bundle_dir, &st_dir, &st_dir.cfg, 0});
+      }
+      run_cpu_tasks(stage_a);
+
+      bool skip_res_rest = (!use_metal_res && res_trunk.use_film_cfg && has_dir && res_trunk.k_folds >= 2 &&
+                            !res_trunk.fold_trunks[0].active && !res_trunk.fold_trunks[1].active);
+      TrunkConfig dyn_cfg_dir = st_dir.cfg;
+      if (has_dir && !use_metal_dir && dir_trunk->k_folds >= 1) {
+        apply_dir_f0_probe(*dir_trunk, dyn_cfg_dir);
+      }
+
+      std::vector<FoldTask> stage_b;
+      if (!use_metal_res && !skip_res_rest) {
+        int start_f = (res_trunk.k_folds >= 2 && res_trunk.use_film_cfg && has_dir) ? 2 : 1;
+        for (int f = start_f; f < res_trunk.k_folds; ++f) {
+          stage_b.push_back({&res_trunk, &bundle_res, &st_res, &st_res.cfg, f});
+        }
+      }
+      if (has_dir && !use_metal_dir) {
+        for (int f = 1; f < dir_trunk->k_folds; ++f) {
+          stage_b.push_back({dir_trunk, &bundle_dir, &st_dir, &dyn_cfg_dir, f});
+        }
+      }
+      if (!stage_b.empty()) run_cpu_tasks(stage_b);
     }
 
     out_res = res_trunk.finalize_fit(bundle_res, st_res, parallel_within_fold, psi0_anchor);

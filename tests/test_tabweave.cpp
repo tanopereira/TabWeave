@@ -2515,27 +2515,44 @@ void run_test17_wave8_beast_mode() {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  std::setvbuf(stdout, nullptr, _IONBF, 0);
+  auto to_lower_ascii = [](std::string s) {
+    for (char& c : s) {
+      if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return s;
+  };
+  auto should_run = [&](int id, const char* name) -> bool {
+    if (argc <= 1) return true;
+    std::string sid = std::to_string(id);
+    std::string lname = to_lower_ascii(name);
+    for (int i = 1; i < argc; ++i) {
+      std::string arg = to_lower_ascii(argv[i]);
+      if (arg == sid || lname.find(arg) != std::string::npos) return true;
+    }
+    return false;
+  };
   std::printf("=== TabWeave Diagnostic Test Suite ===\n");
-  run_test1_xor_regime();
-  run_test2_piecewise_smooth_missing();
-  run_test3_binary_multiclass_capi();
-  run_test4_ts_refinement_and_determinism();
-  run_test5_attention_discrete_and_gating();
-  run_test6_large_determinism_and_hi_card();
-  run_test7_fisher_cat_and_imbalanced_large_det();
-  run_test8_capi_safety_and_edge_cases();
-  run_test9_wave2_chunked_cat_and_mode_grid();
-  run_test10_wave4_direct_tabm_obv_and_multiclass();
-  run_test11_wave5b_fitness_upgrades();
-  run_test12_wave5c_production();
-  run_test13_wave6a_hpo_and_cooldown();
-  run_test14_wave6b_explicit_categoricals_and_qnorm();
-  run_test15_wave6c_runtime_se_and_surrogate();
+  if (should_run(1, "xor_regime")) run_test1_xor_regime();
+  if (should_run(2, "piecewise_smooth_missing")) run_test2_piecewise_smooth_missing();
+  if (should_run(3, "binary_multiclass_capi")) run_test3_binary_multiclass_capi();
+  if (should_run(4, "ts_refinement_and_determinism")) run_test4_ts_refinement_and_determinism();
+  if (should_run(5, "attention_discrete_and_gating")) run_test5_attention_discrete_and_gating();
+  if (should_run(6, "large_determinism_and_hi_card")) run_test6_large_determinism_and_hi_card();
+  if (should_run(7, "fisher_cat_and_imbalanced_large_det")) run_test7_fisher_cat_and_imbalanced_large_det();
+  if (should_run(8, "capi_safety_and_edge_cases")) run_test8_capi_safety_and_edge_cases();
+  if (should_run(9, "wave2_chunked_cat_and_mode_grid")) run_test9_wave2_chunked_cat_and_mode_grid();
+  if (should_run(10, "wave4_direct_tabm_obv_and_multiclass")) run_test10_wave4_direct_tabm_obv_and_multiclass();
+  if (should_run(11, "wave5b_fitness_upgrades")) run_test11_wave5b_fitness_upgrades();
+  if (should_run(12, "wave5c_production")) run_test12_wave5c_production();
+  if (should_run(13, "wave6a_hpo_and_cooldown")) run_test13_wave6a_hpo_and_cooldown();
+  if (should_run(14, "wave6b_explicit_categoricals_and_qnorm")) run_test14_wave6b_explicit_categoricals_and_qnorm();
+  if (should_run(15, "wave6c_runtime_se_and_surrogate")) run_test15_wave6c_runtime_se_and_surrogate();
 #ifdef TABWEAVE_USE_METAL
-  run_test16_metal_parity_and_benchmark();
+  if (should_run(16, "metal_parity_and_benchmark")) run_test16_metal_parity_and_benchmark();
 #endif
-  run_test17_wave8_beast_mode();
+  if (should_run(17, "wave8_beast_mode")) run_test17_wave8_beast_mode();
   std::printf("=== ALL TESTS PASSED ===\n");
   return 0;
 }
