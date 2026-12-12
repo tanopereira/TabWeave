@@ -93,6 +93,7 @@ _INT_HP_KEYS = frozenset(
         "seed",
         "verbose",
         "k_folds",
+        "active_folds",
         "max_depth",
         "max_leaves",
         "n_rounds",
@@ -272,6 +273,8 @@ def _align_multiclass_proba(probs: Any, classes: List[Any], num_classes: Optiona
                 dst_j = int(cls_val)
                 if 0 <= dst_j < int(num_classes):
                     out[:, dst_j] = arr[:, src_j]
+            if np.isnan(arr).any():
+                out[np.isnan(arr).any(axis=1), :] = np.nan
             return out
         return np.ascontiguousarray(arr, dtype=np.float64)
     return probs

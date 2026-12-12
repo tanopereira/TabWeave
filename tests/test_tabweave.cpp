@@ -2523,7 +2523,7 @@ void run_test18_standalone_glt() {
     std::normal_distribution<float> nf(0.0f, 1.0f);
     for (int task_i : {0, 2}) {
       const tabweave::TaskType task = (task_i == 0) ? tabweave::TaskType::Regression : tabweave::TaskType::Multiclass;
-      const int C = (task_i == 0) ? 1 : 3;
+      const int C = (task_i == 0) ? 1 : 5;
       const int B = 8, R = 14, P_c = 3, M_c = 2, D_t = 2, C_n = 2;
       const int D_in = P_c + D_t;
       const int r_t = 2, emb = 3, hid = 4;
@@ -2533,6 +2533,8 @@ void run_test18_standalone_glt() {
       H.d_tot = M_c + P_c + emb + D_t; H.top_k = 10;
       H.tang_chan_idx = {0, 1};
       H.tau_gate = 0.25; H.reg_p0 = 0.04;
+      H.reg_p0_c = Eigen::VectorXd::LinSpaced(C, 0.02, 0.08);
+      H.reg_pt_c = Eigen::VectorXd::LinSpaced(C, 0.5, 1.5);
       H.W1.resize(hid, D_in); for (int i = 0; i < H.W1.size(); ++i) H.W1.data()[i] = 0.4f * nf(rng);
       H.b1.resize(hid); for (int i = 0; i < H.b1.size(); ++i) H.b1.data()[i] = 0.2f * nf(rng);
       H.W2.resize(emb, hid); for (int i = 0; i < H.W2.size(); ++i) H.W2.data()[i] = 0.35f * nf(rng);
@@ -2563,7 +2565,15 @@ void run_test18_standalone_glt() {
       for (int i = 0; i < R * C_n; ++i) lm_ns[i] = static_cast<uint16_t>(rng() % 4);
 
       Eigen::MatrixXd eta_q = Eigen::MatrixXd::Zero(B, C);
-      Eigen::VectorXd y_q(B), lm_h = Eigen::VectorXd::Ones(R);
+      Eigen::VectorXd y_q(B);
+      Eigen::MatrixXd lm_h = Eigen::MatrixXd::Ones(R, C);
+      if (C > 1) {
+        for (int i = 0; i < R; ++i) {
+          for (int c = 0; c < C; ++c) {
+            lm_h(i, c) = 0.05 + 0.20 * static_cast<double>((i + c) % 4) / 3.0;
+          }
+        }
+      }
       Eigen::MatrixXd lm_g(R, C);
       for (int i = 0; i < B; ++i) y_q(i) = (C == 1) ? static_cast<double>(nf(rng)) : static_cast<double>(rng() % C);
       for (int i = 0; i < R; ++i) {
@@ -2745,6 +2755,366 @@ void run_test18_standalone_glt() {
     check_cond(rc == 0 && std::abs(sum_p0 - 1.0) < 1e-6, "Test18c glt_fit_predict Multiclass C ABI works cleanly");
     check_cond(glt_create(-1, 1, 2, 42) == nullptr && glt_predict(nullptr, X_mc_te.data(), 1, 4, mc_out.data()) == -1,
                "Test18c GLT C ABI safely rejects invalid arguments");
+
+    // C=10 Multiclass Gaussian cluster benchmark: exercises C>8 MGS sketch, per-class IRLS, 1T==8T, GLTV1 v4
+    const int N_tr10 = 500, N_te10 = 100, D10 = 10, C10 = 10;
+    std::vector<double> X_mc10(N_tr10 * D10), y_mc10(N_tr10), X_mc10_te(N_te10 * D10), y_mc10_te(N_te10);
+    std::mt19937 rng10(18310);
+    std::normal_distribution<double> nf10(0.0, 0.35);
+    auto gen_clusters10 = [&](int N, std::vector<double>& X, std::vector<double>& y) {
+      for (int i = 0; i < N; ++i) {
+        int cls = i % C10;
+        y[i] = static_cast<double>(cls);
+        for (int j = 0; j < D10; ++j) {
+          double mu = (j == cls) ? 2.8 : (((j + 1) % C10 == cls) ? 1.2 : 0.0);
+          X[static_cast<size_t>(j) * N + i] = mu + nf10(rng10);
+        }
+      }
+    };
+    gen_clusters10(N_tr10, X_mc10, y_mc10);
+    gen_clusters10(N_te10, X_mc10_te, y_mc10_te);
+
+    tabweave::GLTConfig mc10_cfg1;
+    mc10_cfg1.task = tabweave::TaskType::Multiclass;
+    mc10_cfg1.num_classes = C10;
+    mc10_cfg1.n_threads = 1;
+    mc10_cfg1.seed = 18399;
+    tabweave::GeodesicTransport g10_1;
+    g10_1.fit(X_mc10.data(), y_mc10.data(), N_tr10, D10, mc10_cfg1);
+
+    tabweave::GLTConfig mc10_cfg8 = mc10_cfg1;
+    mc10_cfg8.n_threads = 8;
+    tabweave::GeodesicTransport g10_8;
+    g10_8.fit(X_mc10.data(), y_mc10.data(), N_tr10, D10, mc10_cfg8);
+
+    Eigen::MatrixXd p10_1 = g10_1.predict(X_mc10_te.data(), N_te10, D10);
+    Eigen::MatrixXd p10_8 = g10_8.predict(X_mc10_te.data(), N_te10, D10);
+    std::vector<uint8_t> blob10 = g10_8.serialize();
+    tabweave::GeodesicTransport g10_des = tabweave::GeodesicTransport::deserialize(blob10.data(), blob10.size());
+    Eigen::MatrixXd p10_des = g10_des.predict(X_mc10_te.data(), N_te10, D10);
+
+    int corr10 = 0;
+    double max_row_sum_err10 = 0.0;
+    for (int i = 0; i < N_te10; ++i) {
+      int best_c = 0;
+      double rsum = 0.0;
+      for (int c = 0; c < C10; ++c) {
+        rsum += p10_8(i, c);
+        if (p10_8(i, c) > p10_8(i, best_c)) best_c = c;
+      }
+      max_row_sum_err10 = std::max(max_row_sum_err10, std::abs(rsum - 1.0));
+      if (best_c == static_cast<int>(y_mc10_te[i])) ++corr10;
+    }
+    double acc10 = static_cast<double>(corr10) / N_te10;
+    double d10_thr = (p10_1 - p10_8).cwiseAbs().maxCoeff();
+    double d10_ser = (p10_8 - p10_des).cwiseAbs().maxCoeff();
+    std::printf("  Test18c (C=10 Multiclass) -> acc=%.3f, row_sum_err=%.2e, |1T-8T|=%.3e, |ser|=%.3e\n",
+                acc10, max_row_sum_err10, d10_thr, d10_ser);
+    check_cond(g10_8.out_dim == C10 && acc10 > 0.60 && max_row_sum_err10 < 1e-6,
+               "Test18c C=10 GLT classifies multiclass clusters accurately");
+    check_cond(d10_thr == 0.0 && d10_ser == 0.0,
+               "Test18c C=10 GLT is bitwise identical 1T==8T and GLTV1 v4 serialization");
+  }
+}
+
+void run_test19_multifidelity_and_master_weaver_v3() {
+  std::printf("\n[Test 19] Multi-Fidelity active_folds & Master Weaver v3 + TWV1 v6...\n");
+
+  // 19a. active_folds + NaN OOF contract across Regression, Binary, Multiclass C=4 (C++ & C ABI)
+  {
+    const int N_tr = 240, N_te = 60, D = 8;
+    std::mt19937 rng(19100);
+    std::normal_distribution<double> nf(0.0, 1.0);
+    auto make_X = [&](int N) {
+      std::vector<double> X(static_cast<size_t>(N) * D);
+      for (int j = 0; j < D; ++j)
+        for (int i = 0; i < N; ++i)
+          X[static_cast<size_t>(j) * N + i] = nf(rng);
+      return X;
+    };
+    std::vector<double> X_tr = make_X(N_tr), X_te = make_X(N_te);
+    std::vector<double> y_reg(N_tr), y_bin(N_tr), y_mc(N_tr);
+    for (int i = 0; i < N_tr; ++i) {
+      double s = 1.5 * X_tr[i] - 1.1 * X_tr[N_tr + i] + 0.5 * X_tr[2 * N_tr + i];
+      y_reg[i] = s + 0.1 * nf(rng);
+      y_bin[i] = (s > 0.0) ? 1.0 : 0.0;
+      double a0 = X_tr[i], a1 = X_tr[N_tr + i], a2 = X_tr[2 * N_tr + i], a3 = X_tr[3 * N_tr + i];
+      int cls = 0;
+      double best_v = a0;
+      if (a1 > best_v) { best_v = a1; cls = 1; }
+      if (a2 > best_v) { best_v = a2; cls = 2; }
+      if (a3 > best_v) { cls = 3; }
+      y_mc[i] = static_cast<double>(cls);
+    }
+
+    for (int task_i : {0, 1, 2}) {
+      tabweave::TaskType task = (task_i == 0)
+                                    ? tabweave::TaskType::Regression
+                                    : ((task_i == 1) ? tabweave::TaskType::Binary : tabweave::TaskType::Multiclass);
+      const int C = (task_i == 2) ? 4 : 1;
+      const double* y_ptr = (task_i == 0) ? y_reg.data() : ((task_i == 1) ? y_bin.data() : y_mc.data());
+
+      tabweave::ModelConfig mcfg;
+      mcfg.task = task;
+      mcfg.num_classes = (task_i == 2) ? C : 2;
+      mcfg.preset = 1;
+      mcfg.k_folds = 5;
+      mcfg.active_folds = 2;
+      mcfg.surrogate_mode = true;
+      mcfg.n_threads = 2;
+      mcfg.seed = 19101 + task_i;
+      tabweave::TabWeaveModel tw;
+      tw.fit(X_tr.data(), y_ptr, N_tr, D, mcfg);
+
+      int tw_fin = 0, tw_nan = 0;
+      bool tw_consistent = true;
+      for (int i = 0; i < N_tr; ++i) {
+        bool row_fin = tw.train_oof_preds.row(i).allFinite();
+        bool row_nan = true;
+        for (int c = 0; c < C; ++c) {
+          if (!std::isnan(tw.train_oof_preds(i, c))) row_nan = false;
+        }
+        if (row_fin) ++tw_fin;
+        else if (row_nan) ++tw_nan;
+        else tw_consistent = false;
+      }
+      Eigen::MatrixXd tw_pte, tw_se;
+      Eigen::VectorXd tw_vse;
+      tw.predict_with_se(X_te.data(), N_te, D, tw_pte, tw_vse);
+
+      tabweave::GLTConfig gcfg;
+      gcfg.task = task;
+      gcfg.num_classes = (task_i == 2) ? C : 2;
+      gcfg.preset = 1;
+      gcfg.k_folds = 5;
+      gcfg.active_folds = 2;
+      gcfg.surrogate_mode = true;
+      gcfg.n_threads = 2;
+      gcfg.seed = 19111 + task_i;
+      tabweave::GeodesicTransport glt;
+      glt.fit(X_tr.data(), y_ptr, N_tr, D, gcfg);
+
+      int glt_fin = 0, glt_nan = 0;
+      bool glt_consistent = true;
+      for (int i = 0; i < N_tr; ++i) {
+        bool row_fin = glt.train_oof_preds.row(i).allFinite() && std::isfinite(glt.train_oof_neff(i));
+        bool row_nan = std::isnan(glt.train_oof_neff(i));
+        for (int c = 0; c < C; ++c) {
+          if (!std::isnan(glt.train_oof_preds(i, c))) row_nan = false;
+        }
+        if (row_fin) ++glt_fin;
+        else if (row_nan) ++glt_nan;
+        else glt_consistent = false;
+      }
+      Eigen::MatrixXd glt_pte;
+      Eigen::VectorXd glt_vse, glt_vneff;
+      glt.predict_with_se(X_te.data(), N_te, D, glt_pte, glt_vse, &glt_vneff);
+
+      std::printf("  Test19a C++ (task=%d) -> tw_fin=%d/%d, glt_fin=%d/%d\n",
+                  task_i, tw_fin, N_tr, glt_fin, N_tr);
+      check_cond(tw_consistent && tw_fin + tw_nan == N_tr && tw_fin >= 85 && tw_fin <= 110,
+                 "Test19a TabWeaveModel active_folds=2/5 NaN OOF contract holds");
+      check_cond(glt_consistent && glt_fin + glt_nan == N_tr && glt_fin >= 85 && glt_fin <= 110,
+                 "Test19a GeodesicTransport active_folds=2/5 NaN OOF & Neff contract holds");
+      check_cond(tw_pte.allFinite() && (tw_vse.array() > 0.0).all() && tw_vse.allFinite(),
+                 "Test19a TabWeaveModel test predictions & SE remain 100% finite");
+      check_cond(glt_pte.allFinite() && (glt_vse.array() > 0.0).all() && glt_vneff.allFinite(),
+                 "Test19a GLT test predictions, SE & Neff remain 100% finite");
+    }
+
+    // C ABI contract with active_folds = 1 out of 5 on Binary
+    tabweave_handle h = tabweave_create(1, 5, 2, 2, 19150);
+    check_cond(h != nullptr && tabweave_set_runtime_options(h, 0, 5, 0.0, 1) == 0 &&
+                   tabweave_set_active_folds(h, 1) == 0 &&
+                   tabweave_fit(h, X_tr.data(), y_bin.data(), N_tr, D) == 0,
+               "Test19a TabWeave C ABI active_folds=1/5 fit succeeds");
+    std::vector<double> c_tw_oof(N_tr, 0.0), c_tw_pte(N_te, 0.0);
+    check_cond(tabweave_get_oof(h, c_tw_oof.data(), N_tr, 1) == 0 &&
+                   tabweave_predict(h, X_te.data(), N_te, D, c_tw_pte.data()) == 0,
+               "Test19a TabWeave C ABI get_oof & predict succeed");
+    int c_tw_fin = 0, c_tw_nan = 0;
+    for (double v : c_tw_oof) { if (std::isfinite(v)) ++c_tw_fin; else if (std::isnan(v)) ++c_tw_nan; }
+    bool c_tw_te_fin = std::all_of(c_tw_pte.begin(), c_tw_pte.end(), [](double v) { return std::isfinite(v); });
+    check_cond(c_tw_fin + c_tw_nan == N_tr && c_tw_fin >= 36 && c_tw_fin <= 60 && c_tw_te_fin,
+               "Test19a TabWeave C ABI active_folds=1/5 returns ~1/5 finite, ~4/5 NaN, finite test preds");
+    tabweave_destroy(h);
+
+    glt_handle gh = glt_create(1, 2, 2, 19151);
+    check_cond(gh != nullptr && glt_set_runtime_options(gh, 0, 5, 0.0, 1) == 0 &&
+                   glt_set_active_folds(gh, 1) == 0 &&
+                   glt_fit(gh, X_tr.data(), y_bin.data(), N_tr, D) == 0,
+               "Test19a GLT C ABI active_folds=1/5 fit succeeds");
+    std::vector<double> c_glt_oof(N_tr, 0.0), c_glt_neff(N_tr, 0.0), c_glt_pte(N_te, 0.0);
+    check_cond(glt_get_oof(gh, c_glt_oof.data(), N_tr, 1) == 0 &&
+                   glt_get_oof_neff(gh, c_glt_neff.data(), N_tr) == 0 &&
+                   glt_predict(gh, X_te.data(), N_te, D, c_glt_pte.data()) == 0,
+               "Test19a GLT C ABI get_oof, get_oof_neff & predict succeed");
+    int c_glt_fin = 0, c_glt_nan = 0;
+    for (int i = 0; i < N_tr; ++i) {
+      if (std::isfinite(c_glt_oof[i]) && std::isfinite(c_glt_neff[i])) ++c_glt_fin;
+      else if (std::isnan(c_glt_oof[i]) && std::isnan(c_glt_neff[i])) ++c_glt_nan;
+    }
+    bool c_glt_te_fin = std::all_of(c_glt_pte.begin(), c_glt_pte.end(), [](double v) { return std::isfinite(v); });
+    check_cond(c_glt_fin + c_glt_nan == N_tr && c_glt_fin >= 36 && c_glt_fin <= 60 && c_glt_te_fin,
+               "Test19a GLT C ABI active_folds=1/5 returns ~1/5 finite, ~4/5 NaN, finite test preds");
+    glt_destroy(gh);
+  }
+
+  // 19b. Master Weaver v3 + TWV1 v6 parity + 1T==8T + Noise UCB pruning
+  {
+    std::mt19937 rng(19200);
+    std::normal_distribution<double> nf(0.0, 1.0);
+    std::normal_distribution<double> noise(0.0, 0.08);
+    const int N_tr = 500, N_te = 150, D = 8;
+    std::vector<double> X_tr(N_tr * D), y_tr(N_tr), X_te(N_te * D), y_te(N_te);
+    auto surface_fn = [](double x0, double x1, double x2, double x3) {
+      return 3.0 * std::exp(-0.35 * (x0 * x0 + x1 * x1)) +
+             1.6 * std::sin(1.4 * x2) + 0.8 * std::cos(1.2 * x3);
+    };
+    auto gen_surf = [&](int N, std::vector<double>& X, std::vector<double>& y, bool add_noise) {
+      for (int i = 0; i < N; ++i) {
+        for (int j = 0; j < D; ++j) X[static_cast<size_t>(j) * N + i] = nf(rng);
+        y[i] = surface_fn(X[i], X[N + i], X[2 * N + i], X[3 * N + i]) + (add_noise ? noise(rng) : 0.0);
+      }
+    };
+    gen_surf(N_tr, X_tr, y_tr, true);
+    gen_surf(N_te, X_te, y_te, false);
+
+    tabweave::ModelConfig c1;
+    c1.task = tabweave::TaskType::Regression;
+    c1.n_threads = 1;
+    c1.seed = 42;
+    tabweave::TabWeaveModel m1;
+    m1.fit(X_tr.data(), y_tr.data(), N_tr, D, c1);
+
+    tabweave::ModelConfig c8 = c1;
+    c8.n_threads = 8;
+    tabweave::TabWeaveModel m8;
+    m8.fit(X_tr.data(), y_tr.data(), N_tr, D, c8);
+
+    Eigen::MatrixXd p1 = m1.predict(X_te.data(), N_te, D);
+    Eigen::MatrixXd p8 = m8.predict(X_te.data(), N_te, D);
+    double r2 = tabweave::math::compute_r2(N_te, y_te.data(), p8.data());
+    double d_thr = (p1 - p8).cwiseAbs().maxCoeff();
+
+    std::vector<uint8_t> blob = m8.serialize();
+    tabweave::TabWeaveModel m_des = tabweave::TabWeaveModel::deserialize(blob.data(), blob.size());
+    Eigen::MatrixXd p_des = m_des.predict(X_te.data(), N_te, D);
+    double d_ser = (p8 - p_des).cwiseAbs().maxCoeff();
+
+    std::printf("  Test19b (Smooth Radial Surface) -> R2=%.4f, glt_act=%d, w_glt=%.2f, |1T-8T|=%.3e, |ser|=%.3e\n",
+                r2, m8.glt_specialist_active ? 1 : 0, m8.cons_w_glt, d_thr, d_ser);
+    check_cond(r2 > 0.90, "Test19b Master Weaver v3 achieves R2 > 0.90 on smooth radial surface");
+    check_cond(d_thr == 0.0, "Test19b TabWeave v3 is bitwise identical 1T vs 8T (0.0)");
+    check_cond(d_ser == 0.0, "Test19b TabWeave TWV1 v6 serialization round-trip is bitwise exact (0.0)");
+
+    if (!m8.glt_specialist_active) {
+      tabweave::TabWeaveModel m_glt = m8;
+      tabweave::EncodedGrid tg = m_glt.grid_spec.encode(X_tr.data(), N_tr, D, false);
+      std::vector<int> folds = tabweave::math::make_stratified_folds(y_tr.data(), c8.task, N_tr, 5, 42);
+      Eigen::MatrixXd emb_base_eta = m_glt.anchor.predict_eta(tg);
+      auto gres = m_glt.glt_specialist.fit_embedded(
+          c8.task, 1, 2, 123, 0, m_glt.grid_spec, tg, y_tr.data(), N_tr,
+          folds, 5, 5, emb_base_eta);
+      if (gres.active) {
+        m_glt.glt_specialist_active = true;
+        m_glt.cons_w_glt = 0.25;
+        m_glt.cons_w_neff_gate = 0.10;
+        std::vector<uint8_t> b_emb = m_glt.serialize();
+        tabweave::TabWeaveModel m_emb_des = tabweave::TabWeaveModel::deserialize(b_emb.data(), b_emb.size());
+        Eigen::MatrixXd pa = m_glt.predict(X_te.data(), N_te, D);
+        Eigen::MatrixXd pb = m_emb_des.predict(X_te.data(), N_te, D);
+        check_cond((pa - pb).cwiseAbs().maxCoeff() == 0.0 && m_emb_des.glt_specialist_active,
+                   "Test19b TWV1 v6 round-trip with embedded GLT blob is bitwise exact");
+      }
+    }
+
+    // Pure noise dataset -> UCB Fold-Racing must prune GLT specialist without OOF blowup
+    const int N_noise = 300, D_noise = 10;
+    std::vector<double> X_n(N_noise * D_noise), y_n(N_noise);
+    for (int j = 0; j < D_noise; ++j)
+      for (int i = 0; i < N_noise; ++i)
+        X_n[static_cast<size_t>(j) * N_noise + i] = nf(rng);
+    for (int i = 0; i < N_noise; ++i) y_n[i] = nf(rng);
+
+    tabweave::ModelConfig cn;
+    cn.task = tabweave::TaskType::Regression;
+    cn.n_threads = 2;
+    cn.seed = 19299;
+    tabweave::TabWeaveModel m_noise;
+    m_noise.fit(X_n.data(), y_n.data(), N_noise, D_noise, cn);
+    double noise_oof_r2 = tabweave::math::compute_r2(N_noise, y_n.data(), m_noise.train_oof_preds.data());
+    std::printf("  Test19b (Pure Noise) -> glt_act=%d, w_glt=%.3f, OOF_R2=%.4f\n",
+                m_noise.glt_specialist_active ? 1 : 0, m_noise.cons_w_glt, noise_oof_r2);
+    check_cond(!m_noise.glt_specialist_active && std::abs(m_noise.cons_w_glt) < 1e-12 && noise_oof_r2 > -0.15,
+               "Test19b UCB Fold-Racing prunes GLT on pure noise and avoids OOF blowup");
+  }
+
+  // Test 19c: v3.1 Near-duplicate entity cluster-aware grouped CV + 1T vs 8T parity
+  {
+    std::mt19937 rng_c(19301);
+    std::normal_distribution<double> nc(0.0, 1.0);
+    const int n_rep = 4, n_g_tr = 60, n_g_te = 20, D_c = 10;
+    const int N_tr = n_g_tr * n_rep, N_te = n_g_te * n_rep;
+    auto gen_grouped = [&](int n_grp, std::vector<double>& X, std::vector<double>& y) {
+      const int N = n_grp * n_rep;
+      X.resize(static_cast<size_t>(N) * D_c);
+      y.resize(N);
+      for (int g = 0; g < n_grp; ++g) {
+        double base[10];
+        for (int j = 0; j < D_c; ++j) base[j] = nc(rng_c);
+        double score = 1.5 * base[0] - 1.2 * base[1] + 0.8 * base[0] * base[2];
+        double label = (score > 0.0) ? 1.0 : 0.0;
+        for (int r = 0; r < n_rep; ++r) {
+          int row = g * n_rep + r;
+          for (int j = 0; j < D_c; ++j) {
+            X[static_cast<size_t>(j) * N + row] = base[j] + 0.03 * nc(rng_c);
+          }
+          y[row] = label;
+        }
+      }
+    };
+    std::vector<double> X_tr, y_tr, X_te, y_te;
+    gen_grouped(n_g_tr, X_tr, y_tr);
+    gen_grouped(n_g_te, X_te, y_te);
+
+    static std::string t19c_logs;
+    t19c_logs.clear();
+    auto cap_log = [](const char* msg) {
+      if (msg) t19c_logs += msg;
+    };
+
+    tabweave::ModelConfig c1;
+    c1.task = tabweave::TaskType::Binary;
+    c1.n_threads = 1;
+    c1.seed = 19301;
+    c1.verbose = 1;
+    c1.log_fn = cap_log;
+    tabweave::TabWeaveModel m1;
+    m1.fit(X_tr.data(), y_tr.data(), N_tr, D_c, c1);
+    Eigen::MatrixXd p1 = m1.predict(X_te.data(), N_te, D_c);
+
+    tabweave::ModelConfig c8 = c1;
+    c8.n_threads = 8;
+    c8.verbose = 0;
+    c8.log_fn = nullptr;
+    tabweave::TabWeaveModel m8;
+    m8.fit(X_tr.data(), y_tr.data(), N_tr, D_c, c8);
+    Eigen::MatrixXd p8 = m8.predict(X_te.data(), N_te, D_c);
+
+    int correct = 0;
+    for (int i = 0; i < N_te; ++i) {
+      int pred = (p1(i, 0) >= 0.5) ? 1 : 0;
+      if (pred == static_cast<int>(y_te[i])) ++correct;
+    }
+    double acc = static_cast<double>(correct) / static_cast<double>(N_te);
+    double diff_1v8 = (p1 - p8).cwiseAbs().maxCoeff();
+    bool has_grp_log =
+        (t19c_logs.find("Detected near-duplicate entity clusters -> using grouped") != std::string::npos);
+    std::printf("  Test19c (4-rep Entity Clusters) -> grouped_log=%d, acc=%.4f, 1Tvs8T=%.2e\n",
+                has_grp_log ? 1 : 0, acc, diff_1v8);
+    check_cond(has_grp_log && acc > 0.82 && diff_1v8 == 0.0,
+               "Test19c cluster-aware grouped CV triggers cleanly with >82% acc and 1T==8T parity");
   }
 }
 
@@ -2789,6 +3159,7 @@ int main(int argc, char** argv) {
 #endif
   if (should_run(17, "wave8_beast_mode")) run_test17_wave8_beast_mode();
   if (should_run(18, "standalone_glt")) run_test18_standalone_glt();
+  if (should_run(19, "multifidelity_and_master_weaver_v3")) run_test19_multifidelity_and_master_weaver_v3();
   std::printf("=== ALL TESTS PASSED ===\n");
   return 0;
 }

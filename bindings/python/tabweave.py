@@ -164,6 +164,9 @@ class _TabWeaveLib:
         ]
         self.lib.tabweave_set_runtime_options.restype = ctypes.c_int
 
+        self.lib.tabweave_set_active_folds.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self.lib.tabweave_set_active_folds.restype = ctypes.c_int
+
         self.lib.tabweave_set_metric.argtypes = [ctypes.c_void_p, ctypes.c_int]
         self.lib.tabweave_set_metric.restype = ctypes.c_int
 
@@ -320,6 +323,9 @@ class _TabWeaveLib:
 
         self.lib.glt_set_runtime_options.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_double, ctypes.c_int]
         self.lib.glt_set_runtime_options.restype = ctypes.c_int
+
+        self.lib.glt_set_active_folds.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self.lib.glt_set_active_folds.restype = ctypes.c_int
 
         self.lib.glt_set_metric.argtypes = [ctypes.c_void_p, ctypes.c_int]
         self.lib.glt_set_metric.restype = ctypes.c_int
@@ -481,6 +487,22 @@ def _is_pandas_df(X: Any) -> bool:
     return hasattr(X, "dtypes") and hasattr(X, "columns") and hasattr(X, "__getitem__")
 
 
+def _compute_oof_mask(oof: Any) -> Any:
+    """Return 1D boolean mask where each OOF row is finite across all columns."""
+    if oof is None:
+        return None
+    if _HAS_NUMPY:
+        arr = np.asarray(oof, dtype=np.float64)
+        if arr.ndim == 1:
+            return np.isfinite(arr)
+        return np.all(np.isfinite(arr), axis=1)
+    if not oof:
+        return []
+    if isinstance(oof[0], (list, tuple)):
+        return [all(math.isfinite(float(v)) for v in row) for row in oof]
+    return [math.isfinite(float(v)) for v in oof]
+
+
 class _BaseTabWeave(_SkBaseEstimator):
     def __init__(
         self,
@@ -518,6 +540,7 @@ class _BaseTabWeave(_SkBaseEstimator):
         time_limit_sec: float = 0.0,
         surrogate_mode: bool = False,
         categorical_features: Optional[Any] = None,
+        active_folds: int = -1,
     ) -> None:
         self.task_type = int(task_type)
         self.stage = stage
@@ -553,6 +576,7 @@ class _BaseTabWeave(_SkBaseEstimator):
         self.time_limit_sec = time_limit_sec
         self.surrogate_mode = surrogate_mode
         self.categorical_features = categorical_features
+        self.active_folds = active_folds
         self._lib = _get_lib().lib
         self._handle: Optional[int] = None
         self.n_features_: int = 0
@@ -561,6 +585,7 @@ class _BaseTabWeave(_SkBaseEstimator):
         self.temp_scale_: float = 1.0
         self.feature_importances_: Any = []
         self.oof_predictions_: Any = None
+        self.oof_mask_: Any = None
         self.blend_weights_: Dict[str, float] = {}
         self.feature_names_: Optional[List[str]] = None
         self._df_columns_: Optional[List[Any]] = None
@@ -622,6 +647,7 @@ class _BaseTabWeave(_SkBaseEstimator):
             dtypes = X.dtypes
             if fit:
                 self.cat_categories_ = {}
+                self._cat_tuples_ = {}
                 if self.categorical_features is None:
                     cat_idx = []
                     for j in range(n_cols):
@@ -641,11 +667,16 @@ class _BaseTabWeave(_SkBaseEstimator):
 
             if _HAS_NUMPY:
                 arr = np.empty((n_rows, n_cols), dtype=np.float64, order="F")
+                cat_tuples = getattr(self, "_cat_tuples_", {})
                 for j in range(n_cols):
                     col_ser = X.iloc[:, j]
                     if fit and j in self.cat_col_indices_:
                         if hasattr(col_ser, "cat"):
                             cats = list(col_ser.cat.categories)
+                            cat_tuples[j] = tuple(cats)
+                            self.cat_categories_[j] = {v: i for i, v in enumerate(cats)}
+                            codes = col_ser.cat.codes.to_numpy()
+                            arr[:, j] = np.where(codes >= 0, codes.astype(np.float64), np.nan)
                         else:
                             raw_vals = [
                                 v for v in col_ser.tolist() if not _is_missing_scalar(v)
@@ -655,24 +686,34 @@ class _BaseTabWeave(_SkBaseEstimator):
                                 if v not in seen:
                                     seen[v] = True
                             cats = sorted(seen.keys(), key=lambda z: (str(type(z).__name__), str(z)))
-                        mapping = {v: i for i, v in enumerate(cats)}
-                        self.cat_categories_[j] = mapping
-                        dst = arr[:, j]
-                        for i, v in enumerate(col_ser.tolist()):
-                            if _is_missing_scalar(v):
-                                dst[i] = math.nan
-                            else:
-                                idx = mapping.get(v)
-                                dst[i] = float(idx) if idx is not None else math.nan
+                            mapping = {v: i for i, v in enumerate(cats)}
+                            self.cat_categories_[j] = mapping
+                            dst = arr[:, j]
+                            for i, v in enumerate(col_ser.tolist()):
+                                if _is_missing_scalar(v):
+                                    dst[i] = math.nan
+                                else:
+                                    idx = mapping.get(v)
+                                    dst[i] = float(idx) if idx is not None else math.nan
                     elif j in self.cat_categories_:
                         mapping = self.cat_categories_[j]
-                        dst = arr[:, j]
-                        for i, v in enumerate(col_ser.tolist()):
-                            if _is_missing_scalar(v):
-                                dst[i] = math.nan
+                        if hasattr(col_ser, "cat"):
+                            ser_cats = tuple(col_ser.cat.categories)
+                            codes = col_ser.cat.codes.to_numpy()
+                            if ser_cats == cat_tuples.get(j):
+                                arr[:, j] = np.where(codes >= 0, codes.astype(np.float64), np.nan)
                             else:
-                                idx = mapping.get(v)
-                                dst[i] = float(idx) if idx is not None else math.nan
+                                lut = np.array([mapping.get(c, np.nan) for c in ser_cats], dtype=np.float64)
+                                safe_c = np.maximum(codes, 0)
+                                arr[:, j] = np.where((codes >= 0) & (codes < len(lut)), lut[safe_c], np.nan)
+                        else:
+                            dst = arr[:, j]
+                            for i, v in enumerate(col_ser.tolist()):
+                                if _is_missing_scalar(v):
+                                    dst[i] = math.nan
+                                else:
+                                    idx = mapping.get(v)
+                                    dst[i] = float(idx) if idx is not None else math.nan
                     else:
                         dt_name = str(dtypes.iloc[j]).lower()
                         if dt_name in ("bool", "boolean"):
@@ -920,6 +961,7 @@ class _BaseTabWeave(_SkBaseEstimator):
                 float(self.time_limit_sec),
                 1 if self.surrogate_mode else 0,
             )
+            self._lib.tabweave_set_active_folds(handle, int(self.active_folds))
             if self.cat_col_indices_:
                 cc_arr = (ctypes.c_int * len(self.cat_col_indices_))(*self.cat_col_indices_)
                 self._lib.tabweave_set_categorical_cols(handle, cc_arr, len(self.cat_col_indices_))
@@ -1000,6 +1042,7 @@ class _BaseTabWeave(_SkBaseEstimator):
                     self.oof_predictions_ = None
         else:
             self.oof_predictions_ = None
+        self.oof_mask_ = _compute_oof_mask(self.oof_predictions_)
 
     def _predict_raw(self, X):
         if not self._handle:
@@ -1151,6 +1194,7 @@ class TabWeaveRegressor(_SkRegressorMixin, _BaseTabWeave):
         time_limit_sec: float = 0.0,
         surrogate_mode: bool = False,
         categorical_features: Optional[Any] = None,
+        active_folds: int = -1,
     ) -> None:
         super().__init__(
             task_type=0,
@@ -1187,6 +1231,7 @@ class TabWeaveRegressor(_SkRegressorMixin, _BaseTabWeave):
             time_limit_sec=time_limit_sec,
             surrogate_mode=surrogate_mode,
             categorical_features=categorical_features,
+            active_folds=active_folds,
         )
 
     def fit(self, X, y, sample_weight=None, X_val=None, y_val=None) -> "TabWeaveRegressor":
@@ -1259,6 +1304,7 @@ class TabWeaveClassifier(_SkClassifierMixin, _BaseTabWeave):
         time_limit_sec: float = 0.0,
         surrogate_mode: bool = False,
         categorical_features: Optional[Any] = None,
+        active_folds: int = -1,
     ) -> None:
         super().__init__(
             task_type=1,
@@ -1295,6 +1341,7 @@ class TabWeaveClassifier(_SkClassifierMixin, _BaseTabWeave):
             time_limit_sec=time_limit_sec,
             surrogate_mode=surrogate_mode,
             categorical_features=categorical_features,
+            active_folds=active_folds,
         )
         self.classes_: List[Any] = []
 
@@ -1346,6 +1393,7 @@ class TabWeaveClassifier(_SkClassifierMixin, _BaseTabWeave):
             self._fit_core(X, y_bin, num_classes=1, sample_weight=sample_weight, X_val=xv_use, y_val=yv_encoded)
             if self.oof_predictions_ is not None:
                 self.oof_predictions_ = self._raw_to_proba(self.oof_predictions_)
+                self.oof_mask_ = _compute_oof_mask(self.oof_predictions_)
         else:
             self.task_type = 2
             cls_map = {v: idx for idx, v in enumerate(uniq)}
@@ -1718,6 +1766,7 @@ class _BaseGLT(_SkBaseEstimator):
         time_limit_sec: float = 0.0,
         surrogate_mode: bool = False,
         categorical_features: Optional[Any] = None,
+        active_folds: int = -1,
     ) -> None:
         self.task_type = task_type
         self.n_threads = n_threads
@@ -1741,6 +1790,7 @@ class _BaseGLT(_SkBaseEstimator):
         self.time_limit_sec = time_limit_sec
         self.surrogate_mode = surrogate_mode
         self.categorical_features = categorical_features
+        self.active_folds = active_folds
         self._lib = _get_lib().lib
         self._handle: Optional[int] = None
         self.n_features_: int = 0
@@ -1749,6 +1799,7 @@ class _BaseGLT(_SkBaseEstimator):
         self.temp_scale_: float = 1.0
         self.feature_importances_: Any = []
         self.oof_predictions_: Any = None
+        self.oof_mask_: Any = None
         self.oof_neff_: Any = None
         self.feature_names_: Optional[List[str]] = None
         self._df_columns_: Optional[List[Any]] = None
@@ -1793,14 +1844,32 @@ class _BaseGLT(_SkBaseEstimator):
             n_cols = X.shape[1]
             for j in self._glt_numeric_cat_cols_:
                 if 0 <= j < n_cols:
-                    col_name = X.columns[j]
+                    ser = X.iloc[:, j]
                     try:
-                        X[col_name] = X.iloc[:, j].astype(float)
+                        if _HAS_NUMPY:
+                            arr_f = np.asarray(ser.astype(float), dtype=np.float64)
+                            arr_f = np.where(np.isfinite(arr_f), arr_f, np.nan)
+                        else:
+                            arr_f = [
+                                (fv if math.isfinite(fv) else math.nan)
+                                for fv in (float(v) for v in ser.tolist())
+                            ]
                     except (TypeError, ValueError):
-                        X[col_name] = [
-                            math.nan if _is_missing_scalar(v) else float(v)
-                            for v in X.iloc[:, j].tolist()
-                        ]
+                        vals_out: List[float] = []
+                        for v in ser.tolist():
+                            if _is_missing_scalar(v) or isinstance(v, bool):
+                                vals_out.append(math.nan)
+                            else:
+                                try:
+                                    fv = float(v)
+                                except (TypeError, ValueError):
+                                    fv = math.nan
+                                vals_out.append(fv if math.isfinite(fv) else math.nan)
+                        arr_f = np.asarray(vals_out, dtype=np.float64) if _HAS_NUMPY else vals_out
+                    if hasattr(X, "isetitem"):
+                        X.isetitem(j, arr_f)
+                    else:
+                        X[X.columns[j]] = arr_f
         return _BaseTabWeave._prepare_X(self, X, fit=fit)
 
     __copy__ = _BaseTabWeave.__copy__
@@ -1914,6 +1983,7 @@ class _BaseGLT(_SkBaseEstimator):
                 handle, _parse_preset(self.preset), int(self.k_folds),
                 float(self.time_limit_sec), 1 if self.surrogate_mode else 0,
             )
+            self._lib.glt_set_active_folds(handle, int(self.active_folds))
             if self.cat_col_indices_:
                 cc_arr = (ctypes.c_int * len(self.cat_col_indices_))(*self.cat_col_indices_)
                 self._lib.glt_set_categorical_cols(handle, cc_arr, len(self.cat_col_indices_))
@@ -1971,6 +2041,7 @@ class _BaseGLT(_SkBaseEstimator):
         else:
             self.oof_predictions_ = None
             self.oof_neff_ = None
+        self.oof_mask_ = _compute_oof_mask(self.oof_predictions_)
 
     def _predict_raw(self, X):
         if not self._handle:
@@ -2051,6 +2122,7 @@ class GLTRegressor(_SkRegressorMixin, _BaseGLT):
         time_limit_sec: float = 0.0,
         surrogate_mode: bool = False,
         categorical_features: Optional[Any] = None,
+        active_folds: int = -1,
     ) -> None:
         super().__init__(
             task_type=0,
@@ -2075,6 +2147,7 @@ class GLTRegressor(_SkRegressorMixin, _BaseGLT):
             time_limit_sec=time_limit_sec,
             surrogate_mode=surrogate_mode,
             categorical_features=categorical_features,
+            active_folds=active_folds,
         )
 
     def fit(self, X, y, sample_weight=None, X_val=None, y_val=None) -> "GLTRegressor":
@@ -2132,6 +2205,7 @@ class GLTClassifier(_SkClassifierMixin, _BaseGLT):
         time_limit_sec: float = 0.0,
         surrogate_mode: bool = False,
         categorical_features: Optional[Any] = None,
+        active_folds: int = -1,
     ) -> None:
         super().__init__(
             task_type=1,
@@ -2156,6 +2230,7 @@ class GLTClassifier(_SkClassifierMixin, _BaseGLT):
             time_limit_sec=time_limit_sec,
             surrogate_mode=surrogate_mode,
             categorical_features=categorical_features,
+            active_folds=active_folds,
         )
         self.classes_ = []
 
@@ -2183,6 +2258,7 @@ class GLTClassifier(_SkClassifierMixin, _BaseGLT):
             self._fit_core(X, y_bin, num_classes=1, sample_weight=sample_weight, X_val=xv_use, y_val=yv_encoded)
             if self.oof_predictions_ is not None:
                 self.oof_predictions_ = self._raw_to_proba(self.oof_predictions_)
+                self.oof_mask_ = _compute_oof_mask(self.oof_predictions_)
         else:
             self.task_type = 2
             cls_map = {v: idx for idx, v in enumerate(uniq)}

@@ -158,7 +158,7 @@ SEXP r_tabweave_train(SEXP s_x_train, SEXP s_y_train, SEXP s_x_val,
   double p_lambda_l1 = -1.0, p_min_split_t2 = -1.0, p_colsample_bynode = -1.0, p_nystrom_bw_mult = -1.0;
   int p_direct_hidden_dim = -1, p_k_pathways = -1, p_obv_depth = -1, p_obv_rounds = -1;
   double p_nn_wd_mult = -1.0, p_nn_dropout_mult = -1.0;
-  int p_preset = -1, p_k_folds = -1, p_surrogate_mode = -1;
+  int p_preset = -1, p_k_folds = -1, p_surrogate_mode = -1, p_active_folds = -1;
   double p_time_limit_sec = -1.0;
   if (s_params != R_NilValue) {
     SEXP s_p = PROTECT(coerceVector(s_params, REALSXP));
@@ -201,6 +201,9 @@ SEXP r_tabweave_train(SEXP s_x_train, SEXP s_y_train, SEXP s_x_val,
         p_time_limit_sec = std::isfinite(pv[25]) ? pv[25] : -1.0;
         p_surrogate_mode = safe_int_param(pv[26]);
       }
+      if (LENGTH(s_p) >= 28) {
+        p_active_folds = safe_int_param(pv[27]);
+      }
     }
     UNPROTECT(1);
   }
@@ -230,6 +233,7 @@ SEXP r_tabweave_train(SEXP s_x_train, SEXP s_y_train, SEXP s_x_val,
                              p_direct_hidden_dim, p_k_pathways, p_nn_wd_mult, p_nn_dropout_mult,
                              p_obv_depth, p_obv_rounds);
     tabweave_set_runtime_options(h, p_preset, p_k_folds, p_time_limit_sec, p_surrogate_mode);
+    tabweave_set_active_folds(h, p_active_folds);
   }
   if (s_cat_cols != R_NilValue) {
     SEXP s_cc = PROTECT(coerceVector(s_cat_cols, INTSXP));
@@ -605,7 +609,7 @@ SEXP r_glt_train(SEXP s_x_train, SEXP s_y_train, SEXP s_x_val,
   int p_n_landmarks = -1, p_top_k = -1, p_tangent_dim = -1, p_emb_dim = -1;
   int p_hidden_dim = -1, p_max_steps = -1, p_max_cliffs = -1, p_n_heads = -1;
   double p_metric_lr = -1.0, p_weight_decay = -1.0, p_lambda_0 = -1.0, p_bw_mult = -1.0;
-  int p_preset = 0, p_k_folds = -1, p_surrogate_mode = 0;
+  int p_preset = 0, p_k_folds = -1, p_surrogate_mode = 0, p_active_folds = -1;
   double p_time_limit_sec = 0.0;
   if (s_params != R_NilValue) {
     SEXP s_p = PROTECT(coerceVector(s_params, REALSXP));
@@ -633,6 +637,9 @@ SEXP r_glt_train(SEXP s_x_train, SEXP s_y_train, SEXP s_x_val,
         p_time_limit_sec = std::isfinite(pv[14]) ? pv[14] : 0.0;
         p_surrogate_mode = safe_i(pv[15]);
       }
+      if (LENGTH(s_p) >= 17) {
+        p_active_folds = safe_i(pv[16]);
+      }
     }
     UNPROTECT(1);
   }
@@ -657,6 +664,7 @@ SEXP r_glt_train(SEXP s_x_train, SEXP s_y_train, SEXP s_x_val,
                    p_hidden_dim, p_max_steps, p_metric_lr, p_weight_decay,
                    p_lambda_0, p_bw_mult, p_max_cliffs, p_n_heads);
     glt_set_runtime_options(h, p_preset, p_k_folds, p_time_limit_sec, p_surrogate_mode);
+    glt_set_active_folds(h, p_active_folds);
   }
   if (s_cat_cols != R_NilValue) {
     SEXP s_cc = PROTECT(coerceVector(s_cat_cols, INTSXP));

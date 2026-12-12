@@ -38,6 +38,7 @@ if (!exists("tabweave_train", mode = "function")) {
     stage = paradox::p_int(lower = 1L, upper = 5L, default = 5L, tags = "train"),
     preset = paradox::p_fct(levels = c("balanced", "fast", "best"), default = "balanced", tags = "train"),
     k_folds = paradox::p_int(lower = -1L, upper = 10L, default = -1L, tags = "train"),
+    active_folds = paradox::p_int(lower = -1L, upper = 10L, default = -1L, tags = "train"),
     time_limit_sec = paradox::p_dbl(lower = 0.0, default = 0.0, tags = "train"),
     surrogate_mode = paradox::p_lgl(default = FALSE, tags = "train"),
     n_threads = paradox::p_int(lower = 1L, default = tabweave_default_threads(), tags = c("train", "predict", "threads")),
@@ -318,6 +319,7 @@ tabweave_mlr3mbo_surrogate <- function(stage = 3L, preset = "fast", n_threads = 
   args <- list(
     preset = paradox::p_fct(levels = c("balanced", "fast", "best"), default = "balanced", tags = "train"),
     k_folds = paradox::p_int(lower = -1L, upper = 10L, default = -1L, tags = "train"),
+    active_folds = paradox::p_int(lower = -1L, upper = 10L, default = -1L, tags = "train"),
     time_limit_sec = paradox::p_dbl(lower = 0.0, default = 0.0, tags = "train"),
     surrogate_mode = paradox::p_lgl(default = FALSE, tags = "train"),
     n_threads = paradox::p_int(lower = 1L, default = tabweave_default_threads(), tags = c("train", "predict", "threads")),

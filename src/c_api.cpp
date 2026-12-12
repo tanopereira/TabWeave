@@ -158,6 +158,13 @@ int tabweave_set_runtime_options(tabweave_handle handle,
   return 0;
 }
 
+int tabweave_set_active_folds(tabweave_handle handle, int active_folds) {
+  if (!handle) return -1;
+  TabWeaveWrapper* w = static_cast<TabWeaveWrapper*>(handle);
+  w->cfg.active_folds = (active_folds > 0) ? active_folds : -1;
+  return 0;
+}
+
 int tabweave_set_metric(tabweave_handle handle, int use_ts_refinement) {
   if (!handle) return -1;
   auto* w = static_cast<TabWeaveWrapper*>(handle);
@@ -463,6 +470,13 @@ int glt_set_runtime_options(glt_handle handle, int preset, int k_folds,
   else if (k_folds == 0) w->cfg.k_folds = -1;
   if (time_limit_sec >= 0.0) w->cfg.time_limit_sec = time_limit_sec;
   if (surrogate_mode >= 0) w->cfg.surrogate_mode = (surrogate_mode != 0);
+  return 0;
+}
+
+int glt_set_active_folds(glt_handle handle, int active_folds) {
+  if (!handle) return -1;
+  GLTWrapper* w = static_cast<GLTWrapper*>(handle);
+  w->cfg.active_folds = (active_folds > 0) ? active_folds : -1;
   return 0;
 }
 

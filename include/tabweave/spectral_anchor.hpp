@@ -384,7 +384,8 @@ public:
   void fit(const DualFeatureGrid& feature_grid, const EncodedGrid& grid,
            const double* y_train, TaskType task_type, int num_classes, int seed = 42,
            bool use_ts_refinement = true, const double* sample_weight = nullptr,
-           double nystrom_bw_mult = 1.0, bool force_kernel = false) {
+           double nystrom_bw_mult = 1.0, bool force_kernel = false,
+           const std::vector<int>* ext_shared_fold = nullptr, int ext_k_cv = -1) {
     task = task_type;
     n_cols = grid.n_cols;
     n_miss_cols = grid.n_miss_cols;
@@ -499,8 +500,15 @@ public:
 
     // 2. Stratified CV fold assignment + Fast Feature, Discrete Target & 2D Interaction Screening (F9)
     int k_cv_anchor = (N >= 100000) ? 3 : std::clamp(5, 2, std::max(2, std::min(5, N / 4)));
-    std::vector<int> shared_fold = math::make_stratified_folds(
-        y_work.data(), task, N, k_cv_anchor, static_cast<uint64_t>(seed) + 17ULL);
+    std::vector<int> shared_fold;
+    if (ext_shared_fold != nullptr && static_cast<int>(ext_shared_fold->size()) == N &&
+        ext_k_cv >= 2 && ext_k_cv <= 10) {
+      k_cv_anchor = ext_k_cv;
+      shared_fold = *ext_shared_fold;
+    } else {
+      shared_fold = math::make_stratified_folds(
+          y_work.data(), task, N, k_cv_anchor, static_cast<uint64_t>(seed) + 17ULL);
+    }
     disc_te.fit(feature_grid, grid, y_work, task, out_dim, &shared_fold, k_cv_anchor, sample_weight);
     screen_features_and_pairs(feature_grid, grid, y_work, seed);
 
@@ -544,7 +552,10 @@ public:
       solve_gcv_newton_streaming(grid, TE_cached, y_work, use_ts_refinement, &shared_fold, k_cv_anchor, sample_weight);
       double kern_oob = math::compute_eval_metric(task, N, out_dim, train_loo_eta.data(), y_train, use_ts_refinement, sample_weight);
 
-      double req_rel = (N < 1500) ? 0.04 : 0.025;
+      double t_sa = std::clamp((std::log(static_cast<double>(std::max(16, N))) - std::log(400.0)) /
+                               (std::log(8000.0) - std::log(400.0)),
+                               0.0, 1.0);
+      double req_rel = 0.042 - 0.017 * (t_sa * t_sa * (3.0 - 2.0 * t_sa));
       bool keep_kernel = force_kernel
                              ? (std::isfinite(kern_oob) && kern_oob <= lean_oob * 1.02)
                              : (std::isfinite(kern_oob) && kern_oob < lean_oob * (1.0 - req_rel));
@@ -2079,13 +2090,13 @@ private:
         int st = ch * kChunk;
         int nc = std::min(kChunk, N - st);
         build_basis_rows(grid, st, nc, true, true, te_ptr, Phi_ch);
-        int cnt_f[5] = {0, 0, 0, 0, 0};
+        int cnt_f[12] = {};
         for (int r = 0; r < nc; ++r) cnt_f[row_to_fold[st + r]]++;
         for (int f = 0; f < k_folds; ++f) {
           Phi_cf[f].resize(cnt_f[f], P);
           y_cf[f].resize(cnt_f[f]);
         }
-        int cur_f[5] = {0, 0, 0, 0, 0};
+        int cur_f[12] = {};
         for (int r = 0; r < nc; ++r) {
           int f = row_to_fold[st + r];
           int u = cur_f[f]++;
@@ -2097,7 +2108,7 @@ private:
 #endif
         for (int c = 0; c < P; ++c) {
           const double* src = Phi_ch.col(c).data();
-          int pos_f[5] = {0, 0, 0, 0, 0};
+          int pos_f[12] = {};
           if (sample_weight) {
             for (int r = 0; r < nc; ++r) {
               int f = row_to_fold[st + r];
@@ -2176,7 +2187,7 @@ private:
         int st = ch * kChunk;
         int nc = std::min(kChunk, N - st);
         build_basis_rows(grid, st, nc, true, true, te_ptr, Phi_ch);
-        int cnt_f[5] = {0, 0, 0, 0, 0};
+        int cnt_f[12] = {};
         for (int r = 0; r < nc; ++r) cnt_f[row_to_fold[st + r]]++;
         for (int f = 0; f < k_folds; ++f) {
           Phi_cf[f].resize(cnt_f[f], P);
@@ -2190,7 +2201,7 @@ private:
 #endif
         for (int c = 0; c < P; ++c) {
           const double* src = Phi_ch.col(c).data();
-          int pos_f[5] = {0, 0, 0, 0, 0};
+          int pos_f[12] = {};
           for (int r = 0; r < nc; ++r) {
             int f = row_to_fold[st + r];
             Phi_cf[f](pos_f[f]++, c) = src[r];
@@ -2258,8 +2269,8 @@ private:
     struct FoldTrainBlocks {
       int ntr = 0;
       int nb = 0;
-      int blk_g[5] = {};
-      int blk_off[6] = {};
+      int blk_g[12] = {};
+      int blk_off[13] = {};
     };
     auto make_tr_blocks = [&](int f) {
       FoldTrainBlocks tb;

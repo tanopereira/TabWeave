@@ -46,6 +46,7 @@ TABWEAVE_API int tabweave_set_runtime_options(tabweave_handle handle,
                                               int preset, int k_folds,
                                               double time_limit_sec,
                                               int surrogate_mode);
+TABWEAVE_API int tabweave_set_active_folds(tabweave_handle handle, int active_folds);
 TABWEAVE_API int tabweave_set_metric(tabweave_handle handle, int use_ts_refinement);
 TABWEAVE_API int tabweave_set_verbose(tabweave_handle handle, int verbose, tabweave_log_fn log_fn);
 TABWEAVE_API int tabweave_set_threads(tabweave_handle handle, int n_threads);
@@ -103,6 +104,7 @@ TABWEAVE_API int glt_set_runtime_options(glt_handle handle,
                                          int preset, int k_folds,
                                          double time_limit_sec,
                                          int surrogate_mode);
+TABWEAVE_API int glt_set_active_folds(glt_handle handle, int active_folds);
 TABWEAVE_API int glt_set_metric(glt_handle handle, int use_ts_refinement);
 TABWEAVE_API int glt_set_verbose(glt_handle handle, int verbose, glt_log_fn log_fn);
 TABWEAVE_API int glt_set_threads(glt_handle handle, int n_threads);

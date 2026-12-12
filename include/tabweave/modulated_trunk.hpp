@@ -105,6 +105,8 @@ inline void gather_rows_to_colmajor(const RowMatXf& src_rm, const int* row_ids, 
 
 struct TrunkConfig {
   int k_folds = 5;
+  int active_folds = -1;
+  const std::vector<int>* shared_fold_of = nullptr;
   int k_pathways = 4;
   int hidden_dim = 48;
   int n_layers = 2;
@@ -3687,6 +3689,7 @@ public:
 
   struct FitState {
     TrunkConfig cfg;
+    int k_act = 5;
     RowMatXf C_ctx_rm;
     std::vector<double> y_work;
     Eigen::MatrixXd base_work;
@@ -3877,8 +3880,11 @@ public:
       ctx_inv_std = Eigen::VectorXd::Ones(1);
     }
 
-    std::vector<int> fold_of_row = math::make_stratified_folds(
-        y_raw, task, N, k_folds, static_cast<uint64_t>(seed + 503));
+    std::vector<int> fold_of_row =
+        (cfg.shared_fold_of && static_cast<int>(cfg.shared_fold_of->size()) == N)
+            ? *cfg.shared_fold_of
+            : math::make_stratified_folds(y_raw, task, N, k_folds, static_cast<uint64_t>(seed + 503));
+    st.k_act = (cfg.active_folds > 0) ? std::clamp(cfg.active_folds, 1, k_folds) : k_folds;
     st.tr_rows.resize(k_folds);
     st.va_rows.resize(k_folds);
     for (int i = 0; i < N; ++i) {
@@ -4045,6 +4051,7 @@ public:
                               const Eigen::MatrixXd* psi0_anchor = nullptr) {
     const int N = bundle.N;
     const TrunkConfig& cfg = st.cfg;
+    const int K_act = std::clamp(st.k_act, 1, k_folds);
     int n_active = 0;
     std::vector<int> orig_ep(k_folds, 0);
     std::vector<double> orig_alpha(k_folds, 0.0);
@@ -4059,11 +4066,11 @@ public:
     Eigen::MatrixXd final_delta_oob = Eigen::MatrixXd::Zero(N, out_dim);
     Eigen::VectorXd final_sigma_nn = Eigen::VectorXd::Zero(N);
     std::vector<Eigen::MatrixXd> fh_va(k_folds);
-    if (n_active * 2 >= k_folds) {
+    if (n_active * 2 >= K_act) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 1) if (!parallel_within_fold && k_folds >= 2 && N >= 200)
 #endif
-      for (int f = 0; f < k_folds; ++f) {
+      for (int f = 0; f < K_act; ++f) {
         if (!fold_trunks[f].active) continue;
         int nv = static_cast<int>(st.va_rows[f].size());
         if (nv > 0) {
@@ -4087,15 +4094,46 @@ public:
     Eigen::MatrixXd oob_eta_work = train_base_work + final_delta_oob;
     double beta_base = 1.0, beta_cand = 1.0;
     const bool gate_on_ext = !st.es_va_rows.empty();
-    double base_eval_oob = use_ts ? math::compute_ts_refinement(task, N, out_dim, train_base_work.data(), st.y_work.data(), 1.0, &beta_base, nullptr, nullptr, nullptr, st.sample_weight)
-                                  : math::compute_task_loss_from_eta(task, N, out_dim, train_base_work.data(), st.y_work.data(), st.sample_weight);
+
+    std::vector<int> eval_rows;
+    if (!gate_on_ext && K_act < k_folds) {
+      eval_rows.reserve(N);
+      for (int f = 0; f < K_act; ++f) {
+        eval_rows.insert(eval_rows.end(), st.va_rows[f].begin(), st.va_rows[f].end());
+      }
+      std::sort(eval_rows.begin(), eval_rows.end());
+    }
+    const bool use_compact_oob = (!gate_on_ext && K_act < k_folds);
+    const int N_ev = use_compact_oob ? static_cast<int>(eval_rows.size()) : N;
+    auto compact_m = [&](const Eigen::MatrixXd& src) -> Eigen::MatrixXd {
+      if (!use_compact_oob) return src;
+      Eigen::MatrixXd dst(N_ev, out_dim);
+      for (int k = 0; k < N_ev; ++k) dst.row(k) = src.row(eval_rows[k]);
+      return dst;
+    };
+    std::vector<double> y_ev, sw_ev;
+    if (use_compact_oob) {
+      y_ev.resize(N_ev);
+      if (st.sample_weight) sw_ev.resize(N_ev);
+      for (int k = 0; k < N_ev; ++k) {
+        int r = eval_rows[k];
+        y_ev[k] = st.y_work[r];
+        if (st.sample_weight) sw_ev[k] = st.sample_weight[r];
+      }
+    }
+    const double* y_oob_ptr = use_compact_oob ? y_ev.data() : st.y_work.data();
+    const double* sw_oob_ptr = use_compact_oob ? (st.sample_weight ? sw_ev.data() : nullptr) : st.sample_weight;
+    Eigen::MatrixXd base_eval_mat = compact_m(train_base_work);
+
+    double base_eval_oob = use_ts ? math::compute_ts_refinement(task, N_ev, out_dim, base_eval_mat.data(), y_oob_ptr, 1.0, &beta_base, nullptr, nullptr, nullptr, sw_oob_ptr)
+                                  : math::compute_task_loss_from_eta(task, N_ev, out_dim, base_eval_mat.data(), y_oob_ptr, sw_oob_ptr);
     double final_oob_loss = base_eval_oob;
     bool global_ok = false;
-    if (n_active * 2 >= k_folds) {
+    if (n_active * 2 >= K_act) {
       if (gate_on_ext) {
         const int n_ext = static_cast<int>(st.es_va_rows.size());
         Eigen::MatrixXd ext_delta_avg = Eigen::MatrixXd::Zero(n_ext, out_dim);
-        for (int f = 0; f < k_folds; ++f) {
+        for (int f = 0; f < K_act; ++f) {
           if (!fold_trunks[f].active) continue;
           Eigen::MatrixXd fd(n_ext, out_dim);
           fold_trunks[f].eval_rows(bundle.X_st_rm, bundle.ple_m_rm, bundle.ple_f_rm, bundle.X_per_rm, bundle.cat_b_rm,
@@ -4121,15 +4159,45 @@ public:
         global_ok = std::isfinite(final_oob_loss) && std::isfinite(pr.cand_loss) &&
                     (pr.mean_d > 0.0) && (pr.t_stat > global_t_min);
       } else {
-        final_oob_loss = use_ts ? math::compute_ts_refinement(task, N, out_dim, oob_eta_work.data(), st.y_work.data(), 1.0, &beta_cand, nullptr, nullptr, nullptr, st.sample_weight)
-                                : math::compute_task_loss_from_eta(task, N, out_dim, oob_eta_work.data(), st.y_work.data(), st.sample_weight);
+        Eigen::MatrixXd cand_eval_mat = compact_m(oob_eta_work);
+        final_oob_loss = use_ts ? math::compute_ts_refinement(task, N_ev, out_dim, cand_eval_mat.data(), y_oob_ptr, 1.0, &beta_cand, nullptr, nullptr, nullptr, sw_oob_ptr)
+                                : math::compute_task_loss_from_eta(task, N_ev, out_dim, cand_eval_mat.data(), y_oob_ptr, sw_oob_ptr);
         math::PairedOOFResult pr = math::eval_paired_oof_improvement(
-            task, N, out_dim, train_base_work.data(), oob_eta_work.data(), st.y_work.data(), beta_base, beta_cand, st.sample_weight);
-        const double global_t_min = use_film_cfg
-                                        ? ((N < 1200) ? 2.15 : ((N < 4000) ? 1.55 : 1.28))
-                                        : 1.28;
+            task, N_ev, out_dim, base_eval_mat.data(), cand_eval_mat.data(), y_oob_ptr, beta_base, beta_cand, sw_oob_ptr);
+        double global_t_min = use_film_cfg
+                                  ? ((N < 1200) ? 2.15 : ((N < 4000) ? 1.55 : 1.28))
+                                  : 1.28;
+        if (K_act < k_folds) global_t_min *= std::sqrt(static_cast<double>(K_act) / static_cast<double>(k_folds));
         global_ok = std::isfinite(final_oob_loss) && std::isfinite(pr.cand_loss) &&
                     (pr.mean_d > 0.0) && (pr.t_stat > global_t_min);
+      }
+    }
+
+    if (global_ok && K_act < k_folds) {
+      std::vector<int> rest_rows;
+      for (int f = K_act; f < k_folds; ++f) {
+        rest_rows.insert(rest_rows.end(), st.va_rows[f].begin(), st.va_rows[f].end());
+      }
+      const int n_rest = static_cast<int>(rest_rows.size());
+      if (n_rest > 0 && n_active > 0) {
+        Eigen::MatrixXd d_rest = Eigen::MatrixXd::Zero(n_rest, out_dim);
+        Eigen::VectorXd s_rest = Eigen::VectorXd::Zero(n_rest);
+        const double inv_act = 1.0 / static_cast<double>(n_active);
+        for (int f = 0; f < K_act; ++f) {
+          if (!fold_trunks[f].active) continue;
+          Eigen::MatrixXd fd(n_rest, out_dim);
+          Eigen::VectorXd fs(n_rest);
+          fold_trunks[f].eval_rows(bundle.X_st_rm, bundle.ple_m_rm, bundle.ple_f_rm, bundle.X_per_rm, bundle.cat_b_rm,
+                                   st.C_ctx_rm, ple_mean, ple_mult, rest_rows, fd,
+                                   nullptr, nullptr, nullptr, nullptr, &fs);
+          d_rest.noalias() += inv_act * fd;
+          s_rest.noalias() += inv_act * fs;
+        }
+        for (int k = 0; k < n_rest; ++k) {
+          int r = rest_rows[k];
+          final_sigma_nn(r) = s_rest(k) * ((task == TaskType::Regression) ? y_std : 1.0);
+          for (int oc = 0; oc < out_dim; ++oc) oob_eta_work(r, oc) = train_base_work(r, oc) + d_rest(k, oc);
+        }
       }
     }
 
@@ -4294,30 +4362,104 @@ public:
     }
 #endif
 
-    auto apply_dir_f0_probe = [&](const ModulatedTrunk& tr, TrunkConfig& dyn_cfg, bool& skip_rest) {
+    auto apply_f0_ucb_probe = [&](const ModulatedTrunk& tr, const InputBundle& bnd_tr,
+                                  const FitState& st_tr, TrunkConfig& dyn_cfg, bool& skip_rest) {
       skip_rest = false;
-      if (!tr.use_film_cfg && dyn_cfg.two_cycle_cosine && dyn_cfg.ref_s2_loss > 1e-12) {
-        double f0_loss = tr.fold_trunks[0].fold_best_val_loss;
-        if (std::isfinite(f0_loss)) {
-          double ratio = f0_loss / dyn_cfg.ref_s2_loss;
-          double lag_thresh = (tr.task == TaskType::Regression) ? 1.08 : 1.035;
-          double skip_thresh = (tr.task == TaskType::Regression) ? 1.32 : 1.16;
-          if (N >= 25000 && ratio > skip_thresh) {
-            skip_rest = true;
-            if (dyn_cfg.verbose >= 2) {
-              math::log_line(dyn_cfg.log_fn,
-                             "      [%s Fold-0 probe] val/s2=%.3f > %.2f (N=%d) -> skipping remaining folds\n",
-                             dyn_cfg.log_label ? dyn_cfg.log_label : "DirectTabM",
-                             ratio, skip_thresh, N);
-            }
-          } else if (ratio > lag_thresh) {
-            dyn_cfg.allow_cycle2 = false;
-            if (dyn_cfg.verbose >= 2) {
-              math::log_line(dyn_cfg.log_fn,
-                             "      [%s Fold-0 probe] val/s2=%.3f -> disabling Cycle 2 polish\n",
-                             dyn_cfg.log_label ? dyn_cfg.log_label : "DirectTabM",
-                             ratio);
-            }
+      if (st_tr.k_act <= 1) return;
+      const auto& va_use0 = st_tr.es_va_rows.empty() ? st_tr.va_rows[0] : st_tr.es_va_rows;
+      const int nv0 = static_cast<int>(va_use0.size());
+      if (nv0 < 16 || st_res.base_work.rows() != st_tr.base_work.rows()) return;
+
+      if (tr.use_film_cfg && !tr.fold_trunks[0].active && nv0 >= 250) {
+        skip_rest = true;
+        if (dyn_cfg.verbose >= 2) {
+          math::log_line(dyn_cfg.log_fn,
+                         "      [%s Fold-0 UCB] fold 0 inactive (nv0=%d) -> skipping remaining folds\n",
+                         dyn_cfg.log_label ? dyn_cfg.log_label : "ResidualMLP", nv0);
+        }
+        return;
+      }
+
+      Eigen::MatrixXd fd0(nv0, tr.out_dim);
+      if (tr.fold_trunks[0].active) {
+        tr.fold_trunks[0].eval_rows(bnd_tr.X_st_rm, bnd_tr.ple_m_rm, bnd_tr.ple_f_rm,
+                                    bnd_tr.X_per_rm, bnd_tr.cat_b_rm, st_tr.C_ctx_rm,
+                                    tr.ple_mean, tr.ple_mult, va_use0, fd0,
+                                    nullptr, nullptr, nullptr, nullptr, nullptr);
+      } else {
+        fd0.setZero();
+      }
+      Eigen::MatrixXd ref_va0(nv0, tr.out_dim), cand_va0(nv0, tr.out_dim);
+      std::vector<double> y_va0(nv0), sw_va0;
+      if (st_tr.sample_weight) sw_va0.resize(nv0);
+      for (int k = 0; k < nv0; ++k) {
+        int r = va_use0[k];
+        y_va0[k] = st_tr.y_work[r];
+        if (st_tr.sample_weight) sw_va0[k] = st_tr.sample_weight[r];
+        ref_va0.row(k) = st_res.base_work.row(r);
+        cand_va0.row(k) = st_tr.base_work.row(r) + fd0.row(k);
+      }
+
+      if (tr.use_film_cfg) {
+        math::PairedOOFResult pr = math::eval_paired_oof_improvement(
+            tr.task, nv0, tr.out_dim, ref_va0.data(), cand_va0.data(), y_va0.data(),
+            1.0, 1.0, st_tr.sample_weight ? sw_va0.data() : nullptr);
+        if (!std::isfinite(pr.se)) return;
+        if (nv0 >= 40 && (pr.mean_d + 1.25 * pr.se <= 0.0)) {
+          skip_rest = true;
+          if (dyn_cfg.verbose >= 2) {
+            math::log_line(dyn_cfg.log_fn,
+                           "      [%s Fold-0 UCB] d=%.2e +/- %.2e (UCB=%.2e <= 0, nv0=%d) -> skipping remaining folds\n",
+                           dyn_cfg.log_label ? dyn_cfg.log_label : "ResidualMLP",
+                           pr.mean_d, pr.se, pr.mean_d + 1.25 * pr.se, nv0);
+          }
+        }
+      } else if (dyn_cfg.two_cycle_cosine) {
+        const double ucb_z = (N >= 15000) ? 1.96 : ((N >= 2500) ? 2.20 : 2.50);
+        const double alphas[3] = {0.20, 0.45, 1.00};
+        double best_ucb_skip = -1e30;
+        double best_ucb_c2 = -1e30;
+        math::PairedOOFResult best_pr{};
+        bool any_finite = false;
+        Eigen::MatrixXd blend_va0(nv0, tr.out_dim);
+        for (int ai = 0; ai < 3; ++ai) {
+          const double a = alphas[ai];
+          if (a >= 0.999) {
+            blend_va0 = cand_va0;
+          } else {
+            blend_va0 = (1.0 - a) * ref_va0 + a * cand_va0;
+          }
+          math::PairedOOFResult pr = math::eval_paired_oof_improvement(
+              tr.task, nv0, tr.out_dim, ref_va0.data(), blend_va0.data(), y_va0.data(),
+              1.0, 1.0, st_tr.sample_weight ? sw_va0.data() : nullptr);
+          if (!std::isfinite(pr.se) || !std::isfinite(pr.mean_d)) continue;
+          double u_skip = pr.mean_d + ucb_z * pr.se;
+          double u_c2 = pr.mean_d + 0.85 * pr.se;
+          if (!any_finite || u_skip > best_ucb_skip) {
+            best_ucb_skip = u_skip;
+            best_pr = pr;
+          }
+          if (!any_finite || u_c2 > best_ucb_c2) {
+            best_ucb_c2 = u_c2;
+          }
+          any_finite = true;
+        }
+        if (!any_finite) return;
+        if (nv0 >= 60 && best_ucb_skip < 0.0) {
+          skip_rest = true;
+          if (dyn_cfg.verbose >= 2) {
+            math::log_line(dyn_cfg.log_fn,
+                           "      [%s Fold-0 UCB] d=%.2e +/- %.2e (UCB=%.2e < 0, z=%.2f) -> skipping remaining folds\n",
+                           dyn_cfg.log_label ? dyn_cfg.log_label : "DirectTabM",
+                           best_pr.mean_d, best_pr.se, best_ucb_skip, ucb_z);
+          }
+        } else if (best_ucb_c2 < 0.0) {
+          dyn_cfg.allow_cycle2 = false;
+          if (dyn_cfg.verbose >= 2) {
+            math::log_line(dyn_cfg.log_fn,
+                           "      [%s Fold-0 UCB] d=%.2e +/- %.2e (UCB=%.2e < 0) -> disabling Cycle 2 polish\n",
+                           dyn_cfg.log_label ? dyn_cfg.log_label : "DirectTabM",
+                           best_pr.mean_d, best_pr.se, best_ucb_c2);
           }
         }
       }
@@ -4327,12 +4469,13 @@ public:
                        bool par_slices, bool use_mtl) {
       int n_act_so_far = 0;
       TrunkConfig dyn_cfg = st.cfg;
-      for (int f = 0; f < tr.k_folds; ++f) {
+      const int k_run = std::clamp(st.k_act, 1, tr.k_folds);
+      for (int f = 0; f < k_run; ++f) {
         if (dyn_cfg.has_deadline && f > 0 && std::chrono::steady_clock::now() >= dyn_cfg.deadline) break;
         TrunkConfig fold_cfg = dyn_cfg;
         if (fold_cfg.has_deadline) {
           auto now = std::chrono::steady_clock::now();
-          int rem_folds = std::max(1, tr.k_folds - f);
+          int rem_folds = std::max(1, k_run - f);
           if (dyn_cfg.deadline > now) {
             fold_cfg.deadline = now + (dyn_cfg.deadline - now) / rem_folds;
           } else {
@@ -4359,21 +4502,21 @@ public:
         }
         if (tr.fold_trunks[f].active) n_act_so_far++;
         if (tr.use_film_cfg && has_dir && f >= 1 && n_act_so_far == 0) {
-          if (st.cfg.verbose >= 2 && f + 1 < tr.k_folds) {
+          if (st.cfg.verbose >= 2 && f + 1 < k_run) {
             math::log_line(st.cfg.log_fn,
                            "      [%s] short-circuiting remaining %d folds (0/%d active)\n",
                            st.cfg.log_label ? st.cfg.log_label : "ResidualMLP",
-                           tr.k_folds - 1 - f, f + 1);
+                           k_run - 1 - f, f + 1);
           }
           break;
         }
         if (f == 0) {
-          bool skip_dir = false;
-          apply_dir_f0_probe(tr, dyn_cfg, skip_dir);
-          if (skip_dir) break;
+          bool skip_rest = false;
+          apply_f0_ucb_probe(tr, bnd, st, dyn_cfg, skip_rest);
+          if (skip_rest) break;
         }
-        int max_possible = n_act_so_far + (tr.k_folds - 1 - f);
-        if (max_possible * 2 < tr.k_folds) break;
+        int max_possible = n_act_so_far + (k_run - 1 - f);
+        if (max_possible * 2 < k_run) break;
       }
     };
 
@@ -4432,33 +4575,41 @@ public:
 
       std::vector<FoldTask> stage_a;
       if (!use_metal_res) {
-        if (res_trunk.k_folds >= 1) stage_a.push_back({&res_trunk, &bundle_res, &st_res, &st_res.cfg, 0});
-        if (res_trunk.k_folds >= 2 && res_trunk.use_film_cfg && has_dir) {
+        if (st_res.k_act >= 1) stage_a.push_back({&res_trunk, &bundle_res, &st_res, &st_res.cfg, 0});
+        if (N < 1000 && st_res.k_act >= 2 && res_trunk.use_film_cfg && has_dir) {
           stage_a.push_back({&res_trunk, &bundle_res, &st_res, &st_res.cfg, 1});
         }
       }
-      if (has_dir && !use_metal_dir && dir_trunk->k_folds >= 1) {
+      if (has_dir && !use_metal_dir && st_dir.k_act >= 1) {
         stage_a.push_back({dir_trunk, &bundle_dir, &st_dir, &st_dir.cfg, 0});
       }
       run_cpu_tasks(stage_a);
 
-      bool skip_res_rest = (!use_metal_res && res_trunk.use_film_cfg && has_dir && res_trunk.k_folds >= 2 &&
-                            !res_trunk.fold_trunks[0].active && !res_trunk.fold_trunks[1].active);
+      TrunkConfig dyn_cfg_res = st_res.cfg;
+      bool skip_res_rest = false;
+      if (!use_metal_res && st_res.k_act >= 1) {
+        if (N < 1000 && res_trunk.use_film_cfg && has_dir && st_res.k_act >= 2 &&
+            !res_trunk.fold_trunks[0].active && !res_trunk.fold_trunks[1].active) {
+          skip_res_rest = true;
+        } else {
+          apply_f0_ucb_probe(res_trunk, bundle_res, st_res, dyn_cfg_res, skip_res_rest);
+        }
+      }
       TrunkConfig dyn_cfg_dir = st_dir.cfg;
       bool skip_dir_rest = false;
-      if (has_dir && !use_metal_dir && dir_trunk->k_folds >= 1) {
-        apply_dir_f0_probe(*dir_trunk, dyn_cfg_dir, skip_dir_rest);
+      if (has_dir && !use_metal_dir && st_dir.k_act >= 1) {
+        apply_f0_ucb_probe(*dir_trunk, bundle_dir, st_dir, dyn_cfg_dir, skip_dir_rest);
       }
 
       std::vector<FoldTask> stage_b;
       if (!use_metal_res && !skip_res_rest) {
-        int start_f = (res_trunk.k_folds >= 2 && res_trunk.use_film_cfg && has_dir) ? 2 : 1;
-        for (int f = start_f; f < res_trunk.k_folds; ++f) {
-          stage_b.push_back({&res_trunk, &bundle_res, &st_res, &st_res.cfg, f});
+        int start_f = (N < 1000 && st_res.k_act >= 2 && res_trunk.use_film_cfg && has_dir) ? 2 : 1;
+        for (int f = start_f; f < st_res.k_act; ++f) {
+          stage_b.push_back({&res_trunk, &bundle_res, &st_res, &dyn_cfg_res, f});
         }
       }
       if (has_dir && !use_metal_dir && !skip_dir_rest) {
-        for (int f = 1; f < dir_trunk->k_folds; ++f) {
+        for (int f = 1; f < st_dir.k_act; ++f) {
           stage_b.push_back({dir_trunk, &bundle_dir, &st_dir, &dyn_cfg_dir, f});
         }
       }
@@ -4769,6 +4920,36 @@ private:
           if (!fold_trunks[f].active) continue;
           for (int r : va_rows[f]) {
             Z_oob(r, m) = math::soft_clip((Z_oob(r, m) - mu) * inv_s, 6.0);
+          }
+        }
+      }
+    }
+    std::vector<int> inactive_rows;
+    for (int f = 0; f < k_folds; ++f) {
+      if (!fold_trunks[f].active) {
+        inactive_rows.insert(inactive_rows.end(), va_rows[f].begin(), va_rows[f].end());
+      }
+    }
+    if (!inactive_rows.empty()) {
+      std::sort(inactive_rows.begin(), inactive_rows.end());
+      int n_act_tr = 0;
+      for (int f = 0; f < k_folds; ++f) if (fold_trunks[f].active) n_act_tr++;
+      if (n_act_tr > 0) {
+        const int n_inact = static_cast<int>(inactive_rows.size());
+        Eigen::MatrixXd z_acc = Eigen::MatrixXd::Zero(n_inact, q_nn);
+        const double inv_act = 1.0 / static_cast<double>(n_act_tr);
+        for (int fa = 0; fa < k_folds; ++fa) {
+          if (!fold_trunks[fa].active) continue;
+          Eigen::MatrixXd fd_tmp(n_inact, out_dim), z_tmp(n_inact, q_nn);
+          fold_trunks[fa].eval_rows(X_st_rm, ple_m_rm, ple_f_rm, X_per_rm, cat_b_rm, C_ctx_rm,
+                                    ple_mean, ple_mult, inactive_rows, fd_tmp,
+                                    &fold_P_nn[fa], &fold_h_mean[fa], &z_tmp, nullptr, nullptr);
+          z_acc.noalias() += inv_act * z_tmp;
+        }
+        for (int k = 0; k < n_inact; ++k) {
+          int r = inactive_rows[k];
+          for (int m = 0; m < q_nn; ++m) {
+            Z_oob(r, m) = math::soft_clip((z_acc(k, m) - psi_nn_mean(m)) * psi_nn_inv_std(m), 6.0);
           }
         }
       }

@@ -631,6 +631,14 @@ tabweave_default_threads <- function() {
   as.numeric(preds)
 }
 
+.tabweave_oof_mask <- function(oof_preds) {
+  if (is.null(oof_preds)) return(NULL)
+  if (is.matrix(oof_preds)) {
+    return(as.logical(rowSums(!is.finite(oof_preds)) == 0L))
+  }
+  is.finite(oof_preds)
+}
+
 .tabweave_ensure_handle <- function(model) {
   load_tabweave()
   if (is.null(model) || !is.list(model)) {
@@ -671,7 +679,7 @@ tabweave_train <- function(X_train, y_train, X_val = NULL,
                            preset = "balanced", k_folds = -1L,
                            time_limit_sec = 0.0, surrogate_mode = FALSE,
                            cat_cols = NULL, weights = NULL, serializable = TRUE,
-                           y_val = NULL) {
+                           y_val = NULL, active_folds = -1L) {
   load_tabweave()
   task_id <- .tabweave_task_id(task)
   use_ts <- .tabweave_resolve_use_ts(metric, task_id, use_ts_refinement = use_ts_refinement)
@@ -729,7 +737,8 @@ tabweave_train <- function(X_train, y_train, X_val = NULL,
     as.double(.tabweave_parse_preset(preset)),
     .tabweave_opt_num(k_folds, -1.0),
     .tabweave_opt_num(time_limit_sec, 0.0),
-    if (isTRUE(surrogate_mode)) 1.0 else 0.0
+    if (isTRUE(surrogate_mode)) 1.0 else 0.0,
+    .tabweave_opt_num(active_folds, -1.0)
   ))
 
   y_va_num <- NULL
@@ -771,6 +780,7 @@ tabweave_train <- function(X_train, y_train, X_val = NULL,
 
   preds <- .tabweave_format_preds(raw$predictions, task_id, tgt$levels_target)
   oof_preds <- .tabweave_format_preds(raw$oof_predictions, task_id, tgt$levels_target)
+  oof_mask <- .tabweave_oof_mask(oof_preds)
   blend_weights <- raw$blend_weights
   temp_scale <- as.numeric(raw$temp_scale)
   raw_blob <- if (isTRUE(serializable)) .tw_call("r_tabweave_serialize", raw$handle) else NULL
@@ -798,6 +808,7 @@ tabweave_train <- function(X_train, y_train, X_val = NULL,
     model = model_obj,
     predictions = preds,
     oof_predictions = oof_preds,
+    oof_mask = oof_mask,
     blend_weights = blend_weights,
     importances = imp,
     temp_scale = temp_scale,
@@ -959,14 +970,16 @@ tabweave_fit_predict <- function(X_train, y_train, X_test,
                                  verbose = 0L, metric = "auto", use_ts_refinement = NULL,
                                  preset = "balanced", k_folds = -1L,
                                  time_limit_sec = 0.0, surrogate_mode = FALSE,
-                                 cat_cols = NULL, weights = NULL) {
+                                 cat_cols = NULL, weights = NULL, active_folds = -1L) {
   load_tabweave()
   preset_id <- .tabweave_parse_preset(preset)
   k_folds_int <- suppressWarnings(as.integer(k_folds[1L]))
   if (is.na(k_folds_int)) k_folds_int <- -1L
+  active_folds_int <- suppressWarnings(as.integer(active_folds[1L]))
+  if (is.na(active_folds_int)) active_folds_int <- -1L
   tl <- suppressWarnings(as.double(time_limit_sec[1L]))
   if (!is.finite(tl) || tl < 0.0) tl <- 0.0
-  if (!is.null(weights) || preset_id != 0L || k_folds_int > 0L || tl > 0.0 || isTRUE(surrogate_mode)) {
+  if (!is.null(weights) || preset_id != 0L || k_folds_int > 0L || tl > 0.0 || isTRUE(surrogate_mode) || active_folds_int > 0L) {
     fit <- tabweave_train(
       X_train = X_train,
       y_train = y_train,
@@ -985,7 +998,8 @@ tabweave_fit_predict <- function(X_train, y_train, X_test,
       surrogate_mode = isTRUE(surrogate_mode),
       cat_cols = cat_cols,
       weights = weights,
-      serializable = FALSE
+      serializable = FALSE,
+      active_folds = active_folds_int
     )
     on.exit({
       pkg <- .tabweave_env$dll_name
@@ -1098,7 +1112,8 @@ register_tabweave_evaluator <- function(name = "tabweave", stage = 5L,
         cat_cols = extra$cat_cols,
         weights = w_val,
         serializable = ser_flag,
-        y_val = extra$y_val
+        y_val = extra$y_val,
+        active_folds = .tabweave_opt_num(extra$active_folds, -1.0)
       )
       if (isFALSE(extra$compute_importances)) {
         fit$importances <- NULL
@@ -1132,7 +1147,7 @@ register_tabweave_evaluator <- function(name = "tabweave", stage = 5L,
     invisible(NULL)
   }
 
-  traits <- list(is_tree = FALSE, iteration_param = NULL, scale_iterations_with_data = FALSE)
+  traits <- list(is_tree = FALSE, iteration_param = NULL, scale_iterations_with_data = FALSE, fidelity_param = "active_folds")
 
   evoFE::register_evaluator(
     name = name,
@@ -1248,7 +1263,7 @@ glt_train <- function(X_train, y_train, X_val = NULL,
                       preset = "balanced", k_folds = -1L,
                       time_limit_sec = 0.0, surrogate_mode = FALSE,
                       cat_cols = NULL, weights = NULL, serializable = TRUE,
-                      y_val = NULL) {
+                      y_val = NULL, active_folds = -1L) {
   load_tabweave()
   task_id <- .tabweave_task_id(task)
   use_ts <- .tabweave_resolve_use_ts(metric, task_id, use_ts_refinement = use_ts_refinement)
@@ -1288,7 +1303,8 @@ glt_train <- function(X_train, y_train, X_val = NULL,
     as.double(.tabweave_parse_preset(preset)),
     .tabweave_opt_num(k_folds, -1.0),
     .tabweave_opt_num(time_limit_sec, 0.0),
-    if (isTRUE(surrogate_mode)) 1.0 else 0.0
+    if (isTRUE(surrogate_mode)) 1.0 else 0.0,
+    .tabweave_opt_num(active_folds, -1.0)
   ))
 
   y_va_num <- NULL
@@ -1321,6 +1337,7 @@ glt_train <- function(X_train, y_train, X_val = NULL,
 
   preds <- .tabweave_format_preds(raw$predictions, task_id, tgt$levels_target)
   oof_preds <- .tabweave_format_preds(raw$oof_predictions, task_id, tgt$levels_target)
+  oof_mask <- .tabweave_oof_mask(oof_preds)
   oof_neff <- if (!is.null(raw$oof_neff)) as.numeric(raw$oof_neff) else NULL
   temp_scale <- as.numeric(raw$temp_scale)
   raw_blob <- if (isTRUE(serializable)) .tw_call("r_glt_serialize", raw$handle) else NULL
@@ -1345,6 +1362,7 @@ glt_train <- function(X_train, y_train, X_val = NULL,
     model = model_obj,
     predictions = preds,
     oof_predictions = oof_preds,
+    oof_mask = oof_mask,
     oof_neff = oof_neff,
     importances = imp,
     temp_scale = temp_scale,
@@ -1449,21 +1467,24 @@ glt_fit_predict <- function(X_train, y_train, X_test,
                             num_classes = 1L, n_threads = tabweave_default_threads(), seed = 42L,
                             verbose = 0L, metric = "auto", use_ts_refinement = NULL,
                             preset = "balanced", k_folds = -1L, time_limit_sec = 0.0,
-                            surrogate_mode = FALSE, cat_cols = NULL, weights = NULL) {
+                            surrogate_mode = FALSE, cat_cols = NULL, weights = NULL,
+                            active_folds = -1L) {
   load_tabweave()
   preset_id <- .tabweave_parse_preset(preset)
   k_folds_int <- suppressWarnings(as.integer(k_folds[1L]))
   if (is.na(k_folds_int)) k_folds_int <- -1L
+  active_folds_int <- suppressWarnings(as.integer(active_folds[1L]))
+  if (is.na(active_folds_int)) active_folds_int <- -1L
   tl <- suppressWarnings(as.double(time_limit_sec[1L]))
   if (!is.finite(tl) || tl < 0.0) tl <- 0.0
-  if (!is.null(weights) || preset_id != 0L || k_folds_int > 0L || tl > 0.0 || isTRUE(surrogate_mode)) {
+  if (!is.null(weights) || preset_id != 0L || k_folds_int > 0L || tl > 0.0 || isTRUE(surrogate_mode) || active_folds_int > 0L) {
     fit <- glt_train(
       X_train = X_train, y_train = y_train, X_val = X_test,
       task = task, num_classes = num_classes, n_threads = n_threads, seed = seed,
       verbose = verbose, metric = metric, use_ts_refinement = use_ts_refinement,
       preset = preset_id, k_folds = k_folds_int, time_limit_sec = tl,
       surrogate_mode = isTRUE(surrogate_mode), cat_cols = cat_cols, weights = weights,
-      serializable = FALSE
+      serializable = FALSE, active_folds = active_folds_int
     )
     on.exit({
       pkg <- .tabweave_env$dll_name
@@ -1540,7 +1561,8 @@ register_glt_evaluator <- function(name = "glt", preset = "balanced",
         k_folds = .tabweave_opt_num(extra$k_folds, -1.0),
         time_limit_sec = .tabweave_opt_num(extra$time_limit_sec, 0.0),
         surrogate_mode = isTRUE(extra$surrogate_mode),
-        cat_cols = extra$cat_cols, weights = w_val, serializable = ser_flag, y_val = extra$y_val
+        cat_cols = extra$cat_cols, weights = w_val, serializable = ser_flag, y_val = extra$y_val,
+        active_folds = .tabweave_opt_num(extra$active_folds, -1.0)
       )
       if (isFALSE(extra$compute_importances)) fit$importances <- NULL
       fit
@@ -1570,7 +1592,7 @@ register_glt_evaluator <- function(name = "glt", preset = "balanced",
     invisible(NULL)
   }
 
-  traits <- list(is_tree = FALSE, iteration_param = NULL, scale_iterations_with_data = FALSE)
+  traits <- list(is_tree = FALSE, iteration_param = NULL, scale_iterations_with_data = FALSE, fidelity_param = "active_folds")
   evoFE::register_evaluator(name = name, train_func = make_train_fn(preset),
                           predict_func = predict_fn, cleanup_func = cleanup_fn, traits = traits)
 
