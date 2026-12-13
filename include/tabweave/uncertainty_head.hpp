@@ -275,12 +275,7 @@ public:
         cal_v_gp[i] = std::clamp((1.0 / diag) - tau_nugget, 0.0, 1.0);
       }
     } else {
-      std::vector<double> row_u(d_cont);
-      std::vector<uint8_t> row_b(d_cat);
-      Eigen::VectorXd kv_buf(M);
-      for (int ci = 0; ci < n_cal; ++ci) {
-        cal_v_gp[ci] = eval_gp_var_row(grid, cal_idx[ci], row_u, row_b, kv_buf);
-      }
+      eval_gp_var_batch(grid, cal_idx.data(), n_cal, cal_v_gp.data());
     }
 
     // 7. Ensemble variance signal s_ens^2 = tree_std^2 + nn_std^2
@@ -384,23 +379,23 @@ public:
       return se;
     }
 
+    std::vector<double> v_gp_all(N, 0.0);
+    eval_gp_var_batch(test_grid, nullptr, N, v_gp_all.data());
+
+    const double* ts_ptr = (tree_std && tree_std->size() >= N) ? tree_std->data() : nullptr;
+    const double* ns_ptr = (nn_std && nn_std->size() >= N) ? nn_std->data() : nullptr;
 #ifdef _OPENMP
-#pragma omp parallel if (N >= 64 && M >= 8)
+#pragma omp parallel for schedule(static) if (N >= 8192)
 #endif
-    {
-      std::vector<double> row_u(d_cont);
-      std::vector<uint8_t> row_b(d_cat);
-      Eigen::VectorXd kv_buf(M);
-#ifdef _OPENMP
-#pragma omp for schedule(static)
-#endif
-      for (int i = 0; i < N; ++i) {
-        double v_gp = eval_gp_var_row(test_grid, i, row_u, row_b, kv_buf);
-        double ts = (tree_std && i < tree_std->size() && std::isfinite((*tree_std)(i))) ? (*tree_std)(i) : 0.0;
-        double ns = (nn_std && i < nn_std->size() && std::isfinite((*nn_std)(i))) ? (*nn_std)(i) : 0.0;
-        double var = std::max(min_var, c0 + c_gp * v_gp + c_ens * (ts * ts + ns * ns));
-        se(i) = std::sqrt(var);
-      }
+    for (int i = 0; i < N; ++i) {
+      double ts = (ts_ptr && std::isfinite(ts_ptr[i]))
+                      ? ts_ptr[i]
+                      : ((tree_std && i < tree_std->size() && std::isfinite((*tree_std)(i))) ? (*tree_std)(i) : 0.0);
+      double ns = (ns_ptr && std::isfinite(ns_ptr[i]))
+                      ? ns_ptr[i]
+                      : ((nn_std && i < nn_std->size() && std::isfinite((*nn_std)(i))) ? (*nn_std)(i) : 0.0);
+      double var = std::max(min_var, c0 + c_gp * v_gp_all[i] + c_ens * (ts * ts + ns * ns));
+      se(i) = std::sqrt(var);
     }
     return se;
   }
@@ -426,56 +421,171 @@ private:
     return 1.0 - p_cls;
   }
 
+  void eval_gp_var_batch(const EncodedGrid& grid, const int* rows_idx, int n_eval,
+                         double* out_v_gp) const {
+    if (n_eval <= 0) return;
+    const int d_cont = static_cast<int>(cont_cols.size());
+    const int d_cat = static_cast<int>(cat_cols.size());
+    const int M = static_cast<int>(lm_cont.rows());
+    const size_t N_grid = static_cast<size_t>(grid.n_rows);
+    if (M <= 0 || L_chol.rows() != M) {
+      std::fill(out_v_gp, out_v_gp + n_eval, 1.0);
+      return;
+    }
+
+    std::vector<double> lm_sq;
+    if (d_cont > 0) {
+      lm_sq.assign(M, 0.0);
+      for (int u = 0; u < d_cont; ++u) {
+        const double* lmc = lm_cont.col(u).data();
+        for (int m = 0; m < M; ++m) lm_sq[m] += lmc[m] * lmc[m];
+      }
+    }
+    std::vector<uint8_t> lm_cat_T;
+    if (d_cat > 0) {
+      lm_cat_T.resize(static_cast<size_t>(d_cat) * static_cast<size_t>(M));
+      for (int m = 0; m < M; ++m) {
+        const uint8_t* bm = lm_cat.data() + static_cast<size_t>(m) * d_cat;
+        for (int u = 0; u < d_cat; ++u) {
+          lm_cat_T[static_cast<size_t>(u) * M + m] = bm[u];
+        }
+      }
+    }
+    bool safe_trsm = true;
+    for (int i = 0; i < M; ++i) {
+      if (!(std::abs(L_chol(i, i)) > 1e-12)) {
+        safe_trsm = false;
+        break;
+      }
+    }
+
+    constexpr int kBatch = 256;
+    constexpr double kSqrt3 = 1.7320508075688772;
+    const double sqrt3_inv_bw = kSqrt3 * inv_bw;
+    const int n_batches = (n_eval + kBatch - 1) / kBatch;
+    const bool par = (n_batches >= 2 && M >= 8);
+
+#ifdef _OPENMP
+#pragma omp parallel if (par)
+#endif
+    {
+      const int max_nb = std::min(kBatch, n_eval);
+      Eigen::MatrixXd U_blk(d_cont > 0 ? max_nb : 0, d_cont);
+      std::vector<double> u_sq(d_cont > 0 ? max_nb : 0, 0.0);
+      std::vector<double> K_mn(static_cast<size_t>(M) * max_nb);
+      std::vector<double> exp_arg(static_cast<size_t>(M) * max_nb);
+      std::vector<double> exp_out(static_cast<size_t>(M) * max_nb);
+      std::vector<double> sum_g_buf(d_cat > 0 ? M : 0, 0.0);
+
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+      for (int bi = 0; bi < n_batches; ++bi) {
+        const int idx0 = bi * kBatch;
+        const int nb = std::min(kBatch, n_eval - idx0);
+        const int tot = M * nb;
+
+        if (d_cont > 0) {
+          std::fill(u_sq.begin(), u_sq.begin() + nb, 0.0);
+          for (int u = 0; u < d_cont; ++u) {
+            const float* zc = grid.z_soft.col(cont_cols[u]).data();
+            const double sc = cont_weights(u);
+            double* dst = U_blk.data() + static_cast<size_t>(u) * nb;
+            if (!rows_idx) {
+              const float* z0 = zc + idx0;
+              for (int k = 0; k < nb; ++k) {
+                double v = static_cast<double>(z0[k]) * sc;
+                dst[k] = v;
+                u_sq[k] += v * v;
+              }
+            } else {
+              for (int k = 0; k < nb; ++k) {
+                double v = static_cast<double>(zc[rows_idx[idx0 + k]]) * sc;
+                dst[k] = v;
+                u_sq[k] += v * v;
+              }
+            }
+          }
+          math::gemm_f64_raw(false, true, M, nb, d_cont,
+                             lm_cont.data(), M,
+                             U_blk.data(), nb,
+                             K_mn.data(), M, -2.0, 0.0);
+          for (int k = 0; k < nb; ++k) {
+            const double usq_k = u_sq[k];
+            double* col_k = K_mn.data() + static_cast<size_t>(k) * M;
+            double* arg_k = exp_arg.data() + static_cast<size_t>(k) * M;
+            for (int m = 0; m < M; ++m) {
+              double d2 = lm_sq[m] + usq_k + col_k[m];
+              if (d2 < 0.0) d2 = 0.0;
+              double t = sqrt3_inv_bw * std::sqrt(d2);
+              col_k[m] = 1.0 + t;
+              arg_k[m] = -std::min(80.0, t);
+            }
+          }
+        } else {
+          std::fill(K_mn.data(), K_mn.data() + tot, 1.0);
+          std::fill(exp_arg.data(), exp_arg.data() + tot, 0.0);
+        }
+
+        if (d_cat > 0) {
+          for (int k = 0; k < nb; ++k) {
+            const int r = rows_idx ? rows_idx[idx0 + k] : (idx0 + k);
+            double* sg = sum_g_buf.data();
+            std::fill(sg, sg + M, 0.0);
+            for (int u = 0; u < d_cat; ++u) {
+              const uint8_t rb = grid.bins[static_cast<size_t>(cat_cols[u]) * N_grid + r];
+              const double wu = cat_weights(u);
+              const uint8_t* lm_u = lm_cat_T.data() + static_cast<size_t>(u) * M;
+              for (int m = 0; m < M; ++m) {
+                if (lm_u[m] != rb) sg[m] += wu;
+              }
+            }
+            double* arg_k = exp_arg.data() + static_cast<size_t>(k) * M;
+            for (int m = 0; m < M; ++m) {
+              if (sg[m] > 0.0) arg_k[m] -= std::min(80.0, sg[m]);
+            }
+          }
+        }
+
+        math::vexp_f64(tot, exp_arg.data(), exp_out.data());
+        for (int i = 0; i < tot; ++i) {
+          K_mn[i] *= exp_out[i];
+        }
+
+        if (safe_trsm) {
+          math::trsm_f64_left_lower(M, nb, L_chol.data(), M, K_mn.data(), M);
+        } else {
+          for (int k = 0; k < nb; ++k) {
+            double* vk = K_mn.data() + static_cast<size_t>(k) * M;
+            for (int i = 0; i < M; ++i) {
+              double s = vk[i];
+              for (int j = 0; j < i; ++j) s -= L_chol(i, j) * vk[j];
+              double diag = L_chol(i, i);
+              vk[i] = (std::abs(diag) > 1e-12) ? (s / diag) : 0.0;
+            }
+          }
+        }
+
+        for (int k = 0; k < nb; ++k) {
+          const double* vk = K_mn.data() + static_cast<size_t>(k) * M;
+          double norm2 = 0.0;
+          for (int m = 0; m < M; ++m) norm2 += vk[m] * vk[m];
+          out_v_gp[idx0 + k] = std::clamp(1.0 - norm2, 0.0, 1.0);
+        }
+      }
+    }
+  }
+
   inline double eval_gp_var_row(const EncodedGrid& grid, int row,
                                 std::vector<double>& row_u,
                                 std::vector<uint8_t>& row_b,
                                 Eigen::VectorXd& kv_buf) const {
-    const int d_cont = static_cast<int>(cont_cols.size());
-    const int d_cat = static_cast<int>(cat_cols.size());
-    const int M = static_cast<int>(lm_cont.rows());
-    const int N = grid.n_rows;
-    if (M <= 0 || L_chol.rows() != M) return 1.0;
-
-    for (int u = 0; u < d_cont; ++u) {
-      row_u[u] = static_cast<double>(grid.z_soft(row, cont_cols[u])) * cont_weights(u);
-    }
-    for (int u = 0; u < d_cat; ++u) {
-      row_b[u] = grid.bins[static_cast<size_t>(cat_cols[u]) * static_cast<size_t>(N) + row];
-    }
-
-    constexpr double kSqrt3 = 1.7320508075688772;
-    for (int m = 0; m < M; ++m) {
-      double km_c = 1.0;
-      if (d_cont > 0) {
-        double d2 = 0.0;
-        for (int u = 0; u < d_cont; ++u) {
-          double diff = row_u[u] - lm_cont(m, u);
-          d2 += diff * diff;
-        }
-        double t = kSqrt3 * std::sqrt(d2) * inv_bw;
-        km_c = (1.0 + t) * std::exp(-std::min(80.0, t));
-      }
-      double km_cat = 1.0;
-      if (d_cat > 0) {
-        double sum_g = 0.0;
-        const uint8_t* bm = lm_cat.data() + static_cast<size_t>(m) * d_cat;
-        for (int u = 0; u < d_cat; ++u) {
-          if (row_b[u] != bm[u]) sum_g += cat_weights(u);
-        }
-        if (sum_g > 0.0) km_cat = std::exp(-std::min(80.0, sum_g));
-      }
-      kv_buf(m) = km_c * km_cat;
-    }
-
-    // Solve L_chol * v = k(x, M) via forward substitution
-    for (int i = 0; i < M; ++i) {
-      double s = kv_buf(i);
-      for (int j = 0; j < i; ++j) s -= L_chol(i, j) * kv_buf(j);
-      double diag = L_chol(i, i);
-      kv_buf(i) = (std::abs(diag) > 1e-12) ? (s / diag) : 0.0;
-    }
-    double norm2 = kv_buf.squaredNorm();
-    return std::clamp(1.0 - norm2, 0.0, 1.0);
+    (void)row_u;
+    (void)row_b;
+    (void)kv_buf;
+    double out = 1.0;
+    eval_gp_var_batch(grid, &row, 1, &out);
+    return out;
   }
 };
 

@@ -9,10 +9,13 @@
 #include "spectral_anchor.hpp"
 #include "uncertainty_head.hpp"
 #include <Eigen/Dense>
+#include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 namespace tabweave {
@@ -37,7 +40,9 @@ class BinWriter {
 public:
   std::vector<uint8_t> buf;
 
-  BinWriter() { buf.reserve(65536); }
+  explicit BinWriter(size_t reserve_bytes = 2u * 1024u * 1024u) {
+    buf.reserve(reserve_bytes);
+  }
 
   void write_bytes(const void* src, size_t n_bytes) {
     if (n_bytes == 0) return;
@@ -76,8 +81,12 @@ public:
   void write_bool_vec(const std::vector<bool>& v) {
     uint64_t n = static_cast<uint64_t>(v.size());
     write_u64(n);
+    if (n == 0) return;
+    const size_t old_sz = buf.size();
+    buf.resize(old_sz + static_cast<size_t>(n));
+    uint8_t* dst = buf.data() + old_sz;
     for (size_t i = 0; i < v.size(); ++i) {
-      write_bool(v[i]);
+      dst[i] = v[i] ? 1u : 0u;
     }
   }
 
@@ -121,6 +130,11 @@ public:
 
   size_t pos() const noexcept { return pos_; }
   size_t end() const noexcept { return end_; }
+  const uint8_t* cur_ptr() const noexcept { return data_ + pos_; }
+  void advance(size_t n_bytes) {
+    ensure_available(n_bytes);
+    pos_ += n_bytes;
+  }
 
   void ensure_available(size_t n_bytes) const {
     if (pos_ > end_ || n_bytes > end_ - pos_) {
@@ -179,9 +193,16 @@ public:
   void read_bool_vec(std::vector<bool>& out) {
     size_t n = read_checked_count(sizeof(uint8_t));
     out.resize(n);
+    if (n == 0) return;
+    ensure_available(n);
+    const uint8_t* src = data_ + pos_;
     for (size_t i = 0; i < n; ++i) {
-      out[i] = read_bool();
+      if (src[i] > 1u) {
+        throw std::runtime_error("TabWeave deserialization error: invalid boolean byte");
+      }
+      out[i] = (src[i] != 0u);
     }
+    pos_ += n;
   }
 
   void read_vec_xd(Eigen::VectorXd& out) {
@@ -606,30 +627,56 @@ inline void read_regime_tree_config(BinReader& r, RegimeTreeConfig& c) {
   c.log_label = "SlopeTrees";
 }
 
+constexpr size_t kRegimeNodeWireBytes =
+    sizeof(uint64_t) + sizeof(int32_t) * 3 + sizeof(float) * 13 + 2u;
+
+constexpr bool kRegimeNodePackedPrefix =
+    std::is_standard_layout_v<RegimeNode> &&
+    std::is_trivially_copyable_v<RegimeNode> &&
+    offsetof(RegimeNode, cat_left_mask) == 0 &&
+    offsetof(RegimeNode, feature) == 8 &&
+    offsetof(RegimeNode, left_child) == 12 &&
+    offsetof(RegimeNode, right_child) == 16 &&
+    offsetof(RegimeNode, delta_b) == 20 &&
+    offsetof(RegimeNode, delta_u) == 24 &&
+    offsetof(RegimeNode, psi_mu) == 40 &&
+    offsetof(RegimeNode, psi_rad) == 56 &&
+    offsetof(RegimeNode, bin_thr) == 72 &&
+    offsetof(RegimeNode, flags) == 73 &&
+    sizeof(RegimeNode) >= kRegimeNodeWireBytes;
+
 inline void write_regime_node(BinWriter& w, const RegimeNode& nd) {
-  w.write_u64(nd.cat_left_mask);
-  w.write_i32(nd.feature);
-  w.write_i32(nd.left_child);
-  w.write_i32(nd.right_child);
-  w.write_f32(nd.delta_b);
-  for (int i = 0; i < 4; ++i) w.write_f32(nd.delta_u[i]);
-  for (int i = 0; i < 4; ++i) w.write_f32(nd.psi_mu[i]);
-  for (int i = 0; i < 4; ++i) w.write_f32(nd.psi_rad[i]);
-  w.write_u8(nd.bin_thr);
-  w.write_u8(nd.flags);
+  if constexpr (kRegimeNodePackedPrefix) {
+    w.write_bytes(&nd, kRegimeNodeWireBytes);
+  } else {
+    w.write_u64(nd.cat_left_mask);
+    w.write_i32(nd.feature);
+    w.write_i32(nd.left_child);
+    w.write_i32(nd.right_child);
+    w.write_f32(nd.delta_b);
+    for (int i = 0; i < 4; ++i) w.write_f32(nd.delta_u[i]);
+    for (int i = 0; i < 4; ++i) w.write_f32(nd.psi_mu[i]);
+    for (int i = 0; i < 4; ++i) w.write_f32(nd.psi_rad[i]);
+    w.write_u8(nd.bin_thr);
+    w.write_u8(nd.flags);
+  }
 }
 
 inline void read_regime_node(BinReader& r, RegimeNode& nd) {
-  nd.cat_left_mask = r.read_u64();
-  nd.feature = r.read_i32();
-  nd.left_child = r.read_i32();
-  nd.right_child = r.read_i32();
-  nd.delta_b = r.read_f32();
-  for (int i = 0; i < 4; ++i) nd.delta_u[i] = r.read_f32();
-  for (int i = 0; i < 4; ++i) nd.psi_mu[i] = r.read_f32();
-  for (int i = 0; i < 4; ++i) nd.psi_rad[i] = r.read_f32();
-  nd.bin_thr = r.read_u8();
-  nd.flags = r.read_u8();
+  if constexpr (kRegimeNodePackedPrefix) {
+    r.read_bytes(&nd, kRegimeNodeWireBytes);
+  } else {
+    nd.cat_left_mask = r.read_u64();
+    nd.feature = r.read_i32();
+    nd.left_child = r.read_i32();
+    nd.right_child = r.read_i32();
+    nd.delta_b = r.read_f32();
+    for (int i = 0; i < 4; ++i) nd.delta_u[i] = r.read_f32();
+    for (int i = 0; i < 4; ++i) nd.psi_mu[i] = r.read_f32();
+    for (int i = 0; i < 4; ++i) nd.psi_rad[i] = r.read_f32();
+    nd.bin_thr = r.read_u8();
+    nd.flags = r.read_u8();
+  }
 }
 
 inline void write_regime_tree(BinWriter& w, const RegimeTree& tr) {
@@ -639,12 +686,32 @@ inline void write_regime_tree(BinWriter& w, const RegimeTree& tr) {
   w.write_i32(tr.fold_id);
   w.write_i32(tr.target_col);
 
-  w.write_u64(static_cast<uint64_t>(tr.nodes.size()));
-  for (const auto& nd : tr.nodes) write_regime_node(w, nd);
+  const size_t nn = tr.nodes.size();
+  w.write_u64(static_cast<uint64_t>(nn));
+  if (nn > 0) {
+    if constexpr (kRegimeNodePackedPrefix) {
+      const size_t old_sz = w.buf.size();
+      w.buf.resize(old_sz + nn * kRegimeNodeWireBytes);
+      uint8_t* dst = w.buf.data() + old_sz;
+      const RegimeNode* src = tr.nodes.data();
+      for (size_t i = 0; i < nn; ++i) {
+        std::memcpy(dst + i * kRegimeNodeWireBytes, src + i, kRegimeNodeWireBytes);
+      }
+    } else {
+      for (const auto& nd : tr.nodes) write_regime_node(w, nd);
+    }
+  }
 
-  w.write_u64(static_cast<uint64_t>(tr.hi_cat_masks.size()));
-  for (const auto& hm : tr.hi_cat_masks) {
-    for (int k = 0; k < 4; ++k) w.write_u64(hm[k]);
+  const size_t nhm = tr.hi_cat_masks.size();
+  w.write_u64(static_cast<uint64_t>(nhm));
+  if (nhm > 0) {
+    if constexpr (sizeof(std::array<uint64_t, 4>) == sizeof(uint64_t) * 4) {
+      w.write_bytes(tr.hi_cat_masks.data(), nhm * sizeof(uint64_t) * 4);
+    } else {
+      for (const auto& hm : tr.hi_cat_masks) {
+        for (int k = 0; k < 4; ++k) w.write_u64(hm[k]);
+      }
+    }
   }
 
   w.write_pod_vec(tr.obv_feature);
@@ -665,14 +732,33 @@ inline void read_regime_tree(BinReader& r, RegimeTree& tr) {
   tr.fold_id = r.read_i32();
   tr.target_col = r.read_i32();
 
-  size_t nn = r.read_checked_count(sizeof(uint64_t) + sizeof(int32_t) * 3 + sizeof(float) * 13 + 2);
+  size_t nn = r.read_checked_count(kRegimeNodeWireBytes);
   tr.nodes.resize(nn);
-  for (size_t i = 0; i < nn; ++i) read_regime_node(r, tr.nodes[i]);
+  if (nn > 0) {
+    if constexpr (kRegimeNodePackedPrefix) {
+      const size_t total_bytes = nn * kRegimeNodeWireBytes;
+      r.ensure_available(total_bytes);
+      const uint8_t* src = r.cur_ptr();
+      RegimeNode* dst = tr.nodes.data();
+      for (size_t i = 0; i < nn; ++i) {
+        std::memcpy(dst + i, src + i * kRegimeNodeWireBytes, kRegimeNodeWireBytes);
+      }
+      r.advance(total_bytes);
+    } else {
+      for (size_t i = 0; i < nn; ++i) read_regime_node(r, tr.nodes[i]);
+    }
+  }
 
   size_t nhm = r.read_checked_count(sizeof(uint64_t) * 4);
   tr.hi_cat_masks.resize(nhm);
-  for (size_t i = 0; i < nhm; ++i) {
-    for (int k = 0; k < 4; ++k) tr.hi_cat_masks[i][k] = r.read_u64();
+  if (nhm > 0) {
+    if constexpr (sizeof(std::array<uint64_t, 4>) == sizeof(uint64_t) * 4) {
+      r.read_bytes(tr.hi_cat_masks.data(), nhm * sizeof(uint64_t) * 4);
+    } else {
+      for (size_t i = 0; i < nhm; ++i) {
+        for (int k = 0; k < 4; ++k) tr.hi_cat_masks[i][k] = r.read_u64();
+      }
+    }
   }
 
   r.read_pod_vec(tr.obv_feature);
@@ -1046,6 +1132,24 @@ inline void read_uncertainty_head(BinReader& r, CalibratedUncertaintyHead& uh) {
   r.read_mat_xd(uh.L_chol);
 }
 
+inline size_t estimate_regime_forest_bytes(const RegimeForest& f) noexcept {
+  size_t est = 512u;
+  auto add_trees = [&](const std::vector<RegimeTree>& ts) {
+    for (const auto& tr : ts) {
+      est += 128u + tr.nodes.size() * kRegimeNodeWireBytes +
+             tr.hi_cat_masks.size() * 32u +
+             tr.obv_feature.size() * sizeof(int) +
+             tr.obv_bin_thr.size() + tr.obv_miss_left.size() +
+             tr.obv_cat_mask.size() * sizeof(uint64_t) + tr.obv_is_cat.size() +
+             (tr.obv_leaf_b.size() + tr.obv_leaf_u.size() +
+              tr.obv_leaf_mu.size() + tr.obv_leaf_rad.size()) * sizeof(float);
+    }
+  };
+  add_trees(f.trees_A);
+  add_trees(f.trees_B);
+  return est;
+}
+
 } // namespace detail
 
 template <typename ModelT>
@@ -1053,7 +1157,12 @@ inline std::vector<uint8_t> serialize_model(const ModelT& m) {
   if (!m.is_fitted) {
     throw std::runtime_error("TabWeaveModel must be fitted before serialize()");
   }
-  detail::BinWriter w;
+  const size_t est_bytes =
+      512u * 1024u +
+      detail::estimate_regime_forest_bytes(m.wave1_obv) +
+      detail::estimate_regime_forest_bytes(m.wave1_leaf) +
+      detail::estimate_regime_forest_bytes(m.wave2_latent);
+  detail::BinWriter w(std::max<size_t>(2u * 1024u * 1024u, est_bytes));
   w.write_bytes(detail::kSerializationMagic, 4);
   w.write_u32(detail::kSerializationVersion);
 

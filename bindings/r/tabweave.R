@@ -340,8 +340,13 @@ load_tabweave <- function(force_rebuild = FALSE, root_dir = NULL) {
     if (anyNA(y)) stop("y_train contains NA values.")
     if (is.factor(y) || is.character(y) || is.logical(y)) {
       lv <- if (!is.null(levels_target)) levels_target else levels(as.factor(y))
-      fy <- factor(as.character(y), levels = lv)
-      y_num <- ifelse(as.integer(fy) >= 2L, 1.0, 0.0)
+      if (is.factor(y) && !anyNA(lv)) {
+        idx <- match(levels(y), as.character(lv))[as.integer(y)]
+        y_num <- as.double(idx >= 2L)
+      } else {
+        fy <- factor(as.character(y), levels = lv)
+        y_num <- ifelse(as.integer(fy) >= 2L, 1.0, 0.0)
+      }
       return(list(y_num = as.double(y_num), levels_target = lv, num_classes = 1L))
     }
     yn <- as.numeric(y)
@@ -382,9 +387,15 @@ load_tabweave <- function(force_rebuild = FALSE, root_dir = NULL) {
   if (!is.null(num_class) && length(num_class) == 1L && is.finite(num_class) && as.integer(num_class) > nc) {
     nc <- as.integer(num_class)
   }
-  fy <- factor(as.character(y), levels = as.character(levels_target))
-  y_num <- as.double(as.integer(fy) - 1L)
-  list(y_num = y_num, levels_target = as.character(levels_target), num_classes = nc)
+  lv_chr <- as.character(levels_target)
+  if (is.factor(y) && !anyNA(lv_chr)) {
+    idx <- match(levels(y), lv_chr)[as.integer(y)]
+    y_num <- as.double(idx - 1L)
+  } else {
+    fy <- factor(as.character(y), levels = lv_chr)
+    y_num <- as.double(as.integer(fy) - 1L)
+  }
+  list(y_num = y_num, levels_target = lv_chr, num_classes = nc)
 }
 
 .tabweave_prepare_x_matrix <- function(X, feature_names = NULL, cat_levels = NULL) {
@@ -411,7 +422,9 @@ load_tabweave <- function(force_rebuild = FALSE, root_dir = NULL) {
         warning("Missing feature columns filled with NA: ", paste(missing_cols, collapse = ", "))
         for (mc in missing_cols) X[[mc]] <- NA_real_
       }
-      X <- X[, feature_names, drop = FALSE]
+      if (!identical(names(X), feature_names)) {
+        X <- X[, feature_names, drop = FALSE]
+      }
     }
     if (is.null(out_cat_levels)) {
       out_cat_levels <- vector("list", ncol(X))
@@ -445,7 +458,11 @@ load_tabweave <- function(force_rebuild = FALSE, root_dir = NULL) {
           detected_cat <<- c(detected_cat, as.integer(idx - 1L))
           if (is.factor(col) || is.character(col) || !one_based_cats) {
             offset <- if (one_based_cats) 0L else 1L
-            as.double(match(as.character(col), lv) - offset)
+            if (is.factor(col) && !anyNA(lv)) {
+              as.double(match(levels(col), as.character(lv))[as.integer(col)] - offset)
+            } else {
+              as.double(match(as.character(col), lv) - offset)
+            }
           } else {
             as.double(col)
           }
@@ -466,8 +483,8 @@ load_tabweave <- function(force_rebuild = FALSE, root_dir = NULL) {
     rownames(mat) <- NULL
     colnames(mat) <- names(X)
   } else {
-    mat <- as.matrix(X)
-    storage.mode(mat) <- "double"
+    mat <- if (is.matrix(X)) X else as.matrix(X)
+    if (!is.double(mat)) storage.mode(mat) <- "double"
     cn <- colnames(mat)
     if (!is.null(cn) && anyDuplicated(cn)) {
       stop("Input matrix contains duplicate column names.")
@@ -484,7 +501,9 @@ load_tabweave <- function(force_rebuild = FALSE, root_dir = NULL) {
         colnames(add_mat) <- missing_cols
         mat <- cbind(mat, add_mat)
       }
-      mat <- mat[, feature_names, drop = FALSE]
+      if (!identical(colnames(mat), feature_names)) {
+        mat <- mat[, feature_names, drop = FALSE]
+      }
     }
     if (is.null(out_cat_levels) && !is.null(schema) && is.list(schema$levels) &&
         length(schema$levels) > 0L && !is.null(colnames(mat))) {
