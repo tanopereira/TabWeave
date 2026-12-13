@@ -1206,10 +1206,7 @@ struct DiscreteTargetEncoder {
     }
 
     Eigen::MatrixXf out(N, n_te_cols);
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (n_te_cols >= 2 && N >= 256)
-#endif
-    for (int u = 0; u < n_te_cols; ++u) {
+    math::run_for_static(n_te_cols, n_te_cols >= 2 && N >= 256, [&](int u) {
       const double mu = te_mean(u);
       const double inv_s = te_inv_std(u);
       float* dst = out.col(u).data();
@@ -1293,7 +1290,7 @@ struct DiscreteTargetEncoder {
           dst[i] = math::soft_clip_f(static_cast<float>((raw_v - mu) * inv_s), 6.0f);
         }
       }
-    }
+    });
     return out;
   }
 };

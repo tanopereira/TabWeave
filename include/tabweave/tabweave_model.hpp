@@ -14,7 +14,11 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <exception>
+#include <functional>
 #include <stdexcept>
+#include <string>
+#include <thread>
 #include <vector>
 
 namespace tabweave {
@@ -895,6 +899,64 @@ public:
                               : ((1.0 - s3_dir_blend) * val_res_eta + s3_dir_blend * val_dir_eta))
                        : val_res_eta;
     };
+    // Pre-build Step-4 ObliviousTable config before Step 3 so CPU ObliviousTable can overlap with Metal DirectTabM
+    auto build_obv_cfg_and_ext = [&](RegimeTreeConfig& out_obv_cfg, ExternalValData& out_obv_ext) {
+      out_obv_cfg = leaf_cfg;
+      out_obv_cfg.log_label = "ObliviousTable";
+      out_obv_cfg.oblivious = true;
+      out_obv_cfg.allow_dual_stream = true;
+      out_obv_cfg.enable_regime_gain = false;
+      out_obv_cfg.enable_cooldown = true;
+      out_obv_cfg.compute_u_oob = false;
+      out_obv_cfg.compute_tree_std = false;
+      out_obv_cfg.lambda_l1 = 0.0;
+      out_obv_cfg.k_oob_folds = k_cv_shared;
+      out_obv_cfg.active_folds = K_act;
+      out_obv_cfg.shared_fold_of = &shared_fold_of;
+      out_obv_cfg.max_depth = static_cast<int>(std::clamp(std::lround(lerp_d(4.0, 6.0, std::min(1.0, u_log * 3.0))), 4L, 6L));
+      out_obv_cfg.n_rounds = static_cast<int>(std::lround(lerp_d(2500.0, 3500.0, std::min(1.0, u_log * 2.4))));
+      out_obv_cfg.subsample = lerp_d(leaf_cfg.subsample, 0.72, std::max(0.0, (u_log - 0.65) / 0.35));
+      out_obv_cfg.learning_rate = lerp_d(0.075, 0.085, std::pow(u_log, 1.3));
+      out_obv_cfg.patience = static_cast<int>(std::lround(lerp_d(24.0, 28.0, std::min(1.0, u_log * 2.0))));
+      if (eff_preset == 1) {
+        out_obv_cfg.n_rounds = std::clamp(out_obv_cfg.n_rounds / 4, 20, 200);
+        out_obv_cfg.patience = std::max(5, out_obv_cfg.patience / 2);
+      } else if (eff_preset == 2) {
+        out_obv_cfg.n_rounds = static_cast<int>(std::round(out_obv_cfg.n_rounds * 1.25));
+      }
+      if (cfg.obv_depth > 0) out_obv_cfg.max_depth = std::clamp(cfg.obv_depth, 2, 8);
+      if (cfg.obv_rounds > 0) {
+        out_obv_cfg.n_rounds = std::clamp(cfg.obv_rounds, 10, 4000);
+      }
+      if (has_deadline) {
+        out_obv_cfg.has_deadline = true;
+        out_obv_cfg.deadline = stage_deadline(1.0 - refine_reserve_frac);
+      }
+      out_obv_cfg.lr_decay_floor = 1.0;
+      out_obv_cfg.fold_perm_seed = cfg.seed + 701;
+      out_obv_cfg.lambda_level = (cfg.task == TaskType::Regression) ? 1.5 : ((n_train < 500) ? 4.0 : 2.5);
+      if (non_iid_shift && w1.best_rounds < 80 && cfg.obv_depth <= 0) {
+        out_obv_cfg.max_depth = 4;
+        out_obv_cfg.learning_rate = 0.035;
+        out_obv_cfg.lambda_level = std::max(out_obv_cfg.lambda_level, 5.0);
+        out_obv_cfg.patience = 28;
+      }
+      if (has_ext_val) {
+        out_obv_ext.grid = &val_grid;
+        out_obv_ext.y_raw = y_val;
+        out_obv_ext.n = n_val;
+        out_obv_ext.base_eta_raw = &val_base_eta;
+        out_obv_ext.psi_mat = nullptr;
+        out_obv_ext.force_val_es = non_iid_shift;
+      }
+    };
+
+    RegimeTreeConfig obv_cfg_pre;
+    ExternalValData obv_ext_val_pre;
+    ForestFitResult w2a_overlapped;
+    std::vector<std::string> obv_bg_logs;
+    bool obv_ran_overlapped = false;
+
     s3_dir_blend = 0.0;
     if (s2_saturated) {
       trunk.reset_inactive(n_train, cfg.task, out_dim, t_cfg);
@@ -921,12 +983,32 @@ public:
         tr_ext_val.tree_std_val = &w1_val_std;
         tr_ext_val.dir_base_eta = &val_prior_eta;
       }
+      // Overlap Step-4 ObliviousTable on CPU behind Metal Step-3 trunk(s) after InputBundle::build & ResidualMLP finish
+      const bool can_overlap_obv =
+          (cfg.stage == AblationStage::Stage5_FullBlend) &&
+          (cfg.obv_rounds != 0) &&
+          !has_deadline &&
+          (active_threads >= 2);
+      std::function<void()> obv_bg_fn;
+      if (can_overlap_obv) {
+        build_obv_cfg_and_ext(obv_cfg_pre, obv_ext_val_pre);
+        obv_bg_fn = [&]() {
+          RegimeTreeConfig obv_bg_cfg = obv_cfg_pre;
+          obv_bg_cfg.log_fn = trunk_detail::ScopedThreadLogCapture::sink;
+          trunk_detail::ScopedThreadLogCapture cap_obv(obv_bg_logs, true);
+          w2a_overlapped = wave1_obv.fit(
+              grid_spec, train_grid, y_train, anchor.train_loo_eta,
+              nullptr, cfg.task, out_dim, obv_bg_cfg, cfg.seed + 29, w_ptr,
+              has_ext_val ? &obv_ext_val_pre : nullptr);
+        };
+      }
       ModulatedTrunk::fit_dual(
           trunk, t_cfg, w1_aligned_oob, w1.train_u_oob, tree_delta, w1.train_tree_std,
           cfg.seed + 23, tr_res,
           &direct_trunk, &dt_cfg, &eta_prior, cfg.seed + 53, &dir_res,
           grid_spec, train_grid, anchor, y_train, cfg.task, out_dim, &anchor.train_psi, w_ptr,
-          non_iid_shift ? &tr_ext_val : nullptr);
+          non_iid_shift ? &tr_ext_val : nullptr,
+          obv_bg_fn, &obv_ran_overlapped);
       trunk_best_epoch = tr_res.avg_best_epoch;
       direct_trunk_best_epoch = dir_res.avg_best_epoch;
 
@@ -1049,11 +1131,11 @@ public:
       } else {
         const char* mtl_tag = (tr_res.used_metal || dir_res.used_metal) ? " [Metal]" : "";
         math::log_line(cfg.log_fn,
-                       "    [TabWeave C++ %s] Step 3/%d (TabM-Dual%s) | res=%d/%d(ep=%d), dir=%d/%d(ep=%d, w_dir=%.2f), d_in=%d, H=%d/%d | %s %s: %.4f (%.3fs)\n",
+                       "    [TabWeave C++ %s] Step 3/%d (TabM-Dual%s) | res=%d/%d(ep=%d), dir=%d/%d(ep=%d, w_dir=%.2f), d_in=%d/%d, H=%d/%d | %s %s: %.4f (%.3fs)\n",
                        tname, total_steps, mtl_tag,
                        tr_res.active_folds, trunk.k_folds, tr_res.avg_best_epoch,
                        dir_res.active_folds, direct_trunk.k_folds, dir_res.avg_best_epoch,
-                       s3_dir_blend, trunk.d_in, trunk.H, direct_trunk.H, eval_lbl, mname, s4_m, t_trunk);
+                       s3_dir_blend, trunk.d_in, direct_trunk.d_in, trunk.H, direct_trunk.H, eval_lbl, mname, s4_m, t_trunk);
       }
     }
     if (cfg.verbose >= 2 && dir_res.active_folds > 0) {
@@ -1317,61 +1399,19 @@ public:
       w2a.train_oob_eta = w1_aligned_oob;
       w2b.train_oob_eta = w1_aligned_oob;
     } else {
-      RegimeTreeConfig obv_cfg = leaf_cfg;
-      obv_cfg.log_label = "ObliviousTable";
-      obv_cfg.oblivious = true;
-      obv_cfg.allow_dual_stream = true;
-      obv_cfg.enable_regime_gain = false;
-      obv_cfg.enable_cooldown = true;
-      obv_cfg.compute_u_oob = false;
-      obv_cfg.compute_tree_std = false;
-      obv_cfg.lambda_l1 = 0.0;
-      obv_cfg.k_oob_folds = k_cv_shared;
-      obv_cfg.active_folds = K_act;
-      obv_cfg.shared_fold_of = &shared_fold_of;
-      obv_cfg.max_depth = static_cast<int>(std::clamp(std::lround(lerp_d(4.0, 6.0, std::min(1.0, u_log * 3.0))), 4L, 6L));
-      obv_cfg.n_rounds = static_cast<int>(std::lround(lerp_d(2500.0, 3500.0, std::min(1.0, u_log * 2.4))));
-      obv_cfg.subsample = lerp_d(leaf_cfg.subsample, 0.72, std::max(0.0, (u_log - 0.65) / 0.35));
-      obv_cfg.learning_rate = lerp_d(0.075, 0.085, std::pow(u_log, 1.3));
-      obv_cfg.patience = static_cast<int>(std::lround(lerp_d(24.0, 28.0, std::min(1.0, u_log * 2.0))));
-      if (eff_preset == 1) {
-        obv_cfg.n_rounds = std::clamp(obv_cfg.n_rounds / 4, 20, 200);
-        obv_cfg.patience = std::max(5, obv_cfg.patience / 2);
-      } else if (eff_preset == 2) {
-        obv_cfg.n_rounds = static_cast<int>(std::round(obv_cfg.n_rounds * 1.25));
-      }
-      if (cfg.obv_depth > 0) obv_cfg.max_depth = std::clamp(cfg.obv_depth, 2, 8);
-      if (cfg.obv_rounds == 0 || time_expired()) {
+      if (obv_ran_overlapped) {
+        trunk_detail::ScopedThreadLogCapture::flush_to(obv_bg_logs, cfg.log_fn);
+        w2a = std::move(w2a_overlapped);
+        wave1_obv_rounds = w2a.best_rounds;
+      } else if (cfg.obv_rounds == 0 || time_expired()) {
         if (cfg.obv_rounds != 0) stopped_early_by_time_limit = true;
         wave1_obv_rounds = 0;
         w2a.train_oob_eta = w1_aligned_oob;
         if (has_ext_val) w2a.val_eta = w1_aligned_val;
       } else {
-        if (cfg.obv_rounds > 0) {
-          obv_cfg.n_rounds = std::clamp(cfg.obv_rounds, 10, 4000);
-        }
-        if (has_deadline) {
-          obv_cfg.has_deadline = true;
-          obv_cfg.deadline = stage_deadline(1.0 - refine_reserve_frac);
-        }
-        obv_cfg.lr_decay_floor = 1.0;
-        obv_cfg.fold_perm_seed = cfg.seed + 701;
-        obv_cfg.lambda_level = (cfg.task == TaskType::Regression) ? 1.5 : ((n_train < 500) ? 4.0 : 2.5);
-        if (non_iid_shift && w1.best_rounds < 80 && cfg.obv_depth <= 0) {
-          obv_cfg.max_depth = 4;
-          obv_cfg.learning_rate = 0.035;
-          obv_cfg.lambda_level = std::max(obv_cfg.lambda_level, 5.0);
-          obv_cfg.patience = 28;
-        }
+        RegimeTreeConfig obv_cfg;
         ExternalValData obv_ext_val;
-        if (has_ext_val) {
-          obv_ext_val.grid = &val_grid;
-          obv_ext_val.y_raw = y_val;
-          obv_ext_val.n = n_val;
-          obv_ext_val.base_eta_raw = &val_base_eta;
-          obv_ext_val.psi_mat = nullptr;
-          obv_ext_val.force_val_es = non_iid_shift;
-        }
+        build_obv_cfg_and_ext(obv_cfg, obv_ext_val);
         w2a = wave1_obv.fit(grid_spec, train_grid, y_train, anchor.train_loo_eta,
                             nullptr, cfg.task, out_dim, obv_cfg, cfg.seed + 29, w_ptr,
                             has_ext_val ? &obv_ext_val : nullptr);
@@ -2269,6 +2309,61 @@ private:
   Eigen::MatrixXd predict_raw_logits_grid(const EncodedGrid& test_grid, int n_test,
                                           Eigen::VectorXd* out_tree_std = nullptr,
                                           Eigen::VectorXd* out_nn_std = nullptr) const {
+    // Pre-check DirectTabM Metal inference overlap (DirectTabM depends ONLY on test_grid — no SmoothBase/Tree/FiLM dep!)
+    const bool is_stage4 = (cfg.stage == AblationStage::Stage4_ResidualMLP);
+    const bool is_stage5 = (cfg.stage == AblationStage::Stage5_FullBlend);
+    const bool run_w2_s5 = is_stage5 && (wave2_rounds > 0 && refine_n_cols > 0) &&
+                           (!use_consolidation || std::abs(cons_w[5]) > 1e-12);
+    const bool need_psi_nn_dir_s5 = run_w2_s5 && (refine_psi_nn_src == 2);
+    const bool need_sig_dir_s5 = (run_w2_s5 && refine_uses_sigma_dir) ||
+                                 (out_nn_std != nullptr && direct_trunk.active_model && (!use_consolidation || cons_w[3] > 1e-12));
+    const bool need_dir_s5 = direct_trunk.active_model &&
+                             (!use_consolidation || std::abs(cons_w[3]) > 1e-12 ||
+                              (cons_gate_src == 3 && std::abs(cons_w_gate) > 1e-12) ||
+                              need_psi_nn_dir_s5 || need_sig_dir_s5);
+    const bool need_dir_s4 = is_stage4 && direct_trunk.active_model && (s3_dir_blend > 1e-12);
+    const bool async_want_dir = need_dir_s4 || need_dir_s5;
+    const bool async_want_psi = is_stage5 && need_psi_nn_dir_s5;
+    const bool async_want_sig = is_stage4 ? (out_nn_std != nullptr) : need_sig_dir_s5;
+
+    int pred_host_threads = 1;
+#ifdef _OPENMP
+    if (omp_in_parallel() == 0) pred_host_threads = std::max(1, omp_get_max_threads());
+#endif
+    const bool launch_dir_async =
+        async_want_dir &&
+        (n_test >= 4096) &&
+        (pred_host_threads >= 2) &&
+        trunk_detail::overlap_env_enabled() &&
+        direct_trunk.will_use_metal_predict(n_test);
+
+    Eigen::MatrixXd async_d_dir_raw, async_psi_nn_dir;
+    Eigen::VectorXd async_sig_dir;
+    std::exception_ptr dir_pred_exc = nullptr;
+    std::thread dir_pred_thr;
+    struct ScopedThreadJoiner {
+      std::thread& t;
+      ~ScopedThreadJoiner() {
+        if (t.joinable()) t.join();
+      }
+    } dir_pred_joiner{dir_pred_thr};
+
+    if (launch_dir_async) {
+      dir_pred_thr = std::thread([&]() {
+        try {
+          math::ScopedDisableOmp no_omp;
+          Eigen::MatrixXd empty_m;
+          Eigen::VectorXd empty_v;
+          direct_trunk.predict_delta(test_grid, empty_m, Eigen::MatrixXd::Zero(n_test, out_dim),
+                                     empty_v, async_d_dir_raw,
+                                     async_want_psi ? &async_psi_nn_dir : nullptr,
+                                     async_want_sig ? &async_sig_dir : nullptr);
+        } catch (...) {
+          dir_pred_exc = std::current_exception();
+        }
+      });
+    }
+
     Eigen::MatrixXd eta1 = anchor.predict_eta(test_grid);
     if (cfg.stage == AblationStage::Stage1_SmoothBase) {
       if (out_tree_std) out_tree_std->setZero(n_test);
@@ -2305,7 +2400,7 @@ private:
       Eigen::MatrixXd d_leaf, u_leaf;
       Eigen::VectorXd std_leaf;
       const bool need_tr = trunk.active_model && (s3_dir_blend < 1.0 - 1e-12);
-      const bool need_dir = direct_trunk.active_model && (s3_dir_blend > 1e-12);
+      const bool need_dir = need_dir_s4;
       wave1_leaf.predict_delta(test_grid, &psi0, d_leaf,
                                need_tr ? &u_leaf : nullptr,
                                (need_tr || out_tree_std != nullptr) ? &std_leaf : nullptr, &eta1);
@@ -2329,10 +2424,18 @@ private:
         }
         return eta_res;
       }
-      Eigen::MatrixXd empty_m, d_dir;
-      Eigen::VectorXd empty_v;
-      direct_trunk.predict_delta(test_grid, empty_m, Eigen::MatrixXd::Zero(n_test, out_dim),
-                                 empty_v, d_dir, nullptr, out_nn_std ? &sig_dir : nullptr);
+      Eigen::MatrixXd d_dir;
+      if (launch_dir_async) {
+        dir_pred_thr.join();
+        if (dir_pred_exc) std::rethrow_exception(dir_pred_exc);
+        d_dir = std::move(async_d_dir_raw);
+        if (out_nn_std) sig_dir = std::move(async_sig_dir);
+      } else {
+        Eigen::MatrixXd empty_m;
+        Eigen::VectorXd empty_v;
+        direct_trunk.predict_delta(test_grid, empty_m, Eigen::MatrixXd::Zero(n_test, out_dim),
+                                   empty_v, d_dir, nullptr, out_nn_std ? &sig_dir : nullptr);
+      }
       Eigen::MatrixXd eta_dir = build_prior_eta_mat(n_test) + d_dir;
       if (out_nn_std) {
         if (s3_dir_blend >= 1.0 - 1e-12 || !need_tr) *out_nn_std = sig_dir;
@@ -2343,22 +2446,17 @@ private:
     }
 
     // Step 4: Full Blend — skip zero-weight / inactive components
-    const bool run_w2 = (wave2_rounds > 0 && refine_n_cols > 0) &&
-                        (!use_consolidation || std::abs(cons_w[5]) > 1e-12);
+    const bool run_w2 = run_w2_s5;
     const bool need_psi_nn_res = run_w2 && (refine_psi_nn_src == 1);
-    const bool need_psi_nn_dir = run_w2 && (refine_psi_nn_src == 2);
+    const bool need_psi_nn_dir = need_psi_nn_dir_s5;
     const bool need_sig_res = (run_w2 && refine_uses_sigma_res) ||
                               (out_nn_std != nullptr && trunk.active_model && (!use_consolidation || cons_w[2] > 1e-12));
-    const bool need_sig_dir = (run_w2 && refine_uses_sigma_dir) ||
-                              (out_nn_std != nullptr && direct_trunk.active_model && (!use_consolidation || cons_w[3] > 1e-12));
+    const bool need_sig_dir = need_sig_dir_s5;
     const bool need_trunk = trunk.active_model &&
                             (!use_consolidation || std::abs(cons_w[2]) > 1e-12 ||
                              (cons_gate_src == 2 && std::abs(cons_w_gate) > 1e-12) ||
                              need_psi_nn_res || need_sig_res);
-    const bool need_dir_trunk = direct_trunk.active_model &&
-                                (!use_consolidation || std::abs(cons_w[3]) > 1e-12 ||
-                                 (cons_gate_src == 3 && std::abs(cons_w_gate) > 1e-12) ||
-                                 need_psi_nn_dir || need_sig_dir);
+    const bool need_dir_trunk = need_dir_s5;
     const bool need_obv = (wave1_obv_rounds > 0) &&
                           (!use_consolidation || std::abs(cons_w[4]) > 1e-12);
     const bool need_glt_ind = glt_specialist_active &&
@@ -2382,43 +2480,7 @@ private:
     if (std::abs(s2_align_scale - 1.0) > 1e-9) eta_s2 *= s2_align_scale;
     Eigen::MatrixXd d_leaf_net = eta_s2 - eta1;
 
-    Eigen::MatrixXd d_res_nn, psi_nn_res;
-    Eigen::VectorXd sig_res;
-    if (need_trunk) {
-      trunk.predict_delta(test_grid, u_leaf, d_leaf_net, std_leaf, d_res_nn,
-                          need_psi_nn_res ? &psi_nn_res : nullptr,
-                          need_sig_res ? &sig_res : nullptr);
-    } else {
-      d_res_nn = Eigen::MatrixXd::Zero(n_test, out_dim);
-    }
-
-    Eigen::MatrixXd d_dir_nn, psi_nn_dir;
-    Eigen::VectorXd sig_dir;
-    if (need_dir_trunk) {
-      Eigen::MatrixXd empty_m, d_dir_raw;
-      Eigen::VectorXd empty_v;
-      direct_trunk.predict_delta(test_grid, empty_m, Eigen::MatrixXd::Zero(n_test, out_dim),
-                                 empty_v, d_dir_raw,
-                                 need_psi_nn_dir ? &psi_nn_dir : nullptr,
-                                 need_sig_dir ? &sig_dir : nullptr);
-      d_dir_nn = (build_prior_eta_mat(n_test) + d_dir_raw) - eta_s2;
-    } else {
-      d_dir_nn = Eigen::MatrixXd::Zero(n_test, out_dim);
-    }
-
-    if (out_nn_std) {
-      double w_r = (trunk.active_model && sig_res.size() == n_test) ? (use_consolidation ? std::max(0.0, cons_w[2]) : (1.0 - s3_dir_blend)) : 0.0;
-      double w_d = (direct_trunk.active_model && sig_dir.size() == n_test) ? (use_consolidation ? std::max(0.0, cons_w[3]) : s3_dir_blend) : 0.0;
-      double w_sum = w_r + w_d;
-      if (w_sum > 1e-12) {
-        *out_nn_std = Eigen::VectorXd::Zero(n_test);
-        if (w_r > 1e-12) out_nn_std->noalias() += (w_r / w_sum) * sig_res;
-        if (w_d > 1e-12) out_nn_std->noalias() += (w_d / w_sum) * sig_dir;
-      } else {
-        out_nn_std->setZero(n_test);
-      }
-    }
-
+    // Run independent CPU stages (ObliviousTable, GLT, ResidualMLP) before joining async Metal DirectTabM
     Eigen::MatrixXd d_obv_rel;
     if (need_obv) {
       Eigen::MatrixXd d_obv_raw;
@@ -2445,6 +2507,51 @@ private:
     } else {
       d_glt_rel = Eigen::MatrixXd::Zero(n_test, out_dim);
       d_glt_res_te = Eigen::MatrixXd::Zero(n_test, out_dim);
+    }
+
+    Eigen::MatrixXd d_res_nn, psi_nn_res;
+    Eigen::VectorXd sig_res;
+    if (need_trunk) {
+      trunk.predict_delta(test_grid, u_leaf, d_leaf_net, std_leaf, d_res_nn,
+                          need_psi_nn_res ? &psi_nn_res : nullptr,
+                          need_sig_res ? &sig_res : nullptr);
+    } else {
+      d_res_nn = Eigen::MatrixXd::Zero(n_test, out_dim);
+    }
+
+    Eigen::MatrixXd d_dir_nn, psi_nn_dir;
+    Eigen::VectorXd sig_dir;
+    if (need_dir_trunk) {
+      if (launch_dir_async) {
+        dir_pred_thr.join();
+        if (dir_pred_exc) std::rethrow_exception(dir_pred_exc);
+        if (need_psi_nn_dir) psi_nn_dir = std::move(async_psi_nn_dir);
+        if (need_sig_dir) sig_dir = std::move(async_sig_dir);
+        d_dir_nn = (build_prior_eta_mat(n_test) + async_d_dir_raw) - eta_s2;
+      } else {
+        Eigen::MatrixXd empty_m, d_dir_raw;
+        Eigen::VectorXd empty_v;
+        direct_trunk.predict_delta(test_grid, empty_m, Eigen::MatrixXd::Zero(n_test, out_dim),
+                                   empty_v, d_dir_raw,
+                                   need_psi_nn_dir ? &psi_nn_dir : nullptr,
+                                   need_sig_dir ? &sig_dir : nullptr);
+        d_dir_nn = (build_prior_eta_mat(n_test) + d_dir_raw) - eta_s2;
+      }
+    } else {
+      d_dir_nn = Eigen::MatrixXd::Zero(n_test, out_dim);
+    }
+
+    if (out_nn_std) {
+      double w_r = (trunk.active_model && sig_res.size() == n_test) ? (use_consolidation ? std::max(0.0, cons_w[2]) : (1.0 - s3_dir_blend)) : 0.0;
+      double w_d = (direct_trunk.active_model && sig_dir.size() == n_test) ? (use_consolidation ? std::max(0.0, cons_w[3]) : s3_dir_blend) : 0.0;
+      double w_sum = w_r + w_d;
+      if (w_sum > 1e-12) {
+        *out_nn_std = Eigen::VectorXd::Zero(n_test);
+        if (w_r > 1e-12) out_nn_std->noalias() += (w_r / w_sum) * sig_res;
+        if (w_d > 1e-12) out_nn_std->noalias() += (w_d / w_sum) * sig_dir;
+      } else {
+        out_nn_std->setZero(n_test);
+      }
     }
 
     Eigen::MatrixXd d_w2;
@@ -3156,69 +3263,137 @@ private:
 
           if (cfg.task == TaskType::Multiclass) {
             double p_dot[10], df[10];
-            for (int k = k0; k < k1; ++k) {
-              const int idx = rows[k];
-              const double wi = sample_weight ? sample_weight[idx] : 1.0;
-              const double* row_f = flat_comp.data() + static_cast<size_t>(idx) * row_stride;
-              double max_e = -std::numeric_limits<double>::infinity();
-              for (int c = 0; c < out_dim; ++c) {
-                const double* fc = row_f + static_cast<size_t>(c) * static_cast<size_t>(M_act);
-                double ev = 0.0;
-                for (int u = 0; u < M_act; ++u) ev += wa[u] * fc[u];
-                e_row[c] = ev;
-                if (ev > max_e) max_e = ev;
-              }
-              double se = 0.0;
-              for (int c = 0; c < out_dim; ++c) {
-                double ec = std::exp(std::clamp(e_row[c] - max_e, -60.0, 0.0));
-                p_row[c] = ec;
-                se += ec;
-              }
-              const double inv_se = 1.0 / std::max(1e-30, se);
-              const int cls = y_cls_idx[idx];
-              for (int u = 0; u < M_act; ++u) p_dot[u] = 0.0;
-              for (int c = 0; c < out_dim; ++c) {
-                const double pc = p_row[c] * inv_se;
-                p_row[c] = pc;
-                sh += wi * std::max(pc * (1.0 - pc), 1e-4);
-                const double* fc = row_f + static_cast<size_t>(c) * static_cast<size_t>(M_act);
-                for (int u = 0; u < M_act; ++u) p_dot[u] += pc * fc[u];
-              }
-              for (int c = 0; c < out_dim; ++c) {
-                const double pc = p_row[c];
-                const double gc = wi * (pc - ((c == cls) ? 1.0 : 0.0));
-                const double wpc = wi * pc;
-                const double* fc = row_f + static_cast<size_t>(c) * static_cast<size_t>(M_act);
-                for (int u = 0; u < M_act; ++u) {
-                  g_loc[u] += gc * fc[u];
-                  df[u] = fc[u] - p_dot[u];
+            constexpr int kMcTile = 64;
+            if (out_dim <= 32) {
+              double exp_tile[kMcTile * 32];
+              for (int kt = k0; kt < k1; kt += kMcTile) {
+                const int tn = std::min(kMcTile, k1 - kt);
+                for (int ti = 0; ti < tn; ++ti) {
+                  const int idx = rows[kt + ti];
+                  const double* row_f = flat_comp.data() + static_cast<size_t>(idx) * row_stride;
+                  double* er = exp_tile + static_cast<size_t>(ti) * static_cast<size_t>(out_dim);
+                  double max_e = -std::numeric_limits<double>::infinity();
+                  for (int c = 0; c < out_dim; ++c) {
+                    const double* fc = row_f + static_cast<size_t>(c) * static_cast<size_t>(M_act);
+                    double ev = 0.0;
+                    for (int u = 0; u < M_act; ++u) ev += wa[u] * fc[u];
+                    er[c] = ev;
+                    if (ev > max_e) max_e = ev;
+                  }
+                  for (int c = 0; c < out_dim; ++c) {
+                    er[c] = std::clamp(er[c] - max_e, -60.0, 0.0);
+                  }
                 }
-                for (int u = 0; u < M_act; ++u) {
-                  const double wpu = wpc * df[u];
-                  for (int v = u; v < M_act; ++v) H_loc[u][v] += wpu * df[v];
+                math::vexp_f64(tn * out_dim, exp_tile, exp_tile);
+                for (int ti = 0; ti < tn; ++ti) {
+                  const int idx = rows[kt + ti];
+                  const double wi = sample_weight ? sample_weight[idx] : 1.0;
+                  const double* row_f = flat_comp.data() + static_cast<size_t>(idx) * row_stride;
+                  double* er = exp_tile + static_cast<size_t>(ti) * static_cast<size_t>(out_dim);
+                  double se = 0.0;
+                  for (int c = 0; c < out_dim; ++c) se += er[c];
+                  const double inv_se = 1.0 / std::max(1e-30, se);
+                  const int cls = y_cls_idx[idx];
+                  for (int u = 0; u < M_act; ++u) p_dot[u] = 0.0;
+                  for (int c = 0; c < out_dim; ++c) {
+                    const double pc = er[c] * inv_se;
+                    er[c] = pc;
+                    sh += wi * std::max(pc * (1.0 - pc), 1e-4);
+                    const double* fc = row_f + static_cast<size_t>(c) * static_cast<size_t>(M_act);
+                    for (int u = 0; u < M_act; ++u) p_dot[u] += pc * fc[u];
+                  }
+                  for (int c = 0; c < out_dim; ++c) {
+                    const double pc = er[c];
+                    const double gc = wi * (pc - ((c == cls) ? 1.0 : 0.0));
+                    const double wpc = wi * pc;
+                    const double* fc = row_f + static_cast<size_t>(c) * static_cast<size_t>(M_act);
+                    for (int u = 0; u < M_act; ++u) {
+                      g_loc[u] += gc * fc[u];
+                      df[u] = fc[u] - p_dot[u];
+                    }
+                    for (int u = 0; u < M_act; ++u) {
+                      const double wpu = wpc * df[u];
+                      for (int v = u; v < M_act; ++v) H_loc[u][v] += wpu * df[v];
+                    }
+                  }
+                }
+              }
+            } else {
+              for (int k = k0; k < k1; ++k) {
+                const int idx = rows[k];
+                const double wi = sample_weight ? sample_weight[idx] : 1.0;
+                const double* row_f = flat_comp.data() + static_cast<size_t>(idx) * row_stride;
+                double max_e = -std::numeric_limits<double>::infinity();
+                for (int c = 0; c < out_dim; ++c) {
+                  const double* fc = row_f + static_cast<size_t>(c) * static_cast<size_t>(M_act);
+                  double ev = 0.0;
+                  for (int u = 0; u < M_act; ++u) ev += wa[u] * fc[u];
+                  e_row[c] = ev;
+                  if (ev > max_e) max_e = ev;
+                }
+                for (int c = 0; c < out_dim; ++c) {
+                  p_row[c] = std::clamp(e_row[c] - max_e, -60.0, 0.0);
+                }
+                math::vexp_f64(out_dim, p_row, p_row);
+                double se = 0.0;
+                for (int c = 0; c < out_dim; ++c) se += p_row[c];
+                const double inv_se = 1.0 / std::max(1e-30, se);
+                const int cls = y_cls_idx[idx];
+                for (int u = 0; u < M_act; ++u) p_dot[u] = 0.0;
+                for (int c = 0; c < out_dim; ++c) {
+                  const double pc = p_row[c] * inv_se;
+                  p_row[c] = pc;
+                  sh += wi * std::max(pc * (1.0 - pc), 1e-4);
+                  const double* fc = row_f + static_cast<size_t>(c) * static_cast<size_t>(M_act);
+                  for (int u = 0; u < M_act; ++u) p_dot[u] += pc * fc[u];
+                }
+                for (int c = 0; c < out_dim; ++c) {
+                  const double pc = p_row[c];
+                  const double gc = wi * (pc - ((c == cls) ? 1.0 : 0.0));
+                  const double wpc = wi * pc;
+                  const double* fc = row_f + static_cast<size_t>(c) * static_cast<size_t>(M_act);
+                  for (int u = 0; u < M_act; ++u) {
+                    g_loc[u] += gc * fc[u];
+                    df[u] = fc[u] - p_dot[u];
+                  }
+                  for (int u = 0; u < M_act; ++u) {
+                    const double wpu = wpc * df[u];
+                    for (int v = u; v < M_act; ++v) H_loc[u][v] += wpu * df[v];
+                  }
                 }
               }
             }
           } else {
-            for (int k = k0; k < k1; ++k) {
-              const int idx = rows[k];
-              const double wi = sample_weight ? sample_weight[idx] : 1.0;
-              const double* fc = flat_comp.data() + static_cast<size_t>(idx) * static_cast<size_t>(M_act);
-              double eta = w[0];
-              for (int u = 0; u < M_act; ++u) eta += wa[u] * fc[u];
-              const double e = std::clamp(eta, -25.0, 25.0);
-              const double p = 1.0 / (1.0 + std::exp(-e));
-              const double gi = wi * (p - y_norm[idx]);
-              const double hi_val = wi * std::max(p * (1.0 - p), 1e-4);
-              sh += hi_val;
-              g0 += gi;
-              H00 += hi_val;
-              for (int u = 0; u < M_act; ++u) {
-                const double fu = fc[u];
-                g_loc[u] += gi * fu;
-                const double hu = hi_val * fu;
-                H0_row[u] += hu;
-                for (int v = u; v < M_act; ++v) H_loc[u][v] += hu * fc[v];
+            constexpr int kBinTile = 256;
+            double neg_eta[kBinTile];
+            double exp_neg[kBinTile];
+            for (int kt = k0; kt < k1; kt += kBinTile) {
+              const int tn = std::min(kBinTile, k1 - kt);
+              for (int ti = 0; ti < tn; ++ti) {
+                const int idx = rows[kt + ti];
+                const double* fc = flat_comp.data() + static_cast<size_t>(idx) * static_cast<size_t>(M_act);
+                double eta = w[0];
+                for (int u = 0; u < M_act; ++u) eta += wa[u] * fc[u];
+                neg_eta[ti] = -std::clamp(eta, -25.0, 25.0);
+              }
+              math::vexp_f64(tn, neg_eta, exp_neg);
+              for (int ti = 0; ti < tn; ++ti) {
+                const int idx = rows[kt + ti];
+                const double wi = sample_weight ? sample_weight[idx] : 1.0;
+                const double* fc = flat_comp.data() + static_cast<size_t>(idx) * static_cast<size_t>(M_act);
+                const double p = 1.0 / (1.0 + exp_neg[ti]);
+                const double gi = wi * (p - y_norm[idx]);
+                const double hi_val = wi * std::max(p * (1.0 - p), 1e-4);
+                sh += hi_val;
+                g0 += gi;
+                H00 += hi_val;
+                for (int u = 0; u < M_act; ++u) {
+                  const double fu = fc[u];
+                  g_loc[u] += gi * fu;
+                  const double hu = hi_val * fu;
+                  H0_row[u] += hu;
+                  for (int v = u; v < M_act; ++v) H_loc[u][v] += hu * fc[v];
+                }
               }
             }
           }

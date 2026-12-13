@@ -76,7 +76,62 @@ inline void ensure_blas_threading_for_call(bool want_single) noexcept {
 inline void ensure_blas_threading_for_call(bool) noexcept {}
 #endif
 
+inline bool& tl_omp_disabled_flag() noexcept {
+  static thread_local bool flag = false;
+  return flag;
+}
+
+inline bool is_omp_disabled() noexcept {
+  return tl_omp_disabled_flag();
+}
+
+// Disables all OpenMP/libomp calls on the current std::thread without touching libomp TLS.
+struct ScopedDisableOmp {
+  bool prev = false;
+  ScopedDisableOmp() noexcept : prev(tl_omp_disabled_flag()) {
+    tl_omp_disabled_flag() = true;
+  }
+  ~ScopedDisableOmp() noexcept {
+    tl_omp_disabled_flag() = prev;
+  }
+  ScopedDisableOmp(const ScopedDisableOmp&) = delete;
+  ScopedDisableOmp& operator=(const ScopedDisableOmp&) = delete;
+};
+
+template <typename Fn>
+inline void run_blocks_dyn4(int n_blocks, bool par, Fn&& fn) {
+  if (par && !is_omp_disabled()) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 4)
+#endif
+    for (int b = 0; b < n_blocks; ++b) {
+      fn(b);
+    }
+  } else {
+    for (int b = 0; b < n_blocks; ++b) {
+      fn(b);
+    }
+  }
+}
+
+template <typename Fn>
+inline void run_for_static(int n, bool par, Fn&& fn) {
+  if (par && !is_omp_disabled()) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (int i = 0; i < n; ++i) {
+      fn(i);
+    }
+  } else {
+    for (int i = 0; i < n; ++i) {
+      fn(i);
+    }
+  }
+}
+
 inline bool want_single_thread_blas(int64_t flops) noexcept {
+  if (is_omp_disabled()) return true;
 #ifdef _OPENMP
   if (omp_in_parallel() != 0) return true;
   if (omp_get_max_threads() <= 1) return true;
@@ -1074,7 +1129,7 @@ inline double compute_accuracy(int n, int n_classes, const double* y_true_cls, c
 }
 
 inline bool can_parallel_loss_blocks(int n_blocks) noexcept {
-  if (n_blocks < 2) return false;
+  if (n_blocks < 2 || is_omp_disabled()) return false;
 #ifdef _OPENMP
   return omp_in_parallel() == 0;
 #else
@@ -1104,13 +1159,10 @@ inline double compute_task_loss_from_eta(TaskType task, int n, int out_dim,
       double sse = 0.0;
       if (use_blocked) {
         std::vector<double> blk(n_blocks, 0.0);
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 4) if (par)
-#endif
-        for (int b = 0; b < n_blocks; ++b) {
+        run_blocks_dyn4(n_blocks, par, [&](int b) {
           int i0 = b * kLossBlock;
           blk[b] = eval_block(i0, std::min(n, i0 + kLossBlock));
-        }
+        });
         for (int b = 0; b < n_blocks; ++b) sse += blk[b];
       } else {
         sse = eval_block(0, n);
@@ -1131,13 +1183,10 @@ inline double compute_task_loss_from_eta(TaskType task, int n, int out_dim,
     double sse = 0.0, sum_w = 0.0;
     if (use_blocked) {
       std::vector<double> blk(n_blocks, 0.0), blk_w(n_blocks, 0.0);
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 4) if (par)
-#endif
-      for (int b = 0; b < n_blocks; ++b) {
+      run_blocks_dyn4(n_blocks, par, [&](int b) {
         int i0 = b * kLossBlock;
         blk[b] = eval_block_w(i0, std::min(n, i0 + kLossBlock), blk_w[b]);
-      }
+      });
       for (int b = 0; b < n_blocks; ++b) {
         sse += blk[b];
         sum_w += blk_w[b];
@@ -1172,13 +1221,10 @@ inline double compute_task_loss_from_eta(TaskType task, int n, int out_dim,
       double ll = 0.0;
       if (use_blocked) {
         std::vector<double> blk(n_blocks, 0.0);
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 4) if (par)
-#endif
-        for (int b = 0; b < n_blocks; ++b) {
+        run_blocks_dyn4(n_blocks, par, [&](int b) {
           int i0 = b * kLossBlock;
           blk[b] = eval_block(i0, std::min(n, i0 + kLossBlock));
-        }
+        });
         for (int b = 0; b < n_blocks; ++b) ll += blk[b];
       } else {
         ll = eval_block(0, n);
@@ -1211,13 +1257,10 @@ inline double compute_task_loss_from_eta(TaskType task, int n, int out_dim,
     double ll = 0.0, sum_w = 0.0;
     if (use_blocked) {
       std::vector<double> blk(n_blocks, 0.0), blk_w(n_blocks, 0.0);
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 4) if (par)
-#endif
-      for (int b = 0; b < n_blocks; ++b) {
+      run_blocks_dyn4(n_blocks, par, [&](int b) {
         int i0 = b * kLossBlock;
         blk[b] = eval_block_w(i0, std::min(n, i0 + kLossBlock), blk_w[b]);
-      }
+      });
       for (int b = 0; b < n_blocks; ++b) {
         ll += blk[b];
         sum_w += blk_w[b];
@@ -1265,13 +1308,10 @@ inline double compute_task_loss_from_eta(TaskType task, int n, int out_dim,
       double ll = 0.0;
       if (use_blocked) {
         std::vector<double> blk(n_blocks, 0.0);
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 4) if (par)
-#endif
-        for (int b = 0; b < n_blocks; ++b) {
+        run_blocks_dyn4(n_blocks, par, [&](int b) {
           int i0 = b * kLossBlock;
           blk[b] = eval_block(i0, std::min(n, i0 + kLossBlock));
-        }
+        });
         for (int b = 0; b < n_blocks; ++b) ll += blk[b];
       } else {
         ll = eval_block(0, n);
@@ -1316,13 +1356,10 @@ inline double compute_task_loss_from_eta(TaskType task, int n, int out_dim,
     double ll = 0.0, sum_w = 0.0;
     if (use_blocked) {
       std::vector<double> blk(n_blocks, 0.0), blk_w(n_blocks, 0.0);
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 4) if (par)
-#endif
-      for (int b = 0; b < n_blocks; ++b) {
+      run_blocks_dyn4(n_blocks, par, [&](int b) {
         int i0 = b * kLossBlock;
         blk[b] = eval_block_w(i0, std::min(n, i0 + kLossBlock), blk_w[b]);
-      }
+      });
       for (int b = 0; b < n_blocks; ++b) {
         ll += blk[b];
         sum_w += blk_w[b];
@@ -1465,10 +1502,7 @@ struct TSRefContext {
         int N1 = 0;
         if (use_blocked) {
           std::vector<int> blk_n1(n_blocks, 0);
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 4) if (par)
-#endif
-          for (int b = 0; b < n_blocks; ++b) {
+          run_blocks_dyn4(n_blocks, par, [&](int b) {
             int i0 = b * kLossBlock;
             int i1 = std::min(n, i0 + kLossBlock);
             int c1 = 0;
@@ -1478,7 +1512,7 @@ struct TSRefContext {
               c1 += yi;
             }
             blk_n1[b] = c1;
-          }
+          });
           for (int b = 0; b < n_blocks; ++b) N1 += blk_n1[b];
         } else {
           for (int i = 0; i < n; ++i) {
@@ -1529,10 +1563,7 @@ struct TSRefContext {
         std::vector<int> N_c(C, 0);
         if (use_blocked) {
           std::vector<int> blk_nc(static_cast<size_t>(n_blocks) * C, 0);
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 4) if (par)
-#endif
-          for (int b = 0; b < n_blocks; ++b) {
+          run_blocks_dyn4(n_blocks, par, [&](int b) {
             int i0 = b * kLossBlock;
             int i1 = std::min(n, i0 + kLossBlock);
             int* b_cnt = &blk_nc[static_cast<size_t>(b) * C];
@@ -1541,7 +1572,7 @@ struct TSRefContext {
               y_cls[i] = cls;
               b_cnt[cls]++;
             }
-          }
+          });
           for (int b = 0; b < n_blocks; ++b) {
             const int* b_cnt = &blk_nc[static_cast<size_t>(b) * C];
             for (int c = 0; c < C; ++c) N_c[c] += b_cnt[c];
@@ -1639,139 +1670,162 @@ inline double compute_ts_refinement(TaskType task, int n, int out_dim,
     double* zp = W.z.data();
     const double w1 = W.w1, w0 = W.w0;
 
-#ifdef _OPENMP
-#pragma omp parallel if (par)
-#endif
-    {
-      constexpr int kBufMax = 4096;
-      double eb[kBufMax], lb[kBufMax];
-
-#ifdef _OPENMP
-#pragma omp for schedule(dynamic, 4)
-#endif
-      for (int b = 0; b < n_blocks; ++b) {
-        int i0 = b * blk_len;
-        int i1 = std::min(n, i0 + blk_len);
-        double bwz = 0.0;
-        double braw = 0.0;
-        for (int i = i0; i < i1; ++i) {
-          double raw = eta[i];
-          double zi = std::isfinite(raw) ? std::clamp(raw, -35.0, 35.0) : 0.0;
-          zp[i] = zi;
-          double wi = swp ? swp[i] : 1.0;
-          bwz += wi * (yb[i] ? w1 : w0) * zi;
-        }
-        if (need_raw) {
-          for (int st = i0; st < i1; st += kBufMax) {
-            int cnt = std::min(kBufMax, i1 - st);
-            for (int k = 0; k < cnt; ++k) eb[k] = -std::abs(zp[st + k]);
-            vexp_f64(cnt, eb, eb);
-            vlog1p_f64(cnt, eb, lb);
-            for (int k = 0; k < cnt; ++k) {
-              int i = st + k;
-              double zi = zp[i];
-              double z_clip = std::clamp(zi, -34.0, 34.0);
-              double log1p_exp = (z_clip > 0.0) ? (z_clip + lb[k]) : lb[k];
-              if (std::abs(zi) > 34.0) {
-                double az = std::abs(z_clip);
-                log1p_exp = (z_clip > 0.0) ? (z_clip + std::log1p(std::exp(-az))) : std::log1p(std::exp(z_clip));
-              }
-              double wi = swp ? swp[i] : 1.0;
-              braw += wi * (log1p_exp - (yb[i] ? z_clip : 0.0));
-            }
-          }
-          W.blk_raw[b] = braw;
-        }
-        W.blk_wz[b] = bwz;
+    constexpr int kBufMax = 4096;
+    auto bin_prep_blk = [&](int b, double* eb, double* lb) {
+      int i0 = b * blk_len;
+      int i1 = std::min(n, i0 + blk_len);
+      double bwz = 0.0;
+      double braw = 0.0;
+      for (int i = i0; i < i1; ++i) {
+        double raw = eta[i];
+        double zi = std::isfinite(raw) ? std::clamp(raw, -35.0, 35.0) : 0.0;
+        zp[i] = zi;
+        double wi = swp ? swp[i] : 1.0;
+        bwz += wi * (yb[i] ? w1 : w0) * zi;
       }
-
-#ifdef _OPENMP
-#pragma omp single
-#endif
-      {
-        sum_wz = 0.0;
-        raw_ll_sum = 0.0;
-        for (int b = 0; b < n_blocks; ++b) {
-          sum_wz += W.blk_wz[b];
-          if (need_raw) raw_ll_sum += W.blk_raw[b];
-        }
-        converged = false;
-      }
-
-      for (int iter = 0; iter < 15; ++iter) {
-#ifdef _OPENMP
-#pragma omp for schedule(dynamic, 4)
-#endif
-        for (int b = 0; b < n_blocks; ++b) {
-          int i0 = b * blk_len;
-          int i1 = std::min(n, i0 + blk_len);
-          double bg = 0.0, bh = 0.0;
-          for (int st = i0; st < i1; st += kBufMax) {
-            int cnt = std::min(kBufMax, i1 - st);
-            for (int k = 0; k < cnt; ++k) {
-              eb[k] = -std::clamp(beta * zp[st + k], -35.0, 35.0);
-            }
-            vexp_f64(cnt, eb, eb);
-            for (int k = 0; k < cnt; ++k) {
-              int i = st + k;
-              double zi = zp[i];
-              double p = 1.0 / (1.0 + eb[k]);
-              double wi = swp ? swp[i] : 1.0;
-              bg += wi * p * zi;
-              bh += wi * p * (1.0 - p) * zi * zi;
-            }
-          }
-          W.blk_g[b] = bg;
-          W.blk_h[b] = bh;
-        }
-#ifdef _OPENMP
-#pragma omp single
-#endif
-        {
-          g = -sum_wz;
-          h = 0.0;
-          for (int b = 0; b < n_blocks; ++b) {
-            g += W.blk_g[b];
-            h += W.blk_h[b];
-          }
-          converged = detail::newton_bisect_beta_step(g, h, inv_n, beta, lo, hi);
-        }
-        if (converged) break;
-      }
-
-#ifdef _OPENMP
-#pragma omp for schedule(dynamic, 4)
-#endif
-      for (int b = 0; b < n_blocks; ++b) {
-        int i0 = b * blk_len;
-        int i1 = std::min(n, i0 + blk_len);
-        double bll = 0.0;
+      if (need_raw) {
         for (int st = i0; st < i1; st += kBufMax) {
           int cnt = std::min(kBufMax, i1 - st);
-          for (int k = 0; k < cnt; ++k) {
-            double bz = std::clamp(beta * zp[st + k], -35.0, 35.0);
-            eb[k] = -std::abs(bz);
-          }
+          for (int k = 0; k < cnt; ++k) eb[k] = -std::abs(zp[st + k]);
           vexp_f64(cnt, eb, eb);
           vlog1p_f64(cnt, eb, lb);
           for (int k = 0; k < cnt; ++k) {
             int i = st + k;
-            double bz = std::clamp(beta * zp[i], -35.0, 35.0);
-            double log1p_exp = (bz > 0.0) ? (bz + lb[k]) : lb[k];
+            double zi = zp[i];
+            double z_clip = std::clamp(zi, -34.0, 34.0);
+            double log1p_exp = (z_clip > 0.0) ? (z_clip + lb[k]) : lb[k];
+            if (std::abs(zi) > 34.0) {
+              double az = std::abs(z_clip);
+              log1p_exp = (z_clip > 0.0) ? (z_clip + std::log1p(std::exp(-az))) : std::log1p(std::exp(z_clip));
+            }
             double wi = swp ? swp[i] : 1.0;
-            bll += wi * (log1p_exp - (yb[i] ? bz : 0.0));
+            braw += wi * (log1p_exp - (yb[i] ? z_clip : 0.0));
           }
         }
-        W.blk_ll[b] = bll;
+        W.blk_raw[b] = braw;
       }
+      W.blk_wz[b] = bwz;
+    };
+    auto bin_gh_blk = [&](int b, double* eb) {
+      int i0 = b * blk_len;
+      int i1 = std::min(n, i0 + blk_len);
+      double bg = 0.0, bh = 0.0;
+      for (int st = i0; st < i1; st += kBufMax) {
+        int cnt = std::min(kBufMax, i1 - st);
+        for (int k = 0; k < cnt; ++k) {
+          eb[k] = -std::clamp(beta * zp[st + k], -35.0, 35.0);
+        }
+        vexp_f64(cnt, eb, eb);
+        for (int k = 0; k < cnt; ++k) {
+          int i = st + k;
+          double zi = zp[i];
+          double p = 1.0 / (1.0 + eb[k]);
+          double wi = swp ? swp[i] : 1.0;
+          bg += wi * p * zi;
+          bh += wi * p * (1.0 - p) * zi * zi;
+        }
+      }
+      W.blk_g[b] = bg;
+      W.blk_h[b] = bh;
+    };
+    auto bin_ll_blk = [&](int b, double* eb, double* lb) {
+      int i0 = b * blk_len;
+      int i1 = std::min(n, i0 + blk_len);
+      double bll = 0.0;
+      for (int st = i0; st < i1; st += kBufMax) {
+        int cnt = std::min(kBufMax, i1 - st);
+        for (int k = 0; k < cnt; ++k) {
+          double bz = std::clamp(beta * zp[st + k], -35.0, 35.0);
+          eb[k] = -std::abs(bz);
+        }
+        vexp_f64(cnt, eb, eb);
+        vlog1p_f64(cnt, eb, lb);
+        for (int k = 0; k < cnt; ++k) {
+          int i = st + k;
+          double bz = std::clamp(beta * zp[i], -35.0, 35.0);
+          double log1p_exp = (bz > 0.0) ? (bz + lb[k]) : lb[k];
+          double wi = swp ? swp[i] : 1.0;
+          bll += wi * (log1p_exp - (yb[i] ? bz : 0.0));
+        }
+      }
+      W.blk_ll[b] = bll;
+    };
 
+    if (par) {
+#ifdef _OPENMP
+#pragma omp parallel
+#endif
+      {
+        double eb[kBufMax], lb[kBufMax];
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 4)
+#endif
+        for (int b = 0; b < n_blocks; ++b) bin_prep_blk(b, eb, lb);
 #ifdef _OPENMP
 #pragma omp single
 #endif
-      {
-        ll = 0.0;
-        for (int b = 0; b < n_blocks; ++b) ll += W.blk_ll[b];
+        {
+          sum_wz = 0.0;
+          raw_ll_sum = 0.0;
+          for (int b = 0; b < n_blocks; ++b) {
+            sum_wz += W.blk_wz[b];
+            if (need_raw) raw_ll_sum += W.blk_raw[b];
+          }
+          converged = false;
+        }
+        for (int iter = 0; iter < 15; ++iter) {
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 4)
+#endif
+          for (int b = 0; b < n_blocks; ++b) bin_gh_blk(b, eb);
+#ifdef _OPENMP
+#pragma omp single
+#endif
+          {
+            g = -sum_wz;
+            h = 0.0;
+            for (int b = 0; b < n_blocks; ++b) {
+              g += W.blk_g[b];
+              h += W.blk_h[b];
+            }
+            converged = detail::newton_bisect_beta_step(g, h, inv_n, beta, lo, hi);
+          }
+          if (converged) break;
+        }
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 4)
+#endif
+        for (int b = 0; b < n_blocks; ++b) bin_ll_blk(b, eb, lb);
+#ifdef _OPENMP
+#pragma omp single
+#endif
+        {
+          ll = 0.0;
+          for (int b = 0; b < n_blocks; ++b) ll += W.blk_ll[b];
+        }
       }
+    } else {
+      std::vector<double> eb_v(kBufMax), lb_v(kBufMax);
+      for (int b = 0; b < n_blocks; ++b) bin_prep_blk(b, eb_v.data(), lb_v.data());
+      sum_wz = 0.0;
+      raw_ll_sum = 0.0;
+      for (int b = 0; b < n_blocks; ++b) {
+        sum_wz += W.blk_wz[b];
+        if (need_raw) raw_ll_sum += W.blk_raw[b];
+      }
+      for (int iter = 0; iter < 15; ++iter) {
+        for (int b = 0; b < n_blocks; ++b) bin_gh_blk(b, eb_v.data());
+        g = -sum_wz;
+        h = 0.0;
+        for (int b = 0; b < n_blocks; ++b) {
+          g += W.blk_g[b];
+          h += W.blk_h[b];
+        }
+        if (detail::newton_bisect_beta_step(g, h, inv_n, beta, lo, hi)) break;
+      }
+      for (int b = 0; b < n_blocks; ++b) bin_ll_blk(b, eb_v.data(), lb_v.data());
+      ll = 0.0;
+      for (int b = 0; b < n_blocks; ++b) ll += W.blk_ll[b];
     }
 
     if (out_beta) *out_beta = beta;
@@ -1796,200 +1850,223 @@ inline double compute_ts_refinement(TaskType task, int n, int out_dim,
   const double* S_ptr = W.S.data();
   double* Z_ptr = W.Z.data();
 
-#ifdef _OPENMP
-#pragma omp parallel if (par)
-#endif
-  {
-    std::vector<double> row_tmp(C);
-    constexpr int kVecBuf = 4096;
-    double eb[kVecBuf];
-    const int row_chunk = std::max(1, kVecBuf / C);
-
-#ifdef _OPENMP
-#pragma omp for schedule(dynamic, 4)
-#endif
-    for (int b = 0; b < n_blocks; ++b) {
-      int i0 = b * blk_len;
-      int i1 = std::min(n, i0 + blk_len);
-      double bsz = 0.0;
-      double braw = 0.0;
-      for (int i = i0; i < i1; ++i) {
-        double wi = swp ? swp[i] : 1.0;
-        double row_max = -std::numeric_limits<double>::infinity();
+  constexpr int kVecBuf = 4096;
+  const int row_chunk = std::max(1, kVecBuf / C);
+  auto mc_prep_blk = [&](int b, double* row_tmp) {
+    int i0 = b * blk_len;
+    int i1 = std::min(n, i0 + blk_len);
+    double bsz = 0.0;
+    double braw = 0.0;
+    for (int i = i0; i < i1; ++i) {
+      double wi = swp ? swp[i] : 1.0;
+      double row_max = -std::numeric_limits<double>::infinity();
+      for (int c = 0; c < C; ++c) {
+        double raw = eta[static_cast<size_t>(c) * n + i];
+        double val = std::isfinite(raw) ? std::clamp(raw, -35.0, 35.0) : 0.0;
+        row_tmp[c] = val;
+        if (val > row_max) row_max = val;
+      }
+      const double* s_row = S_ptr + static_cast<size_t>(yc_ptr[i]) * C;
+      double* z_row = Z_ptr + static_cast<size_t>(i) * C;
+      double s_dot = 0.0;
+      for (int c = 0; c < C; ++c) {
+        double zc = row_tmp[c] - row_max;
+        z_row[c] = zc;
+        s_dot += s_row[c] * zc;
+      }
+      bsz += wi * s_dot;
+      if (need_raw) {
+        double max_e = -std::numeric_limits<double>::infinity();
         for (int c = 0; c < C; ++c) {
-          double raw = eta[static_cast<size_t>(c) * n + i];
-          double val = std::isfinite(raw) ? std::clamp(raw, -35.0, 35.0) : 0.0;
-          row_tmp[c] = val;
-          if (val > row_max) row_max = val;
+          double ec = eta[static_cast<size_t>(c) * n + i];
+          if (ec > max_e) max_e = ec;
         }
-        const double* s_row = S_ptr + static_cast<size_t>(yc_ptr[i]) * C;
-        double* z_row = Z_ptr + static_cast<size_t>(i) * C;
-        double s_dot = 0.0;
+        double sum_e = 0.0;
         for (int c = 0; c < C; ++c) {
-          double zc = row_tmp[c] - row_max;
-          z_row[c] = zc;
-          s_dot += s_row[c] * zc;
+          sum_e += std::exp(std::clamp(eta[static_cast<size_t>(c) * n + i] - max_e, -60.0, 0.0));
         }
-        bsz += wi * s_dot;
-        if (need_raw) {
-          double max_e = -std::numeric_limits<double>::infinity();
+        double true_d = std::clamp(eta[static_cast<size_t>(yc_ptr[i]) * n + i] - max_e, -60.0, 0.0);
+        braw -= wi * (true_d - std::log(std::max(1e-30, sum_e)));
+      }
+    }
+    W.blk_wz[b] = bsz;
+    if (need_raw) W.blk_raw[b] = braw;
+  };
+  auto mc_gh_blk = [&](int b, double* eb) {
+    int i0 = b * blk_len;
+    int i1 = std::min(n, i0 + blk_len);
+    double bg = 0.0, bh = 0.0;
+    if (C <= kVecBuf) {
+      for (int st = i0; st < i1; st += row_chunk) {
+        int r_cnt = std::min(row_chunk, i1 - st);
+        for (int k = 0; k < r_cnt; ++k) {
+          const double* z_row = Z_ptr + static_cast<size_t>(st + k) * C;
+          double* e_row = eb + static_cast<size_t>(k) * C;
           for (int c = 0; c < C; ++c) {
-            double ec = eta[static_cast<size_t>(c) * n + i];
-            if (ec > max_e) max_e = ec;
-          }
-          double sum_e = 0.0;
-          for (int c = 0; c < C; ++c) {
-            sum_e += std::exp(std::clamp(eta[static_cast<size_t>(c) * n + i] - max_e, -60.0, 0.0));
-          }
-          double true_d = std::clamp(eta[static_cast<size_t>(yc_ptr[i]) * n + i] - max_e, -60.0, 0.0);
-          braw -= wi * (true_d - std::log(std::max(1e-30, sum_e)));
-        }
-      }
-      W.blk_wz[b] = bsz;
-      if (need_raw) W.blk_raw[b] = braw;
-    }
-
-#ifdef _OPENMP
-#pragma omp single
-#endif
-    {
-      sum_sz = 0.0;
-      raw_ll_sum = 0.0;
-      for (int b = 0; b < n_blocks; ++b) {
-        sum_sz += W.blk_wz[b];
-        if (need_raw) raw_ll_sum += W.blk_raw[b];
-      }
-      converged = false;
-    }
-
-    for (int iter = 0; iter < 15; ++iter) {
-#ifdef _OPENMP
-#pragma omp for schedule(dynamic, 4)
-#endif
-      for (int b = 0; b < n_blocks; ++b) {
-        int i0 = b * blk_len;
-        int i1 = std::min(n, i0 + blk_len);
-        double bg = 0.0, bh = 0.0;
-        if (C <= kVecBuf) {
-          for (int st = i0; st < i1; st += row_chunk) {
-            int r_cnt = std::min(row_chunk, i1 - st);
-            for (int k = 0; k < r_cnt; ++k) {
-              const double* z_row = Z_ptr + static_cast<size_t>(st + k) * C;
-              double* e_row = eb + static_cast<size_t>(k) * C;
-              for (int c = 0; c < C; ++c) {
-                e_row[c] = std::max(-60.0, beta * z_row[c]);
-              }
-            }
-            vexp_f64(r_cnt * C, eb, eb);
-            for (int k = 0; k < r_cnt; ++k) {
-              int i = st + k;
-              double wi = swp ? swp[i] : 1.0;
-              const double* z_row = Z_ptr + static_cast<size_t>(i) * C;
-              const double* e_row = eb + static_cast<size_t>(k) * C;
-              double sum_e = 0.0, ez_acc = 0.0, ez2_acc = 0.0;
-              for (int c = 0; c < C; ++c) {
-                double ec = e_row[c];
-                double zc = z_row[c];
-                sum_e += ec;
-                ez_acc += ec * zc;
-                ez2_acc += ec * zc * zc;
-              }
-              double inv_se = (sum_e > 0.0) ? (1.0 / sum_e) : (1.0 / static_cast<double>(C));
-              double ez = ez_acc * inv_se;
-              double ez2 = ez2_acc * inv_se;
-              bg += wi * ez;
-              bh += wi * std::max(0.0, ez2 - ez * ez);
-            }
-          }
-        } else {
-          for (int i = i0; i < i1; ++i) {
-            double wi = swp ? swp[i] : 1.0;
-            const double* z_row = Z_ptr + static_cast<size_t>(i) * C;
-            double sum_e = 0.0, ez_acc = 0.0, ez2_acc = 0.0;
-            for (int c = 0; c < C; ++c) {
-              double zc = z_row[c];
-              double ec = std::exp(std::max(-60.0, beta * zc));
-              sum_e += ec;
-              ez_acc += ec * zc;
-              ez2_acc += ec * zc * zc;
-            }
-            double inv_se = (sum_e > 0.0) ? (1.0 / sum_e) : (1.0 / static_cast<double>(C));
-            double ez = ez_acc * inv_se;
-            double ez2 = ez2_acc * inv_se;
-            bg += wi * ez;
-            bh += wi * std::max(0.0, ez2 - ez * ez);
+            e_row[c] = std::max(-60.0, beta * z_row[c]);
           }
         }
-        W.blk_g[b] = bg;
-        W.blk_h[b] = bh;
-      }
-
-#ifdef _OPENMP
-#pragma omp single
-#endif
-      {
-        g = -sum_sz;
-        h = 0.0;
-        for (int b = 0; b < n_blocks; ++b) {
-          g += W.blk_g[b];
-          h += W.blk_h[b];
-        }
-        converged = detail::newton_bisect_beta_step(g, h, inv_n, beta, lo, hi);
-      }
-      if (converged) break;
-    }
-
-#ifdef _OPENMP
-#pragma omp for schedule(dynamic, 4)
-#endif
-    for (int b = 0; b < n_blocks; ++b) {
-      int i0 = b * blk_len;
-      int i1 = std::min(n, i0 + blk_len);
-      double bll = 0.0;
-      if (C <= kVecBuf) {
-        for (int st = i0; st < i1; st += row_chunk) {
-          int r_cnt = std::min(row_chunk, i1 - st);
-          for (int k = 0; k < r_cnt; ++k) {
-            const double* z_row = Z_ptr + static_cast<size_t>(st + k) * C;
-            double* e_row = eb + static_cast<size_t>(k) * C;
-            for (int c = 0; c < C; ++c) {
-              e_row[c] = std::max(-60.0, beta * z_row[c]);
-            }
-          }
-          vexp_f64(r_cnt * C, eb, eb);
-          for (int k = 0; k < r_cnt; ++k) {
-            int i = st + k;
-            double wi = swp ? swp[i] : 1.0;
-            const double* z_row = Z_ptr + static_cast<size_t>(i) * C;
-            const double* e_row = eb + static_cast<size_t>(k) * C;
-            double sum_e = 0.0;
-            for (int c = 0; c < C; ++c) sum_e += e_row[c];
-            double true_bz = beta * z_row[yc_ptr[i]];
-            double log_p = std::clamp(true_bz - std::log(std::max(1e-30, sum_e)), -34.54, 0.0);
-            bll -= wi * log_p;
-          }
-        }
-      } else {
-        for (int i = i0; i < i1; ++i) {
+        vexp_f64(r_cnt * C, eb, eb);
+        for (int k = 0; k < r_cnt; ++k) {
+          int i = st + k;
           double wi = swp ? swp[i] : 1.0;
           const double* z_row = Z_ptr + static_cast<size_t>(i) * C;
+          const double* e_row = eb + static_cast<size_t>(k) * C;
+          double sum_e = 0.0, ez_acc = 0.0, ez2_acc = 0.0;
+          for (int c = 0; c < C; ++c) {
+            double ec = e_row[c];
+            double zc = z_row[c];
+            sum_e += ec;
+            ez_acc += ec * zc;
+            ez2_acc += ec * zc * zc;
+          }
+          double inv_se = (sum_e > 0.0) ? (1.0 / sum_e) : (1.0 / static_cast<double>(C));
+          double ez = ez_acc * inv_se;
+          double ez2 = ez2_acc * inv_se;
+          bg += wi * ez;
+          bh += wi * std::max(0.0, ez2 - ez * ez);
+        }
+      }
+    } else {
+      for (int i = i0; i < i1; ++i) {
+        double wi = swp ? swp[i] : 1.0;
+        const double* z_row = Z_ptr + static_cast<size_t>(i) * C;
+        double sum_e = 0.0, ez_acc = 0.0, ez2_acc = 0.0;
+        for (int c = 0; c < C; ++c) {
+          double zc = z_row[c];
+          double ec = std::exp(std::max(-60.0, beta * zc));
+          sum_e += ec;
+          ez_acc += ec * zc;
+          ez2_acc += ec * zc * zc;
+        }
+        double inv_se = (sum_e > 0.0) ? (1.0 / sum_e) : (1.0 / static_cast<double>(C));
+        double ez = ez_acc * inv_se;
+        double ez2 = ez2_acc * inv_se;
+        bg += wi * ez;
+        bh += wi * std::max(0.0, ez2 - ez * ez);
+      }
+    }
+    W.blk_g[b] = bg;
+    W.blk_h[b] = bh;
+  };
+  auto mc_ll_blk = [&](int b, double* eb) {
+    int i0 = b * blk_len;
+    int i1 = std::min(n, i0 + blk_len);
+    double bll = 0.0;
+    if (C <= kVecBuf) {
+      for (int st = i0; st < i1; st += row_chunk) {
+        int r_cnt = std::min(row_chunk, i1 - st);
+        for (int k = 0; k < r_cnt; ++k) {
+          const double* z_row = Z_ptr + static_cast<size_t>(st + k) * C;
+          double* e_row = eb + static_cast<size_t>(k) * C;
+          for (int c = 0; c < C; ++c) {
+            e_row[c] = std::max(-60.0, beta * z_row[c]);
+          }
+        }
+        vexp_f64(r_cnt * C, eb, eb);
+        for (int k = 0; k < r_cnt; ++k) {
+          int i = st + k;
+          double wi = swp ? swp[i] : 1.0;
+          const double* z_row = Z_ptr + static_cast<size_t>(i) * C;
+          const double* e_row = eb + static_cast<size_t>(k) * C;
           double sum_e = 0.0;
-          for (int c = 0; c < C; ++c) sum_e += std::exp(std::max(-60.0, beta * z_row[c]));
+          for (int c = 0; c < C; ++c) sum_e += e_row[c];
           double true_bz = beta * z_row[yc_ptr[i]];
           double log_p = std::clamp(true_bz - std::log(std::max(1e-30, sum_e)), -34.54, 0.0);
           bll -= wi * log_p;
         }
       }
-      W.blk_ll[b] = bll;
+    } else {
+      for (int i = i0; i < i1; ++i) {
+        double wi = swp ? swp[i] : 1.0;
+        const double* z_row = Z_ptr + static_cast<size_t>(i) * C;
+        double sum_e = 0.0;
+        for (int c = 0; c < C; ++c) sum_e += std::exp(std::max(-60.0, beta * z_row[c]));
+        double true_bz = beta * z_row[yc_ptr[i]];
+        double log_p = std::clamp(true_bz - std::log(std::max(1e-30, sum_e)), -34.54, 0.0);
+        bll -= wi * log_p;
+      }
     }
+    W.blk_ll[b] = bll;
+  };
 
+  if (par) {
+#ifdef _OPENMP
+#pragma omp parallel
+#endif
+    {
+      std::vector<double> row_tmp(C);
+      double eb[kVecBuf];
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 4)
+#endif
+      for (int b = 0; b < n_blocks; ++b) mc_prep_blk(b, row_tmp.data());
 #ifdef _OPENMP
 #pragma omp single
 #endif
-    {
-      ll = 0.0;
-      for (int b = 0; b < n_blocks; ++b) ll += W.blk_ll[b];
+      {
+        sum_sz = 0.0;
+        raw_ll_sum = 0.0;
+        for (int b = 0; b < n_blocks; ++b) {
+          sum_sz += W.blk_wz[b];
+          if (need_raw) raw_ll_sum += W.blk_raw[b];
+        }
+        converged = false;
+      }
+      for (int iter = 0; iter < 15; ++iter) {
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 4)
+#endif
+        for (int b = 0; b < n_blocks; ++b) mc_gh_blk(b, eb);
+#ifdef _OPENMP
+#pragma omp single
+#endif
+        {
+          g = -sum_sz;
+          h = 0.0;
+          for (int b = 0; b < n_blocks; ++b) {
+            g += W.blk_g[b];
+            h += W.blk_h[b];
+          }
+          converged = detail::newton_bisect_beta_step(g, h, inv_n, beta, lo, hi);
+        }
+        if (converged) break;
+      }
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 4)
+#endif
+      for (int b = 0; b < n_blocks; ++b) mc_ll_blk(b, eb);
+#ifdef _OPENMP
+#pragma omp single
+#endif
+      {
+        ll = 0.0;
+        for (int b = 0; b < n_blocks; ++b) ll += W.blk_ll[b];
+      }
     }
+  } else {
+    std::vector<double> row_tmp(C);
+    std::vector<double> eb_v(kVecBuf);
+    for (int b = 0; b < n_blocks; ++b) mc_prep_blk(b, row_tmp.data());
+    sum_sz = 0.0;
+    raw_ll_sum = 0.0;
+    for (int b = 0; b < n_blocks; ++b) {
+      sum_sz += W.blk_wz[b];
+      if (need_raw) raw_ll_sum += W.blk_raw[b];
+    }
+    for (int iter = 0; iter < 15; ++iter) {
+      for (int b = 0; b < n_blocks; ++b) mc_gh_blk(b, eb_v.data());
+      g = -sum_sz;
+      h = 0.0;
+      for (int b = 0; b < n_blocks; ++b) {
+        g += W.blk_g[b];
+        h += W.blk_h[b];
+      }
+      if (detail::newton_bisect_beta_step(g, h, inv_n, beta, lo, hi)) break;
+    }
+    for (int b = 0; b < n_blocks; ++b) mc_ll_blk(b, eb_v.data());
+    ll = 0.0;
+    for (int b = 0; b < n_blocks; ++b) ll += W.blk_ll[b];
   }
 
   if (out_beta) *out_beta = beta;
@@ -2033,10 +2110,7 @@ inline PairedOOFResult eval_paired_oof_improvement(TaskType task, int N, int out
   }
   const int C_mc = std::max(2, out_dim);
   const size_t N_sz = static_cast<size_t>(N);
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 4) if (par)
-#endif
-  for (int b = 0; b < n_blocks; ++b) {
+  run_blocks_dyn4(n_blocks, par, [&](int b) {
     int i0 = b * kLossBlock;
     int i1 = std::min(N, i0 + kLossBlock);
     double sr = 0.0, sc = 0.0, sd = 0.0, sd2 = 0.0, sw = 0.0, sw2 = 0.0;
@@ -2155,7 +2229,7 @@ inline PairedOOFResult eval_paired_oof_improvement(TaskType task, int N, int out
       blk_wt[b] = sw;
       blk_wt2[b] = sw2;
     }
-  }
+  });
 
   double sum_r = 0.0, sum_c = 0.0, sum_d = 0.0, sum_d2 = 0.0, sum_wt = 0.0, sum_wt2 = 0.0;
   for (int b = 0; b < n_blocks; ++b) {
@@ -2198,10 +2272,7 @@ inline PairedOOFResult eval_paired_oof_improvement(TaskType task, int N, int out
     double hi_w = med + 12.0 * mad;
     double sum_w = 0.0, sum_w2 = 0.0;
     std::vector<double> blk_w(n_blocks, 0.0), blk_w2(n_blocks, 0.0);
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 4) if (par)
-#endif
-    for (int b = 0; b < n_blocks; ++b) {
+    run_blocks_dyn4(n_blocks, par, [&](int b) {
       int i0 = b * kLossBlock;
       int i1 = std::min(N, i0 + kLossBlock);
       double sw = 0.0, sw2 = 0.0;
@@ -2214,7 +2285,7 @@ inline PairedOOFResult eval_paired_oof_improvement(TaskType task, int N, int out
       }
       blk_w[b] = sw;
       blk_w2[b] = sw2;
-    }
+    });
     for (int b = 0; b < n_blocks; ++b) {
       sum_w += blk_w[b];
       sum_w2 += blk_w2[b];

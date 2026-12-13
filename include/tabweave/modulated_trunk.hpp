@@ -6,7 +6,6 @@
 #include "spectral_anchor.hpp"
 #ifdef TABWEAVE_USE_METAL
 #include "metal_backend.hpp"
-#include <memory>
 #endif
 #include <Eigen/Dense>
 #include <Eigen/Eigenvalues>
@@ -15,11 +14,17 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <functional>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <numeric>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
@@ -52,6 +57,7 @@ inline int apple_p_core_count() noexcept {
 }
 
 inline int trunk_omp_threads() noexcept {
+  if (math::is_omp_disabled()) return 1;
 #ifdef _OPENMP
   int nt = std::max(1, omp_get_max_threads());
   int pc = apple_p_core_count();
@@ -60,6 +66,78 @@ inline int trunk_omp_threads() noexcept {
   return 1;
 #endif
 }
+
+inline int metal_conc_folds_env() noexcept {
+  const char* v = std::getenv("TABWEAVE_METAL_CONC_FOLDS");
+  if (!v || !*v) return 2;
+  int n = std::atoi(v);
+  return std::clamp(n, 1, 2);
+}
+
+inline bool overlap_env_enabled() noexcept {
+  const char* v = std::getenv("TABWEAVE_NO_OVERLAP");
+  if (!v || !*v) return true;
+  if (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y') return false;
+  return true;
+}
+
+// Per-thread log capture so background std::threads never interleave output or call Rprintf off main thread.
+struct ScopedThreadLogCapture {
+  static inline thread_local std::vector<std::string>* tl_buf = nullptr;
+  static std::mutex& fallback_mu() {
+    static std::mutex m;
+    return m;
+  }
+  static std::vector<std::string>*& fallback_buf() {
+    static std::vector<std::string>* ptr = nullptr;
+    return ptr;
+  }
+
+  std::vector<std::string>* prev_tl = nullptr;
+  std::vector<std::string>* prev_fb = nullptr;
+  bool owns_fb = false;
+
+  static void sink(const char* s) {
+    if (!s) return;
+    if (tl_buf) {
+      tl_buf->emplace_back(s);
+      return;
+    }
+    std::lock_guard<std::mutex> lk(fallback_mu());
+    if (fallback_buf()) fallback_buf()->emplace_back(s);
+  }
+
+  explicit ScopedThreadLogCapture(std::vector<std::string>& out_buf, bool set_fallback = false)
+      : prev_tl(tl_buf), owns_fb(set_fallback) {
+    tl_buf = &out_buf;
+    if (owns_fb) {
+      std::lock_guard<std::mutex> lk(fallback_mu());
+      prev_fb = fallback_buf();
+      fallback_buf() = &out_buf;
+    }
+  }
+  ~ScopedThreadLogCapture() {
+    tl_buf = prev_tl;
+    if (owns_fb) {
+      std::lock_guard<std::mutex> lk(fallback_mu());
+      fallback_buf() = prev_fb;
+    }
+  }
+
+  static void flush_to(const std::vector<std::string>& lines, math::LogFn fn) {
+    for (const auto& s : lines) {
+      if (fn) {
+        fn(s.c_str());
+      } else {
+        std::fputs(s.c_str(), stdout);
+        std::fflush(stdout);
+      }
+    }
+  }
+
+  ScopedThreadLogCapture(const ScopedThreadLogCapture&) = delete;
+  ScopedThreadLogCapture& operator=(const ScopedThreadLogCapture&) = delete;
+};
 
 struct ScopedSingleThreadBlas {
 #if defined(TABWEAVE_HAS_ACCELERATE_THREAD_API)
@@ -1802,11 +1880,13 @@ inline RowMatXf transpose_to_rowmajor(const Eigen::MatrixXf& src) {
   if (R <= 0 || C <= 0) return dst;
   constexpr int kRowBlk = 64;
   const int n_rb = (R + kRowBlk - 1) / kRowBlk;
+  bool par = !math::is_omp_disabled() && (n_rb >= 2) && (static_cast<size_t>(R) * static_cast<size_t>(C) >= 32768u);
 #ifdef _OPENMP
-  const bool par = (n_rb >= 2) && (static_cast<size_t>(R) * static_cast<size_t>(C) >= 32768u) && !omp_in_parallel();
-#pragma omp parallel for schedule(static) if (par)
+  if (par) par = !omp_in_parallel();
+#else
+  par = false;
 #endif
-  for (int rb = 0; rb < n_rb; ++rb) {
+  math::run_for_static(n_rb, par, [&](int rb) {
     const int r0 = rb * kRowBlk;
     const int r1 = std::min(R, r0 + kRowBlk);
     float tile[8][8];
@@ -1824,7 +1904,7 @@ inline RowMatXf transpose_to_rowmajor(const Eigen::MatrixXf& src) {
         }
       }
     }
-  }
+  });
   return dst;
 }
 
@@ -2437,19 +2517,26 @@ struct SubTrunk {
     void build(const SubTrunk& m, const std::vector<float>& ple_mean, const std::vector<float>& ple_mult) {
       const int KH = m.K * m.H;
       W1_eff.resize(m.d_in, KH);
-#ifdef _OPENMP
-      const int n_thr_bp = std::min(m.K, trunk_detail::trunk_omp_threads());
-      const bool par_bp = (omp_in_parallel() == 0) && (n_thr_bp > 1) &&
-                          (static_cast<size_t>(m.K) * static_cast<size_t>(m.H) * static_cast<size_t>(m.d_in) >= 65536u);
-#pragma omp parallel for schedule(static) num_threads(n_thr_bp) if (par_bp)
-#endif
-      for (int k = 0; k < m.K; ++k) {
+      auto fill_k = [&](int k) {
         const float* rk = m.R_in.val.col(k).data();
         for (int h = 0; h < m.H; ++h) {
           float* __restrict__ dst = W1_eff.col(k * m.H + h).data();
           const float* __restrict__ w1_h = m.W1.val.col(h).data();
           for (int c = 0; c < m.d_in; ++c) dst[c] = w1_h[c] * rk[c];
         }
+      };
+#ifdef _OPENMP
+      const int n_thr_bp = std::min(m.K, trunk_detail::trunk_omp_threads());
+      const bool par_bp = !math::is_omp_disabled() && (n_thr_bp > 1) &&
+                          (static_cast<size_t>(m.K) * static_cast<size_t>(m.H) * static_cast<size_t>(m.d_in) >= 65536u) &&
+                          (omp_in_parallel() == 0);
+      if (par_bp) {
+#pragma omp parallel for schedule(static) num_threads(n_thr_bp)
+        for (int k = 0; k < m.K; ++k) fill_k(k);
+      } else
+#endif
+      {
+        for (int k = 0; k < m.K; ++k) fill_k(k);
       }
 
       if (m.use_film) {
@@ -3590,21 +3677,7 @@ struct SubTrunk {
     const double inv_K = 1.0 / static_cast<double>(K);
     const double inv_out_d = 1.0 / static_cast<double>(out_dim);
 
-    const int n_thr_cap = trunk_detail::trunk_omp_threads();
-#ifdef _OPENMP
-    const bool par = (omp_in_parallel() == 0) && (n_thr_cap > 1) && (n_chunks >= 2) && (n_eval >= 512);
-    const int n_thr_use = par ? std::min(n_thr_cap, n_chunks) : 1;
-#pragma omp parallel num_threads(n_thr_use) if (par)
-#endif
-    {
-      trunk_detail::ScopedSingleThreadBlas blas_guard;
-      thread_local trunk_detail::EvalThreadScratch tls;
-      tls.ensure(chunk, chunk_ld, K, H, d_in, n_per, k_freq, d_proj, out_dim, use_film, need_h, q_nn_use);
-
-#ifdef _OPENMP
-#pragma omp for schedule(dynamic, 1)
-#endif
-      for (int ch = 0; ch < n_chunks; ++ch) {
+    auto run_eval_chunk = [&](int ch, trunk_detail::EvalThreadScratch& tls) {
         const int st = ch * chunk;
         const int B = std::min(chunk, n_eval - st);
         const int B_ld = (B + 3) & ~3;
@@ -3821,9 +3894,49 @@ struct SubTrunk {
             }
           }
         }
+    };
+
+    const int n_thr_cap = trunk_detail::trunk_omp_threads();
+#ifdef _OPENMP
+    const bool par = !math::is_omp_disabled() && (n_thr_cap > 1) && (n_chunks >= 2) && (n_eval >= 512) &&
+                     (omp_in_parallel() == 0);
+    if (par) {
+      const int n_thr_use = std::min(n_thr_cap, n_chunks);
+#pragma omp parallel num_threads(n_thr_use)
+      {
+        trunk_detail::ScopedSingleThreadBlas blas_guard;
+        thread_local trunk_detail::EvalThreadScratch tls;
+        tls.ensure(chunk, chunk_ld, K, H, d_in, n_per, k_freq, d_proj, out_dim, use_film, need_h, q_nn_use);
+#pragma omp for schedule(dynamic, 1)
+        for (int ch = 0; ch < n_chunks; ++ch) {
+          run_eval_chunk(ch, tls);
+        }
+      }
+    } else
+#endif
+    {
+      trunk_detail::ScopedSingleThreadBlas blas_guard;
+      thread_local trunk_detail::EvalThreadScratch tls;
+      tls.ensure(chunk, chunk_ld, K, H, d_in, n_per, k_freq, d_proj, out_dim, use_film, need_h, q_nn_use);
+      for (int ch = 0; ch < n_chunks; ++ch) {
+        run_eval_chunk(ch, tls);
       }
     }
   }
+
+#ifdef TABWEAVE_USE_METAL
+  struct MetalPostEvalReq {
+    const std::vector<int>* oof_rows = nullptr;
+    Eigen::MatrixXd* out_oof_delta = nullptr;
+    Eigen::VectorXd* out_oof_sigma = nullptr;
+    Eigen::MatrixXd* out_oof_h_raw = nullptr;
+    bool* oof_ok = nullptr;
+
+    const std::vector<int>* ext_rows = nullptr;
+    Eigen::MatrixXd* out_ext_delta = nullptr;
+    bool* ext_ok = nullptr;
+  };
+#endif
 
   void train_fold(const RowMatXf& X_st_rm, const RowMatU8& ple_m_rm, const RowMatXf& ple_f_rm,
                   const RowMatXf& X_per_rm, const RowMatU8& cat_b_rm, const RowMatXf& C_ctx_rm,
@@ -3833,7 +3946,13 @@ struct SubTrunk {
                   TaskType task, const TrunkConfig& cfg, double eff_wd, double huber_delta,
                   double out_lr_scale, int seed, int fold_idx = 0, double y_scale = 1.0,
                   bool parallel_slices = false, const double* sample_weight = nullptr,
-                  int n_raw_cols = -1, bool use_metal = false) {
+                  int n_raw_cols = -1, bool use_metal = false
+#ifdef TABWEAVE_USE_METAL
+                  , const metal_backend::MetalDatasetHandle* shared_metal_ds = nullptr,
+                  bool dedicated_metal_queue = false,
+                  const MetalPostEvalReq* post_eval_req = nullptr
+#endif
+  ) {
     int n_tr = static_cast<int>(tr_rows.size());
     int n_va = static_cast<int>(va_rows.size());
     if (n_tr < 8 || n_va < 2) return;
@@ -4027,31 +4146,41 @@ struct SubTrunk {
 
     bool use_metal_ok = false;
 #ifdef TABWEAVE_USE_METAL
+    std::unique_ptr<metal_backend::MetalTrunkRunner> mrunner;
+    metal_backend::MetalParamLayout mlay;
+    std::vector<float> flat_best;
     if (use_metal && metal_backend::metal_is_available()) {
       const int n_rows_tot = static_cast<int>(y_work.size());
-      const int eval_chunk = std::min(n_va, std::max(512, eff_batch));
+      const int max_eval_n = std::max(
+          n_va,
+          (post_eval_req && post_eval_req->oof_rows) ? static_cast<int>(post_eval_req->oof_rows->size()) : n_va);
+      const int eval_chunk = std::min(max_eval_n, std::max(512, eff_batch));
       metal_backend::MetalTrunkSpec mspec = build_metal_spec(task, n_rows_tot, eff_batch, eval_chunk);
-      metal_backend::MetalParamLayout mlay = metal_backend::MetalParamLayout::build(mspec, out_lr_scale);
-      metal_backend::MetalDatasetHostView mview;
-      mview.X_st_rm = (d_static > 0) ? X_st_rm.data() : nullptr;
-      mview.ple_m_rm = (n_ple > 0) ? ple_m_rm.data() : nullptr;
-      mview.ple_f_rm = (n_ple > 0) ? ple_f_rm.data() : nullptr;
-      mview.X_per_rm = (n_per > 0) ? X_per_rm.data() : nullptr;
-      mview.cat_b_rm = (n_cat > 0) ? cat_b_rm.data() : nullptr;
-      mview.C_ctx_rm = use_film ? C_ctx_rm.data() : nullptr;
-      mview.ple_mean = (n_ple > 0) ? ple_mean.data() : nullptr;
-      mview.ple_mult = (n_ple > 0) ? ple_mult.data() : nullptr;
-      mview.y_work = y_work.data();
-      mview.base_work_cm = base_work.data();
-      mview.sample_weight = sample_weight;
-
-      metal_backend::MetalTrunkRunner mrunner(mspec, mlay, mview);
-      if (mrunner.is_valid()) {
+      mspec.dedicated_queue = dedicated_metal_queue;
+      mlay = metal_backend::MetalParamLayout::build(mspec, out_lr_scale);
+      if (shared_metal_ds && shared_metal_ds->is_valid() && shared_metal_ds->n_rows_total() == n_rows_tot) {
+        mrunner = std::make_unique<metal_backend::MetalTrunkRunner>(mspec, mlay, *shared_metal_ds);
+      } else {
+        metal_backend::MetalDatasetHostView mview;
+        mview.X_st_rm = (d_static > 0) ? X_st_rm.data() : nullptr;
+        mview.ple_m_rm = (n_ple > 0) ? ple_m_rm.data() : nullptr;
+        mview.ple_f_rm = (n_ple > 0) ? ple_f_rm.data() : nullptr;
+        mview.X_per_rm = (n_per > 0) ? X_per_rm.data() : nullptr;
+        mview.cat_b_rm = (n_cat > 0) ? cat_b_rm.data() : nullptr;
+        mview.C_ctx_rm = use_film ? C_ctx_rm.data() : nullptr;
+        mview.ple_mean = (n_ple > 0) ? ple_mean.data() : nullptr;
+        mview.ple_mult = (n_ple > 0) ? ple_mult.data() : nullptr;
+        mview.y_work = y_work.data();
+        mview.base_work_cm = base_work.data();
+        mview.sample_weight = sample_weight;
+        mrunner = std::make_unique<metal_backend::MetalTrunkRunner>(mspec, mlay, mview);
+      }
+      if (mrunner && mrunner->is_valid()) {
         use_metal_ok = true;
         used_metal_fit = true;
-        std::vector<float> flat_best, flat_c1;
+        std::vector<float> flat_c1;
         pack_to_metal_flat(mlay, flat_best);
-        mrunner.set_theta_and_init_ema(flat_best.data());
+        mrunner->set_theta_and_init_ema(flat_best.data());
 
         const int n_batches = (n_tr + eff_batch - 1) / eff_batch;
         std::vector<metal_backend::MetalEpochBatchSchedule> batches(n_batches);
@@ -4078,23 +4207,23 @@ struct SubTrunk {
                                     : std::min(kDirEmaMax, static_cast<float>(global_step) /
                                                                static_cast<float>(global_step + 10));
           }
-          mrunner.run_epoch(perm.data(), n_tr, batches, eff_wd, huber_delta,
-                            in_thresh_u24, inv_keep_in, hid_thresh_u24, inv_keep_hid,
-                            beta1, beta2, eps);
+          mrunner->run_epoch(perm.data(), n_tr, batches, eff_wd, huber_delta,
+                             in_thresh_u24, inv_keep_in, hid_thresh_u24, inv_keep_hid,
+                             beta1, beta2, eps);
 
           const bool small_val = (n_va < 200);
           double val_loss = best_val_loss, ep_alpha = 1.0;
           bool improved = false;
           bool checked_val = false;
           if (!small_val) {
-            mrunner.eval_rows(va_rows.data(), n_va, false, va_delta.data(), static_cast<int>(va_delta.rows()));
+            mrunner->eval_rows(va_rows.data(), n_va, false, va_delta.data(), static_cast<int>(va_delta.rows()));
             eval_damped_va(va_delta, val_loss, ep_alpha);
             checked_val = true;
             double eps_eval = std::max(1e-12, 1e-6 * std::abs(best_val_loss));
             if (std::isfinite(val_loss) && (val_loss < best_val_loss - eps_eval)) {
               best_val_loss = val_loss;
               best_epoch = ep + 1;
-              mrunner.get_theta(flat_best.data());
+              mrunner->get_theta(flat_best.data());
               best_va_delta = va_delta;
               improved = true;
             }
@@ -4112,7 +4241,7 @@ struct SubTrunk {
                                              (n_va < 30000 || (ep % 2 == 1) ||
                                               (ep == cycle1_epochs - 1) || (ep == cfg.max_epochs - 1))));
           if (try_ema) {
-            mrunner.eval_rows(va_rows.data(), n_va, true, va_delta.data(), static_cast<int>(va_delta.rows()));
+            mrunner->eval_rows(va_rows.data(), n_va, true, va_delta.data(), static_cast<int>(va_delta.rows()));
             double vl_ema = 0.0, al_ema = 1.0;
             eval_damped_va(va_delta, vl_ema, al_ema);
             checked_val = true;
@@ -4124,7 +4253,7 @@ struct SubTrunk {
             if (std::isfinite(vl_ema) && (vl_ema < best_val_loss - eps_ema)) {
               best_val_loss = vl_ema;
               best_epoch = ep + 1;
-              mrunner.get_ema(flat_best.data());
+              mrunner->get_ema(flat_best.data());
               best_va_delta = va_delta;
               val_loss = vl_ema;
               ep_alpha = al_ema;
@@ -4171,8 +4300,8 @@ struct SubTrunk {
               c1_best_epoch = best_epoch;
               no_imp_dir = 0;
               adam_step = 0;
-              mrunner.set_theta_and_init_ema(flat_best.data());
-              mrunner.reset_first_moments();
+              mrunner->set_theta_and_init_ema(flat_best.data());
+              mrunner->reset_first_moments();
               if (cfg.verbose >= 2) {
                 double b_disp = (task == TaskType::Regression)
                                     ? (std::sqrt(std::max(0.0, 2.0 * best_val_loss)) * y_scale)
@@ -4199,13 +4328,13 @@ struct SubTrunk {
               if (best_epoch > 0) {
                 flat_c1 = flat_best;
                 c1_best_epoch = best_epoch;
-                mrunner.set_theta(flat_best.data());
-                mrunner.reset_first_moments();
+                mrunner->set_theta(flat_best.data());
+                mrunner->reset_first_moments();
                 adam_step = 0;
               } else {
                 double raw_val_loss = use_ts ? eval_raw_val(base_va + ep_alpha * va_delta) : val_loss;
                 if (!std::isfinite(raw_val_loss) || raw_val_loss > raw_base_val_loss * 1.015) break;
-                mrunner.reset_first_moments();
+                mrunner->reset_first_moments();
                 adam_step = 0;
               }
               no_imp_c2 = 0;
@@ -4226,8 +4355,8 @@ struct SubTrunk {
             for (size_t i = 0; i < mlay.total_params; ++i) {
               flat_blend[i] = lam_a * flat_c1[i] + lam_b * flat_c2[i];
             }
-            mrunner.set_theta(flat_blend.data());
-            mrunner.eval_rows(va_rows.data(), n_va, false, va_delta.data(), static_cast<int>(va_delta.rows()));
+            mrunner->set_theta(flat_blend.data());
+            mrunner->eval_rows(va_rows.data(), n_va, false, va_delta.data(), static_cast<int>(va_delta.rows()));
             double vl = 0.0, lam_a_d = 1.0;
             eval_damped_va(va_delta, vl, lam_a_d);
             double eps_eval = std::max(1e-12, 1e-6 * std::abs(best_val_loss));
@@ -4241,6 +4370,8 @@ struct SubTrunk {
 
         unpack_from_metal_flat(mlay, flat_best.data());
         fold_best_val_loss = best_val_loss;
+      } else {
+        mrunner.reset();
       }
     }
 #else
@@ -5594,6 +5725,37 @@ struct SubTrunk {
       active = false;
       best_alpha = 0.0;
     }
+
+#ifdef TABWEAVE_USE_METAL
+    // Evaluate OOF (delta, sigma_nn, h_raw) & optional ext_val directly on Metal before releasing runner
+    if (use_metal_ok && mrunner && mrunner->is_valid() && active && post_eval_req != nullptr) {
+      pack_to_metal_flat(mlay, flat_best);
+      mrunner->set_theta(flat_best.data());
+      if (post_eval_req->oof_rows && !post_eval_req->oof_rows->empty() &&
+          post_eval_req->out_oof_delta && post_eval_req->out_oof_sigma &&
+          post_eval_req->out_oof_h_raw && post_eval_req->oof_ok) {
+        const int nv_oof = static_cast<int>(post_eval_req->oof_rows->size());
+        post_eval_req->out_oof_delta->resize(nv_oof, out_dim);
+        post_eval_req->out_oof_sigma->resize(nv_oof);
+        post_eval_req->out_oof_h_raw->resize(nv_oof, H);
+        mrunner->eval_rows_ext(
+            post_eval_req->oof_rows->data(), nv_oof, false,
+            post_eval_req->out_oof_delta->data(), nv_oof,
+            post_eval_req->out_oof_sigma->data(),
+            post_eval_req->out_oof_h_raw->data(), nv_oof);
+        *post_eval_req->oof_ok = true;
+      }
+      if (post_eval_req->ext_rows && !post_eval_req->ext_rows->empty() &&
+          post_eval_req->out_ext_delta && post_eval_req->ext_ok) {
+        const int nv_ext = static_cast<int>(post_eval_req->ext_rows->size());
+        post_eval_req->out_ext_delta->resize(nv_ext, out_dim);
+        mrunner->eval_rows_ext(
+            post_eval_req->ext_rows->data(), nv_ext, false,
+            post_eval_req->out_ext_delta->data(), nv_ext);
+        *post_eval_req->ext_ok = true;
+      }
+    }
+#endif
   }
 };
 
@@ -5686,10 +5848,7 @@ public:
     const int knot_off = te_off + n_te_cols;
     const bool has_qnorm = (static_cast<int>(qnorm_col_nbins.size()) == n_cols);
 
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (n_raw_in >= 4 && (N >= 256 || static_cast<int64_t>(n_raw_in) * N >= 65536))
-#endif
-    for (int u = 0; u < n_raw_in; ++u) {
+    math::run_for_static(n_raw_in, n_raw_in >= 4 && (N >= 256 || static_cast<int64_t>(n_raw_in) * N >= 65536), [&](int u) {
       int j = raw_cols.empty() ? u : raw_cols[u];
       float g = static_cast<float>(eb_gate(j));
       float* dst = X_st.col(u).data();
@@ -5699,7 +5858,7 @@ public:
         const float* zc = grid.z_soft.col(j).data();
         for (int i = 0; i < N; ++i) dst[i] = zc[i] * g;
       }
-    }
+    });
 
     for (int m = 0; m < n_miss_cols; ++m) {
       const float* mc = grid.miss_ind.col(m).data();
@@ -5714,10 +5873,7 @@ public:
       }
     }
 
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (n_knots >= 4 && N >= 256)
-#endif
-    for (int k = 0; k < n_knots; ++k) {
+    math::run_for_static(n_knots, n_knots >= 4 && N >= 256, [&](int k) {
       const SplitKnot& kn = knots[k];
       const float* zc = grid.z_soft.col(kn.col).data();
       float thr = kn.threshold_z;
@@ -5738,7 +5894,7 @@ public:
           dst_n[i] = (dst_n[i] - mn) * sn;
         }
       }
-    }
+    });
 
     int c = knot_off + 2 * n_knots;
     while (c < d_static) X_st.col(c++).setZero();
@@ -5772,10 +5928,7 @@ public:
     if (N <= 0 || n_ple <= 0) return;
 
     const float pb_f = static_cast<float>(ple_bins);
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (n_ple >= 2 && N >= 512)
-#endif
-    for (int i = 0; i < N; ++i) {
+    math::run_for_static(N, n_ple >= 2 && N >= 512, [&](int i) {
       uint8_t* m_row = ple_m_rm.row(i).data();
       float* f_row = ple_f_rm.row(i).data();
       for (int p = 0; p < n_ple; ++p) {
@@ -5793,7 +5946,7 @@ public:
           f_row[p] = std::clamp(s - static_cast<float>(ms), 0.0f, 1.0f);
         }
       }
-    }
+    });
   }
 
   Eigen::MatrixXf build_context(const Eigen::MatrixXd& u_pool,
@@ -6174,6 +6327,14 @@ public:
     double huber_delta = 3.0;
     double out_lr_scale = 1.0;
     int seed = 42;
+#ifdef TABWEAVE_USE_METAL
+    std::vector<uint8_t> cached_oof_ok;
+    std::vector<Eigen::MatrixXd> cached_oof_delta;
+    std::vector<Eigen::VectorXd> cached_oof_sigma;
+    std::vector<Eigen::MatrixXd> cached_oof_h_raw;
+    std::vector<uint8_t> cached_ext_ok;
+    std::vector<Eigen::MatrixXd> cached_ext_delta;
+#endif
   };
 
   void reset_inactive(int N, TaskType task_type, int num_classes, const TrunkConfig& cfg_arg) {
@@ -6352,8 +6513,17 @@ public:
       ctx_inv_std = Eigen::VectorXd::Ones(1);
     }
 
+    bool shared_folds_ok = (cfg.shared_fold_of && static_cast<int>(cfg.shared_fold_of->size()) == N);
+    if (shared_folds_ok) {
+      for (int rf : *cfg.shared_fold_of) {
+        if (rf < 0 || rf >= k_folds) {
+          shared_folds_ok = false;
+          break;
+        }
+      }
+    }
     std::vector<int> fold_of_row =
-        (cfg.shared_fold_of && static_cast<int>(cfg.shared_fold_of->size()) == N)
+        shared_folds_ok
             ? *cfg.shared_fold_of
             : math::make_stratified_folds(y_raw, task, N, k_folds, static_cast<uint64_t>(seed + 503));
     st.k_act = (cfg.active_folds > 0) ? std::clamp(cfg.active_folds, 1, k_folds) : k_folds;
@@ -6394,6 +6564,14 @@ public:
                                   bundle.n_cat, cat_card, cat_dims,
                                   d_ctx, out_dim, use_film_cfg, rng_f, n_layers);
     }
+#ifdef TABWEAVE_USE_METAL
+    st.cached_oof_ok.assign(k_folds, 0);
+    st.cached_oof_delta.resize(k_folds);
+    st.cached_oof_sigma.resize(k_folds);
+    st.cached_oof_h_raw.resize(k_folds);
+    st.cached_ext_ok.assign(k_folds, 0);
+    st.cached_ext_delta.resize(k_folds);
+#endif
     return st;
   }
 
@@ -6518,9 +6696,13 @@ public:
     for (int i = 0; i < n_ext; ++i) st.es_va_rows[i] = N + i;
   }
 
-  TrunkFitResult finalize_fit(const InputBundle& bundle, const FitState& st,
+  TrunkFitResult finalize_fit(const InputBundle& bundle, FitState& st,
                               bool parallel_within_fold,
-                              const Eigen::MatrixXd* psi0_anchor = nullptr) {
+                              const Eigen::MatrixXd* psi0_anchor = nullptr
+#ifdef TABWEAVE_USE_METAL
+                              , const metal_backend::MetalDatasetHandle* shared_metal_ds = nullptr
+#endif
+  ) {
     const int N = bundle.N;
     const TrunkConfig& cfg = st.cfg;
     const int K_act = std::clamp(st.k_act, 1, k_folds);
@@ -6535,24 +6717,85 @@ public:
       if (fold_trunks[f].active) n_active++;
     }
 
+#ifdef TABWEAVE_USE_METAL
+    std::unique_ptr<metal_backend::MetalTrunkRunner> eval_mrunner;
+    metal_backend::MetalParamLayout eval_mlay;
+    auto get_eval_mrunner = [&]() -> metal_backend::MetalTrunkRunner* {
+      if (eval_mrunner) return eval_mrunner->is_valid() ? eval_mrunner.get() : nullptr;
+      if (!shared_metal_ds || !shared_metal_ds->is_valid() || fold_trunks.empty()) return nullptr;
+      const int n_tot = shared_metal_ds->n_rows_total();
+      if (n_tot <= 0) return nullptr;
+      const size_t h_pad_est = static_cast<size_t>((H + 63) & ~63);
+      const int max_ch_mem = static_cast<int>(std::max<size_t>(
+          256u, (64ULL * 1024ULL * 1024ULL) / std::max<size_t>(1u, static_cast<size_t>(K) * h_pad_est)));
+      const int eval_ch = std::min({n_tot, 4096, max_ch_mem});
+      metal_backend::MetalTrunkSpec mspec = fold_trunks[0].build_metal_spec(task, n_tot, 1, eval_ch);
+      mspec.eval_only = true;
+      eval_mlay = metal_backend::MetalParamLayout::build(mspec, 1.0);
+      eval_mrunner = std::make_unique<metal_backend::MetalTrunkRunner>(mspec, eval_mlay, *shared_metal_ds);
+      return eval_mrunner->is_valid() ? eval_mrunner.get() : nullptr;
+    };
+#endif
+
     Eigen::MatrixXd final_delta_oob = Eigen::MatrixXd::Zero(N, out_dim);
     Eigen::VectorXd final_sigma_nn = Eigen::VectorXd::Zero(N);
     std::vector<Eigen::MatrixXd> fh_va(k_folds);
     if (n_active * 2 >= K_act) {
-#ifdef _OPENMP
-      const int n_thr_fin = std::min(K_act, trunk_detail::trunk_omp_threads());
-      const bool par_fin = (!parallel_within_fold && k_folds >= 2 && N >= 200 && n_thr_fin > 1 && omp_in_parallel() == 0);
-#pragma omp parallel num_threads(n_thr_fin) if (par_fin)
+      std::vector<int> uncached_folds;
+      uncached_folds.reserve(K_act);
+      for (int f = 0; f < K_act; ++f) {
+        if (!fold_trunks[f].active) continue;
+        int nv = static_cast<int>(st.va_rows[f].size());
+        if (nv <= 0) continue;
+#ifdef TABWEAVE_USE_METAL
+        if (f < static_cast<int>(st.cached_oof_ok.size()) && st.cached_oof_ok[f] &&
+            st.cached_oof_delta[f].rows() == nv && st.cached_oof_delta[f].cols() == out_dim &&
+            st.cached_oof_sigma[f].size() == nv &&
+            st.cached_oof_h_raw[f].rows() == nv && st.cached_oof_h_raw[f].cols() == H) {
+          const Eigen::MatrixXd& fd = st.cached_oof_delta[f];
+          const Eigen::VectorXd& fs = st.cached_oof_sigma[f];
+          for (int vi = 0; vi < nv; ++vi) {
+            int r = st.va_rows[f][vi];
+            final_sigma_nn(r) = fs(vi) * ((task == TaskType::Regression) ? y_std : 1.0);
+            for (int oc = 0; oc < out_dim; ++oc) final_delta_oob(r, oc) = fd(vi, oc);
+          }
+          fh_va[f] = std::move(st.cached_oof_h_raw[f]);
+          st.cached_oof_delta[f].resize(0, 0);
+          st.cached_oof_sigma[f].resize(0);
+          continue;
+        }
 #endif
-      {
-        trunk_detail::ScopedSingleThreadBlas blas_guard;
-#ifdef _OPENMP
-#pragma omp for schedule(dynamic, 1)
+        uncached_folds.push_back(f);
+      }
+      if (!uncached_folds.empty()) {
+        bool evaluated_on_metal = false;
+#ifdef TABWEAVE_USE_METAL
+        if (auto* mr = get_eval_mrunner()) {
+          std::vector<float> flat_w;
+          for (int f : uncached_folds) {
+            int nv = static_cast<int>(st.va_rows[f].size());
+            Eigen::MatrixXd fd(nv, out_dim);
+            Eigen::VectorXd fs(nv);
+            fh_va[f].resize(nv, H);
+            fold_trunks[f].pack_to_metal_flat(eval_mlay, flat_w);
+            mr->set_theta(flat_w.data());
+            mr->eval_rows_ext(st.va_rows[f].data(), nv, false,
+                              fd.data(), nv, fs.data(),
+                              fh_va[f].data(), nv);
+            for (int vi = 0; vi < nv; ++vi) {
+              int r = st.va_rows[f][vi];
+              final_sigma_nn(r) = fs(vi) * ((task == TaskType::Regression) ? y_std : 1.0);
+              for (int oc = 0; oc < out_dim; ++oc) final_delta_oob(r, oc) = fd(vi, oc);
+            }
+          }
+          evaluated_on_metal = true;
+        }
 #endif
-        for (int f = 0; f < K_act; ++f) {
-          if (!fold_trunks[f].active) continue;
-          int nv = static_cast<int>(st.va_rows[f].size());
-          if (nv > 0) {
+        if (!evaluated_on_metal) {
+          const int n_unc = static_cast<int>(uncached_folds.size());
+          auto eval_unc_fold = [&](int ui) {
+            int f = uncached_folds[ui];
+            int nv = static_cast<int>(st.va_rows[f].size());
             Eigen::MatrixXd fd(nv, out_dim);
             Eigen::VectorXd fs(nv);
             fh_va[f].resize(nv, H);
@@ -6564,6 +6807,23 @@ public:
               final_sigma_nn(r) = fs(vi) * ((task == TaskType::Regression) ? y_std : 1.0);
               for (int oc = 0; oc < out_dim; ++oc) final_delta_oob(r, oc) = fd(vi, oc);
             }
+          };
+#ifdef _OPENMP
+          const int n_thr_fin = std::min(n_unc, trunk_detail::trunk_omp_threads());
+          const bool par_fin = !math::is_omp_disabled() && !parallel_within_fold && k_folds >= 2 && N >= 200 &&
+                               n_thr_fin > 1 && (omp_in_parallel() == 0);
+          if (par_fin) {
+#pragma omp parallel num_threads(n_thr_fin)
+            {
+              trunk_detail::ScopedSingleThreadBlas blas_guard;
+#pragma omp for schedule(dynamic, 1)
+              for (int ui = 0; ui < n_unc; ++ui) eval_unc_fold(ui);
+            }
+          } else
+#endif
+          {
+            trunk_detail::ScopedSingleThreadBlas blas_guard;
+            for (int ui = 0; ui < n_unc; ++ui) eval_unc_fold(ui);
           }
         }
       }
@@ -6613,8 +6873,27 @@ public:
       if (gate_on_ext) {
         const int n_ext = static_cast<int>(st.es_va_rows.size());
         Eigen::MatrixXd ext_delta_avg = Eigen::MatrixXd::Zero(n_ext, out_dim);
+#ifdef TABWEAVE_USE_METAL
+        std::vector<float> flat_ext;
+#endif
         for (int f = 0; f < K_act; ++f) {
           if (!fold_trunks[f].active) continue;
+#ifdef TABWEAVE_USE_METAL
+          if (f < static_cast<int>(st.cached_ext_ok.size()) && st.cached_ext_ok[f] &&
+              st.cached_ext_delta[f].rows() == n_ext && st.cached_ext_delta[f].cols() == out_dim) {
+            ext_delta_avg.noalias() += st.cached_ext_delta[f];
+            st.cached_ext_delta[f].resize(0, 0);
+            continue;
+          }
+          if (auto* mr = get_eval_mrunner()) {
+            Eigen::MatrixXd fd(n_ext, out_dim);
+            fold_trunks[f].pack_to_metal_flat(eval_mlay, flat_ext);
+            mr->set_theta(flat_ext.data());
+            mr->eval_rows_ext(st.es_va_rows.data(), n_ext, false, fd.data(), n_ext);
+            ext_delta_avg.noalias() += fd;
+            continue;
+          }
+#endif
           Eigen::MatrixXd fd(n_ext, out_dim);
           fold_trunks[f].eval_rows(bundle.X_st_rm, bundle.ple_m_rm, bundle.ple_f_rm, bundle.X_per_rm, bundle.cat_b_rm,
                                    st.C_ctx_rm, ple_mean, ple_mult, st.es_va_rows, fd,
@@ -6663,13 +6942,26 @@ public:
         Eigen::MatrixXd d_rest = Eigen::MatrixXd::Zero(n_rest, out_dim);
         Eigen::VectorXd s_rest = Eigen::VectorXd::Zero(n_rest);
         const double inv_act = 1.0 / static_cast<double>(n_active);
+#ifdef TABWEAVE_USE_METAL
+        metal_backend::MetalTrunkRunner* rest_mr = get_eval_mrunner();
+        std::vector<float> flat_rest;
+#endif
         for (int f = 0; f < K_act; ++f) {
           if (!fold_trunks[f].active) continue;
           Eigen::MatrixXd fd(n_rest, out_dim);
           Eigen::VectorXd fs(n_rest);
-          fold_trunks[f].eval_rows(bundle.X_st_rm, bundle.ple_m_rm, bundle.ple_f_rm, bundle.X_per_rm, bundle.cat_b_rm,
-                                   st.C_ctx_rm, ple_mean, ple_mult, rest_rows, fd,
-                                   nullptr, nullptr, nullptr, nullptr, &fs);
+#ifdef TABWEAVE_USE_METAL
+          if (rest_mr) {
+            fold_trunks[f].pack_to_metal_flat(eval_mlay, flat_rest);
+            rest_mr->set_theta(flat_rest.data());
+            rest_mr->eval_rows_ext(rest_rows.data(), n_rest, false, fd.data(), n_rest, fs.data());
+          } else
+#endif
+          {
+            fold_trunks[f].eval_rows(bundle.X_st_rm, bundle.ple_m_rm, bundle.ple_f_rm, bundle.X_per_rm, bundle.cat_b_rm,
+                                     st.C_ctx_rm, ple_mean, ple_mult, rest_rows, fd,
+                                     nullptr, nullptr, nullptr, nullptr, &fs);
+          }
           d_rest.noalias() += inv_act * fd;
           s_rest.noalias() += inv_act * fs;
         }
@@ -6740,9 +7032,17 @@ public:
     }
 
     if (active_model) {
+#ifdef TABWEAVE_USE_METAL
+      metal_backend::MetalTrunkRunner* lat_mr = get_eval_mrunner();
+      res.train_psi_nn = fit_and_project_neural_latent(
+          bundle.X_st_rm, bundle.ple_m_rm, bundle.ple_f_rm, bundle.X_per_rm, bundle.cat_b_rm, st.C_ctx_rm,
+          st.va_rows, fh_va, parallel_within_fold, psi0_anchor,
+          lat_mr, lat_mr ? &eval_mlay : nullptr);
+#else
       res.train_psi_nn = fit_and_project_neural_latent(
           bundle.X_st_rm, bundle.ple_m_rm, bundle.ple_f_rm, bundle.X_per_rm, bundle.cat_b_rm, st.C_ctx_rm,
           st.va_rows, fh_va, parallel_within_fold, psi0_anchor);
+#endif
     } else {
       q_nn = 4;
       fold_P_nn.assign(k_folds, Eigen::MatrixXd::Zero(H, q_nn));
@@ -6785,7 +7085,10 @@ public:
                        TaskType task_type, int num_classes,
                        const Eigen::MatrixXd* psi0_anchor = nullptr,
                        const double* sample_weight = nullptr,
-                       const ExternalTrunkVal* ext_val = nullptr) {
+                       const ExternalTrunkVal* ext_val = nullptr,
+                       const std::function<void()>& bg_cpu_task = nullptr,
+                       bool* bg_task_ran = nullptr) {
+    if (bg_task_ran) *bg_task_ran = false;
     const int N = grid.n_rows;
     if (N < 10 || grid.n_cols <= 0) {
       res_trunk.reset_inactive(N, task_type, num_classes, res_cfg);
@@ -6842,6 +7145,17 @@ public:
     }
 #endif
 
+    int host_threads = 1;
+    bool in_omp_par = false;
+#ifdef _OPENMP
+    in_omp_par = (omp_in_parallel() != 0);
+    if (!in_omp_par) host_threads = std::max(1, omp_get_max_threads());
+#endif
+    const bool can_spawn_threads = (host_threads >= 2) && !in_omp_par;
+    const bool allow_overlap = can_spawn_threads && trunk_detail::overlap_env_enabled();
+    const int p_cores = trunk_detail::apple_p_core_count();
+    const int cpu_bg_threads = std::max(1, (p_cores > 0) ? std::min(p_cores, host_threads - 1) : (host_threads - 1));
+
     auto apply_f0_ucb_probe = [&](const ModulatedTrunk& tr, const InputBundle& bnd_tr,
                                   const FitState& st_tr, TrunkConfig& dyn_cfg, bool& skip_rest) {
       skip_rest = false;
@@ -6862,10 +7176,24 @@ public:
 
       Eigen::MatrixXd fd0(nv0, tr.out_dim);
       if (tr.fold_trunks[0].active) {
-        tr.fold_trunks[0].eval_rows(bnd_tr.X_st_rm, bnd_tr.ple_m_rm, bnd_tr.ple_f_rm,
-                                    bnd_tr.X_per_rm, bnd_tr.cat_b_rm, st_tr.C_ctx_rm,
-                                    tr.ple_mean, tr.ple_mult, va_use0, fd0,
-                                    nullptr, nullptr, nullptr, nullptr, nullptr);
+        bool got_cached = false;
+#ifdef TABWEAVE_USE_METAL
+        if (st_tr.es_va_rows.empty() && !st_tr.cached_oof_ok.empty() && st_tr.cached_oof_ok[0] &&
+            st_tr.cached_oof_delta[0].rows() == nv0 && st_tr.cached_oof_delta[0].cols() == tr.out_dim) {
+          fd0 = st_tr.cached_oof_delta[0];
+          got_cached = true;
+        } else if (!st_tr.es_va_rows.empty() && !st_tr.cached_ext_ok.empty() && st_tr.cached_ext_ok[0] &&
+                   st_tr.cached_ext_delta[0].rows() == nv0 && st_tr.cached_ext_delta[0].cols() == tr.out_dim) {
+          fd0 = st_tr.cached_ext_delta[0];
+          got_cached = true;
+        }
+#endif
+        if (!got_cached) {
+          tr.fold_trunks[0].eval_rows(bnd_tr.X_st_rm, bnd_tr.ple_m_rm, bnd_tr.ple_f_rm,
+                                      bnd_tr.X_per_rm, bnd_tr.cat_b_rm, st_tr.C_ctx_rm,
+                                      tr.ple_mean, tr.ple_mult, va_use0, fd0,
+                                      nullptr, nullptr, nullptr, nullptr, nullptr);
+        }
       } else {
         fd0.setZero();
       }
@@ -6945,8 +7273,7 @@ public:
       }
     };
 
-    auto run_seq = [&](ModulatedTrunk& tr, const InputBundle& bnd, const FitState& st,
-                       bool par_slices, bool use_mtl) {
+    auto run_seq_cpu = [&](ModulatedTrunk& tr, const InputBundle& bnd, const FitState& st, bool par_slices) {
       int n_act_so_far = 0;
       TrunkConfig dyn_cfg = st.cfg;
       const int k_run = std::clamp(st.k_act, 1, tr.k_folds);
@@ -6968,7 +7295,7 @@ public:
                                      tr.ple_mean, tr.ple_mult, st.y_work, st.base_work,
                                      st.tr_rows[f], va_use, tr.task, fold_cfg, st.eff_wd, st.huber_delta,
                                      st.out_lr_scale, st.seed + 1777 + f * 313, f, tr.y_std, par_slices,
-                                     st.sample_weight, tr.n_cols, use_mtl);
+                                     st.sample_weight, tr.n_cols, false);
         if (st.cfg.verbose >= 2) {
           double f_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_f0).count();
           double f_val = (tr.task == TaskType::Regression)
@@ -7000,67 +7327,447 @@ public:
       }
     };
 
-    if (use_metal_res || parallel_within_fold) {
-      run_seq(res_trunk, bundle_res, st_res, parallel_within_fold && !use_metal_res, use_metal_res);
-    }
-    if (has_dir && (use_metal_dir || parallel_within_fold) &&
-        !(dir_cfg->has_deadline && std::chrono::steady_clock::now() >= dir_cfg->deadline)) {
-      run_seq(*dir_trunk, bundle_dir, st_dir, parallel_within_fold && !use_metal_dir, use_metal_dir);
-    }
-
-    if (!parallel_within_fold && (!use_metal_res || (has_dir && !use_metal_dir))) {
-      struct FoldTask {
-        ModulatedTrunk* trunk = nullptr;
-        const InputBundle* bnd = nullptr;
-        const FitState* st = nullptr;
-        const TrunkConfig* cfg = nullptr;
-        int f = 0;
-      };
-      auto run_cpu_tasks = [&](const std::vector<FoldTask>& tasks) {
-        const int n_tasks = static_cast<int>(tasks.size());
-        if (n_tasks == 0) return;
+    struct FoldTask {
+      ModulatedTrunk* trunk = nullptr;
+      const InputBundle* bnd = nullptr;
+      const FitState* st = nullptr;
+      const TrunkConfig* cfg = nullptr;
+      int f = 0;
+    };
+    auto run_cpu_tasks = [&](const std::vector<FoldTask>& tasks) {
+      const int n_tasks = static_cast<int>(tasks.size());
+      if (n_tasks == 0) return;
 #ifdef _OPENMP
-        const int n_thr_t = std::min(n_tasks, trunk_detail::trunk_omp_threads());
-        const bool par = (omp_in_parallel() == 0) && (n_tasks >= 2) && (N >= 200) && (n_thr_t > 1);
+      const int n_thr_t = std::min(n_tasks, trunk_detail::trunk_omp_threads());
+      const bool par = (omp_in_parallel() == 0) && (n_tasks >= 2) && (N >= 200) && (n_thr_t > 1);
 #pragma omp parallel num_threads(n_thr_t) if (par)
 #endif
-        {
-          trunk_detail::ScopedSingleThreadBlas blas_guard;
+      {
+        trunk_detail::ScopedSingleThreadBlas blas_guard;
 #ifdef _OPENMP
 #pragma omp for schedule(dynamic, 1)
 #endif
-          for (int ti = 0; ti < n_tasks; ++ti) {
-            ModulatedTrunk* tr = tasks[ti].trunk;
-            const InputBundle* bnd = tasks[ti].bnd;
-            const FitState* st = tasks[ti].st;
-            const TrunkConfig* fcfg = tasks[ti].cfg;
-            int f = tasks[ti].f;
-            if (fcfg->has_deadline && f > 0 && std::chrono::steady_clock::now() >= fcfg->deadline) continue;
-            const auto& va_use = st->es_va_rows.empty() ? st->va_rows[f] : st->es_va_rows;
-            tr->fold_trunks[f].train_fold(bnd->X_st_rm, bnd->ple_m_rm, bnd->ple_f_rm, bnd->X_per_rm, bnd->cat_b_rm, st->C_ctx_rm,
-                                          tr->ple_mean, tr->ple_mult, st->y_work, st->base_work,
-                                          st->tr_rows[f], va_use, tr->task, *fcfg, st->eff_wd, st->huber_delta,
-                                          st->out_lr_scale, st->seed + 1777 + f * 313, f, tr->y_std, false,
-                                          st->sample_weight, tr->n_cols, false);
+        for (int ti = 0; ti < n_tasks; ++ti) {
+          ModulatedTrunk* tr = tasks[ti].trunk;
+          const InputBundle* bnd = tasks[ti].bnd;
+          const FitState* st = tasks[ti].st;
+          const TrunkConfig* fcfg = tasks[ti].cfg;
+          int f = tasks[ti].f;
+          if (fcfg->has_deadline && f > 0 && std::chrono::steady_clock::now() >= fcfg->deadline) continue;
+          const auto& va_use = st->es_va_rows.empty() ? st->va_rows[f] : st->es_va_rows;
+          tr->fold_trunks[f].train_fold(bnd->X_st_rm, bnd->ple_m_rm, bnd->ple_f_rm, bnd->X_per_rm, bnd->cat_b_rm, st->C_ctx_rm,
+                                        tr->ple_mean, tr->ple_mult, st->y_work, st->base_work,
+                                        st->tr_rows[f], va_use, tr->task, *fcfg, st->eff_wd, st->huber_delta,
+                                        st->out_lr_scale, st->seed + 1777 + f * 313, f, tr->y_std, false,
+                                        st->sample_weight, tr->n_cols, false);
+        }
+      }
+    };
+
+    auto run_single_cpu_trunk = [&](ModulatedTrunk& tr, const InputBundle& bnd, FitState& st, TrunkFitResult& out_tr) {
+      if (parallel_within_fold) {
+        run_seq_cpu(tr, bnd, st, true);
+      } else {
+        std::vector<FoldTask> stage_a;
+        if (st.k_act >= 1) stage_a.push_back({&tr, &bnd, &st, &st.cfg, 0});
+        if (N < 1000 && st.k_act >= 2 && tr.use_film_cfg && has_dir) {
+          stage_a.push_back({&tr, &bnd, &st, &st.cfg, 1});
+        }
+        run_cpu_tasks(stage_a);
+
+        TrunkConfig dyn_cfg = st.cfg;
+        bool skip_rest = false;
+        if (st.k_act >= 1) {
+          if (N < 1000 && tr.use_film_cfg && has_dir && st.k_act >= 2 &&
+              !tr.fold_trunks[0].active && !tr.fold_trunks[1].active) {
+            skip_rest = true;
+          } else {
+            apply_f0_ucb_probe(tr, bnd, st, dyn_cfg, skip_rest);
           }
+        }
+        if (!skip_rest) {
+          std::vector<FoldTask> stage_b;
+          int start_f = (N < 1000 && st.k_act >= 2 && tr.use_film_cfg && has_dir) ? 2 : 1;
+          for (int f = start_f; f < st.k_act; ++f) {
+            stage_b.push_back({&tr, &bnd, &st, &dyn_cfg, f});
+          }
+          if (!stage_b.empty()) run_cpu_tasks(stage_b);
+        }
+      }
+      out_tr = tr.finalize_fit(bnd, st, parallel_within_fold, psi0_anchor);
+    };
+
+#ifdef TABWEAVE_USE_METAL
+    auto run_metal_trunk = [&](ModulatedTrunk& tr, const InputBundle& bnd, FitState& st,
+                               TrunkFitResult& out_tr, std::vector<std::string>* log_sink) {
+      // Build ONE shared immutable MetalDatasetHandle across all folds + finalize_fit + latent alignment
+      std::unique_ptr<metal_backend::MetalDatasetHandle> shared_ds;
+      if (metal_backend::metal_is_available() && !tr.fold_trunks.empty() && !st.y_work.empty()) {
+        const int n_rows_tot = static_cast<int>(st.y_work.size());
+        metal_backend::MetalTrunkSpec dspec = tr.fold_trunks[0].build_metal_spec(tr.task, n_rows_tot, 1, 1);
+        metal_backend::MetalDatasetHostView mview;
+        mview.X_st_rm = (dspec.d_static > 0) ? bnd.X_st_rm.data() : nullptr;
+        mview.ple_m_rm = (dspec.n_ple > 0) ? bnd.ple_m_rm.data() : nullptr;
+        mview.ple_f_rm = (dspec.n_ple > 0) ? bnd.ple_f_rm.data() : nullptr;
+        mview.X_per_rm = (dspec.n_per > 0) ? bnd.X_per_rm.data() : nullptr;
+        mview.cat_b_rm = (dspec.n_cat > 0) ? bnd.cat_b_rm.data() : nullptr;
+        mview.C_ctx_rm = dspec.use_film ? st.C_ctx_rm.data() : nullptr;
+        mview.ple_mean = (dspec.n_ple > 0) ? tr.ple_mean.data() : nullptr;
+        mview.ple_mult = (dspec.n_ple > 0) ? tr.ple_mult.data() : nullptr;
+        mview.y_work = st.y_work.data();
+        mview.base_work_cm = st.base_work.data();
+        mview.sample_weight = st.sample_weight;
+        auto h = std::make_unique<metal_backend::MetalDatasetHandle>(dspec, mview);
+        if (h->is_valid()) shared_ds = std::move(h);
+      }
+
+      const size_t h_pad_est = static_cast<size_t>((tr.H + 63) & ~63);
+      const int max_b_est = std::min(N, std::max(24, st.cfg.batch_size));
+      const size_t per_buf_bytes = static_cast<size_t>(tr.K) * static_cast<size_t>(max_b_est) * h_pad_est * sizeof(float);
+      const size_t est_runner_bytes = per_buf_bytes * static_cast<size_t>(tr.n_layers >= 3 ? 20u : 14u);
+      const bool allow_2q = can_spawn_threads && (shared_ds != nullptr) &&
+                            (est_runner_bytes <= (2ULL << 30)) &&
+                            (trunk_detail::metal_conc_folds_env() >= 2);
+
+      auto run_one_metal_fold = [&](int f, const TrunkConfig& fold_cfg, bool ded_queue) {
+        const auto& va_use = st.es_va_rows.empty() ? st.va_rows[f] : st.es_va_rows;
+        bool oof_flag = false;
+        bool ext_flag = false;
+        SubTrunk::MetalPostEvalReq req;
+        req.oof_rows = &st.va_rows[f];
+        req.out_oof_delta = &st.cached_oof_delta[f];
+        req.out_oof_sigma = &st.cached_oof_sigma[f];
+        req.out_oof_h_raw = &st.cached_oof_h_raw[f];
+        req.oof_ok = &oof_flag;
+        if (!st.es_va_rows.empty()) {
+          req.ext_rows = &st.es_va_rows;
+          req.out_ext_delta = &st.cached_ext_delta[f];
+          req.ext_ok = &ext_flag;
+        }
+        auto t_f0 = std::chrono::steady_clock::now();
+        tr.fold_trunks[f].train_fold(bnd.X_st_rm, bnd.ple_m_rm, bnd.ple_f_rm, bnd.X_per_rm, bnd.cat_b_rm, st.C_ctx_rm,
+                                     tr.ple_mean, tr.ple_mult, st.y_work, st.base_work,
+                                     st.tr_rows[f], va_use, tr.task, fold_cfg, st.eff_wd, st.huber_delta,
+                                     st.out_lr_scale, st.seed + 1777 + f * 313, f, tr.y_std, false,
+                                     st.sample_weight, tr.n_cols, true,
+                                     shared_ds.get(), ded_queue, &req);
+        st.cached_oof_ok[f] = oof_flag ? 1 : 0;
+        st.cached_ext_ok[f] = ext_flag ? 1 : 0;
+        if (fold_cfg.verbose >= 2) {
+          double f_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_f0).count();
+          double f_val = (tr.task == TaskType::Regression)
+                             ? (std::sqrt(std::max(0.0, 2.0 * tr.fold_trunks[f].fold_best_val_loss)) * tr.y_std)
+                             : tr.fold_trunks[f].fold_best_val_loss;
+          math::log_line(fold_cfg.log_fn,
+                         "      [%s Fold %d/%d] live done (%.1fs) | best_ep=%d | active=%d | Val=%.4f\n",
+                         fold_cfg.log_label ? fold_cfg.log_label : "ResidualMLP",
+                         f + 1, tr.k_folds, f_sec, tr.fold_trunks[f].best_epoch,
+                         tr.fold_trunks[f].active ? 1 : 0, f_val);
         }
       };
 
-      std::vector<FoldTask> stage_a;
-      if (!use_metal_res) {
-        if (st_res.k_act >= 1) stage_a.push_back({&res_trunk, &bundle_res, &st_res, &st_res.cfg, 0});
-        if (N < 1000 && st_res.k_act >= 2 && res_trunk.use_film_cfg && has_dir) {
-          stage_a.push_back({&res_trunk, &bundle_res, &st_res, &st_res.cfg, 1});
+      int n_act_so_far = 0;
+      TrunkConfig dyn_cfg = st.cfg;
+      const int k_run = std::clamp(st.k_act, 1, tr.k_folds);
+      int f = 0;
+      while (f < k_run) {
+        if (dyn_cfg.has_deadline && f > 0 && std::chrono::steady_clock::now() >= dyn_cfg.deadline) break;
+
+        // Multi-queue 2-fold concurrency after Fold-0 UCB when neither short-circuit nor active-majority can cut mid-wave
+        const bool can_wave2 =
+            allow_2q && (f >= 1) && (f + 1 < k_run) &&
+            !(tr.use_film_cfg && has_dir && n_act_so_far == 0) &&
+            ((n_act_so_far + (k_run - 1 - f)) * 2 >= k_run);
+
+        if (can_wave2) {
+          TrunkConfig fcfg0 = dyn_cfg;
+          TrunkConfig fcfg1 = dyn_cfg;
+          if (dyn_cfg.has_deadline) {
+            auto now = std::chrono::steady_clock::now();
+            int rem_waves = std::max(1, (k_run - f + 1) / 2);
+            auto wave_dl = (dyn_cfg.deadline > now) ? (now + (dyn_cfg.deadline - now) / rem_waves) : now;
+            fcfg0.deadline = wave_dl;
+            fcfg1.deadline = wave_dl;
+          }
+          std::vector<std::string> logs0, logs1;
+          fcfg0.log_fn = trunk_detail::ScopedThreadLogCapture::sink;
+          fcfg1.log_fn = trunk_detail::ScopedThreadLogCapture::sink;
+          std::exception_ptr exc1 = nullptr;
+          std::thread t1([&]() {
+            try {
+              math::ScopedDisableOmp no_omp1;
+              trunk_detail::ScopedThreadLogCapture cap1(logs1, false);
+              run_one_metal_fold(f + 1, fcfg1, true);
+            } catch (...) {
+              exc1 = std::current_exception();
+            }
+          });
+          std::exception_ptr exc0 = nullptr;
+          try {
+            math::ScopedDisableOmp no_omp0;
+            trunk_detail::ScopedThreadLogCapture cap0(logs0, false);
+            run_one_metal_fold(f, fcfg0, true);
+          } catch (...) {
+            exc0 = std::current_exception();
+          }
+          t1.join();
+          if (exc0) std::rethrow_exception(exc0);
+          if (exc1) std::rethrow_exception(exc1);
+
+          if (log_sink) {
+            log_sink->insert(log_sink->end(), logs0.begin(), logs0.end());
+            log_sink->insert(log_sink->end(), logs1.begin(), logs1.end());
+          } else {
+            trunk_detail::ScopedThreadLogCapture::flush_to(logs0, st.cfg.log_fn);
+            trunk_detail::ScopedThreadLogCapture::flush_to(logs1, st.cfg.log_fn);
+          }
+
+          bool stop_after_wave = false;
+          for (int fi = f; fi <= f + 1; ++fi) {
+            if (tr.fold_trunks[fi].active) n_act_so_far++;
+            if (tr.use_film_cfg && has_dir && fi >= 1 && n_act_so_far == 0) {
+              if (st.cfg.verbose >= 2 && fi + 1 < k_run) {
+                math::log_line(st.cfg.log_fn,
+                               "      [%s] short-circuiting remaining %d folds (0/%d active)\n",
+                               st.cfg.log_label ? st.cfg.log_label : "ResidualMLP",
+                               k_run - 1 - fi, fi + 1);
+              }
+              stop_after_wave = true;
+              break;
+            }
+            int max_possible = n_act_so_far + (k_run - 1 - fi);
+            if (max_possible * 2 < k_run) {
+              stop_after_wave = true;
+              break;
+            }
+          }
+          if (stop_after_wave) break;
+          f += 2;
+        } else {
+          TrunkConfig fold_cfg = dyn_cfg;
+          if (fold_cfg.has_deadline) {
+            auto now = std::chrono::steady_clock::now();
+            int rem_folds = std::max(1, k_run - f);
+            fold_cfg.deadline = (dyn_cfg.deadline > now) ? (now + (dyn_cfg.deadline - now) / rem_folds) : now;
+          }
+          run_one_metal_fold(f, fold_cfg, false);
+          if (tr.fold_trunks[f].active) n_act_so_far++;
+          if (tr.use_film_cfg && has_dir && f >= 1 && n_act_so_far == 0) {
+            if (st.cfg.verbose >= 2 && f + 1 < k_run) {
+              math::log_line(st.cfg.log_fn,
+                             "      [%s] short-circuiting remaining %d folds (0/%d active)\n",
+                             st.cfg.log_label ? st.cfg.log_label : "ResidualMLP",
+                             k_run - 1 - f, f + 1);
+            }
+            break;
+          }
+          if (f == 0) {
+            bool skip_rest = false;
+            apply_f0_ucb_probe(tr, bnd, st, dyn_cfg, skip_rest);
+            if (skip_rest) break;
+          }
+          int max_possible = n_act_so_far + (k_run - 1 - f);
+          if (max_possible * 2 < k_run) break;
+          f += 1;
         }
       }
-      if (has_dir && !use_metal_dir && st_dir.k_act >= 1) {
+
+      out_tr = tr.finalize_fit(bnd, st, parallel_within_fold, psi0_anchor, shared_ds.get());
+    };
+#endif
+
+#ifdef TABWEAVE_USE_METAL
+    if (has_dir && use_metal_dir && !use_metal_res) {
+      // Flagship hybrid case: Main thread runs CPU OpenMP work (ResidualMLP -> ObliviousTable),
+      // while metal_worker drives Metal DirectTabM with libomp disabled.
+      if (allow_overlap) {
+        std::vector<std::string> dir_logs;
+        math::LogFn orig_dir_log = st_dir.cfg.log_fn;
+        st_dir.cfg.log_fn = trunk_detail::ScopedThreadLogCapture::sink;
+        std::exception_ptr mtl_exc = nullptr;
+        std::thread metal_worker([&]() {
+          try {
+            math::ScopedDisableOmp no_omp;
+            trunk_detail::ScopedThreadLogCapture cap_dir(dir_logs, false);
+            if (!(dir_cfg->has_deadline && std::chrono::steady_clock::now() >= dir_cfg->deadline)) {
+              run_metal_trunk(*dir_trunk, bundle_dir, st_dir, *out_dir, &dir_logs);
+            } else {
+              *out_dir = dir_trunk->finalize_fit(bundle_dir, st_dir, parallel_within_fold, psi0_anchor, nullptr);
+            }
+          } catch (...) {
+            mtl_exc = std::current_exception();
+          }
+        });
+        bool ran_bg_local = false;
+        std::exception_ptr main_exc = nullptr;
+        try {
+          math::OmpThreadsGuard cpu_omp(cpu_bg_threads);
+          run_single_cpu_trunk(res_trunk, bundle_res, st_res, out_res);
+          if (bg_cpu_task) {
+            bg_cpu_task();
+            ran_bg_local = true;
+          }
+        } catch (...) {
+          main_exc = std::current_exception();
+        }
+        metal_worker.join();
+        st_dir.cfg.log_fn = orig_dir_log;
+        trunk_detail::ScopedThreadLogCapture::flush_to(dir_logs, orig_dir_log);
+        if (bg_task_ran) *bg_task_ran = ran_bg_local;
+        if (main_exc) std::rethrow_exception(main_exc);
+        if (mtl_exc) std::rethrow_exception(mtl_exc);
+      } else {
+        run_single_cpu_trunk(res_trunk, bundle_res, st_res, out_res);
+        if (!(dir_cfg->has_deadline && std::chrono::steady_clock::now() >= dir_cfg->deadline)) {
+          run_metal_trunk(*dir_trunk, bundle_dir, st_dir, *out_dir, nullptr);
+        } else {
+          *out_dir = dir_trunk->finalize_fit(bundle_dir, st_dir, parallel_within_fold, psi0_anchor, nullptr);
+        }
+      }
+      return;
+    }
+
+    if (use_metal_res && (!has_dir || use_metal_dir)) {
+      // Both trunks (or single trunk) on Metal GPU: Main thread runs CPU OpenMP bg_cpu_task (ObliviousTable),
+      // while metal_worker drives Metal trunk(s) with libomp disabled.
+      if (allow_overlap && bg_cpu_task) {
+        std::vector<std::string> res_logs, dir_logs;
+        math::LogFn orig_res_log = st_res.cfg.log_fn;
+        math::LogFn orig_dir_log = has_dir ? st_dir.cfg.log_fn : nullptr;
+        st_res.cfg.log_fn = trunk_detail::ScopedThreadLogCapture::sink;
+        if (has_dir) st_dir.cfg.log_fn = trunk_detail::ScopedThreadLogCapture::sink;
+        std::exception_ptr mtl_exc = nullptr;
+        std::thread metal_worker([&]() {
+          try {
+            math::ScopedDisableOmp no_omp;
+            {
+              trunk_detail::ScopedThreadLogCapture cap_res(res_logs, false);
+              run_metal_trunk(res_trunk, bundle_res, st_res, out_res, &res_logs);
+            }
+            if (has_dir) {
+              trunk_detail::ScopedThreadLogCapture cap_dir(dir_logs, false);
+              if (!(dir_cfg->has_deadline && std::chrono::steady_clock::now() >= dir_cfg->deadline)) {
+                run_metal_trunk(*dir_trunk, bundle_dir, st_dir, *out_dir, &dir_logs);
+              } else {
+                *out_dir = dir_trunk->finalize_fit(bundle_dir, st_dir, parallel_within_fold, psi0_anchor, nullptr);
+              }
+            }
+          } catch (...) {
+            mtl_exc = std::current_exception();
+          }
+        });
+        bool ran_bg_local = false;
+        std::exception_ptr main_exc = nullptr;
+        try {
+          math::OmpThreadsGuard cpu_omp(cpu_bg_threads);
+          bg_cpu_task();
+          ran_bg_local = true;
+        } catch (...) {
+          main_exc = std::current_exception();
+        }
+        metal_worker.join();
+        st_res.cfg.log_fn = orig_res_log;
+        if (has_dir) st_dir.cfg.log_fn = orig_dir_log;
+        trunk_detail::ScopedThreadLogCapture::flush_to(res_logs, orig_res_log);
+        if (has_dir) trunk_detail::ScopedThreadLogCapture::flush_to(dir_logs, orig_dir_log);
+        if (bg_task_ran) *bg_task_ran = ran_bg_local;
+        if (main_exc) std::rethrow_exception(main_exc);
+        if (mtl_exc) std::rethrow_exception(mtl_exc);
+      } else {
+        run_metal_trunk(res_trunk, bundle_res, st_res, out_res, nullptr);
+        if (has_dir) {
+          if (!(dir_cfg->has_deadline && std::chrono::steady_clock::now() >= dir_cfg->deadline)) {
+            run_metal_trunk(*dir_trunk, bundle_dir, st_dir, *out_dir, nullptr);
+          } else {
+            *out_dir = dir_trunk->finalize_fit(bundle_dir, st_dir, parallel_within_fold, psi0_anchor, nullptr);
+          }
+        }
+      }
+      return;
+    }
+
+    if (use_metal_res && has_dir && !use_metal_dir) {
+      // Symmetric hybrid case: Main thread runs CPU OpenMP DirectTabM -> ObliviousTable,
+      // while metal_worker drives Metal ResidualMLP with libomp disabled.
+      if (allow_overlap) {
+        std::vector<std::string> res_logs, dir_logs;
+        math::LogFn orig_res_log = st_res.cfg.log_fn;
+        math::LogFn orig_dir_log = st_dir.cfg.log_fn;
+        st_res.cfg.log_fn = trunk_detail::ScopedThreadLogCapture::sink;
+        st_dir.cfg.log_fn = trunk_detail::ScopedThreadLogCapture::sink;
+        std::exception_ptr mtl_exc = nullptr;
+        std::thread metal_worker([&]() {
+          try {
+            math::ScopedDisableOmp no_omp;
+            trunk_detail::ScopedThreadLogCapture cap_res(res_logs, false);
+            run_metal_trunk(res_trunk, bundle_res, st_res, out_res, &res_logs);
+          } catch (...) {
+            mtl_exc = std::current_exception();
+          }
+        });
+        bool ran_bg_local = false;
+        std::exception_ptr main_exc = nullptr;
+        try {
+          math::OmpThreadsGuard cpu_omp(cpu_bg_threads);
+          {
+            trunk_detail::ScopedThreadLogCapture cap_dir(dir_logs, true);
+            if (!(dir_cfg->has_deadline && std::chrono::steady_clock::now() >= dir_cfg->deadline)) {
+              run_single_cpu_trunk(*dir_trunk, bundle_dir, st_dir, *out_dir);
+            } else {
+              *out_dir = dir_trunk->finalize_fit(bundle_dir, st_dir, parallel_within_fold, psi0_anchor, nullptr);
+            }
+          }
+          if (bg_cpu_task) {
+            bg_cpu_task();
+            ran_bg_local = true;
+          }
+        } catch (...) {
+          main_exc = std::current_exception();
+        }
+        metal_worker.join();
+        st_res.cfg.log_fn = orig_res_log;
+        st_dir.cfg.log_fn = orig_dir_log;
+        trunk_detail::ScopedThreadLogCapture::flush_to(res_logs, orig_res_log);
+        trunk_detail::ScopedThreadLogCapture::flush_to(dir_logs, orig_dir_log);
+        if (bg_task_ran) *bg_task_ran = ran_bg_local;
+        if (main_exc) std::rethrow_exception(main_exc);
+        if (mtl_exc) std::rethrow_exception(mtl_exc);
+      } else {
+        run_metal_trunk(res_trunk, bundle_res, st_res, out_res, nullptr);
+        if (!(dir_cfg->has_deadline && std::chrono::steady_clock::now() >= dir_cfg->deadline)) {
+          run_single_cpu_trunk(*dir_trunk, bundle_dir, st_dir, *out_dir);
+        } else {
+          *out_dir = dir_trunk->finalize_fit(bundle_dir, st_dir, parallel_within_fold, psi0_anchor, nullptr);
+        }
+      }
+      return;
+    }
+#else
+    (void)bg_cpu_task;
+    (void)allow_overlap;
+    (void)cpu_bg_threads;
+#endif
+
+    // Pure CPU path for all trunks (exact original behavior)
+    if (parallel_within_fold) {
+      run_seq_cpu(res_trunk, bundle_res, st_res, true);
+      if (has_dir && !(dir_cfg->has_deadline && std::chrono::steady_clock::now() >= dir_cfg->deadline)) {
+        run_seq_cpu(*dir_trunk, bundle_dir, st_dir, true);
+      }
+    } else {
+      std::vector<FoldTask> stage_a;
+      if (st_res.k_act >= 1) stage_a.push_back({&res_trunk, &bundle_res, &st_res, &st_res.cfg, 0});
+      if (N < 1000 && st_res.k_act >= 2 && res_trunk.use_film_cfg && has_dir) {
+        stage_a.push_back({&res_trunk, &bundle_res, &st_res, &st_res.cfg, 1});
+      }
+      if (has_dir && st_dir.k_act >= 1) {
         stage_a.push_back({dir_trunk, &bundle_dir, &st_dir, &st_dir.cfg, 0});
       }
       run_cpu_tasks(stage_a);
 
       TrunkConfig dyn_cfg_res = st_res.cfg;
       bool skip_res_rest = false;
-      if (!use_metal_res && st_res.k_act >= 1) {
+      if (st_res.k_act >= 1) {
         if (N < 1000 && res_trunk.use_film_cfg && has_dir && st_res.k_act >= 2 &&
             !res_trunk.fold_trunks[0].active && !res_trunk.fold_trunks[1].active) {
           skip_res_rest = true;
@@ -7070,18 +7777,18 @@ public:
       }
       TrunkConfig dyn_cfg_dir = st_dir.cfg;
       bool skip_dir_rest = false;
-      if (has_dir && !use_metal_dir && st_dir.k_act >= 1) {
+      if (has_dir && st_dir.k_act >= 1) {
         apply_f0_ucb_probe(*dir_trunk, bundle_dir, st_dir, dyn_cfg_dir, skip_dir_rest);
       }
 
       std::vector<FoldTask> stage_b;
-      if (!use_metal_res && !skip_res_rest) {
+      if (!skip_res_rest) {
         int start_f = (N < 1000 && st_res.k_act >= 2 && res_trunk.use_film_cfg && has_dir) ? 2 : 1;
         for (int f = start_f; f < st_res.k_act; ++f) {
           stage_b.push_back({&res_trunk, &bundle_res, &st_res, &dyn_cfg_res, f});
         }
       }
-      if (has_dir && !use_metal_dir && !skip_dir_rest) {
+      if (has_dir && !skip_dir_rest) {
         for (int f = 1; f < st_dir.k_act; ++f) {
           stage_b.push_back({dir_trunk, &bundle_dir, &st_dir, &dyn_cfg_dir, f});
         }
@@ -7093,6 +7800,18 @@ public:
     if (has_dir) {
       *out_dir = dir_trunk->finalize_fit(bundle_dir, st_dir, parallel_within_fold, psi0_anchor);
     }
+  }
+
+  bool will_use_metal_predict(int N) const noexcept {
+#ifdef TABWEAVE_USE_METAL
+    if (N <= 0 || !active_model || fold_trunks.empty()) return false;
+    const int mmode = metal_backend::metal_env_mode();
+    if (mmode == 0 || !metal_backend::metal_is_available()) return false;
+    return (mmode == 2 || N >= 4096 || (static_cast<long long>(N) * K * H >= 2000000LL));
+#else
+    (void)N;
+    return false;
+#endif
   }
 
   void predict_delta(const EncodedGrid& grid,
@@ -7160,18 +7879,61 @@ public:
       }
     }
 
-    const bool parallel_within_fold = (N >= 12000);
-#ifdef _OPENMP
-    const int n_thr_pd = std::min(k_folds, trunk_detail::trunk_omp_threads());
-    const bool par_pd = (!parallel_within_fold && k_folds >= 2 && N >= 200 && n_thr_pd > 1 && omp_in_parallel() == 0);
-#pragma omp parallel num_threads(n_thr_pd) if (par_pd)
-#endif
-    {
-      trunk_detail::ScopedSingleThreadBlas blas_guard;
-#ifdef _OPENMP
-#pragma omp for schedule(dynamic, 1)
-#endif
+    bool used_metal_pred = false;
+#ifdef TABWEAVE_USE_METAL
+    if (will_use_metal_predict(N)) {
+      int f0 = -1;
       for (int f = 0; f < k_folds; ++f) {
+        if (fold_trunks[f].active) { f0 = f; break; }
+      }
+      if (f0 >= 0) {
+        const size_t h_pad_est = static_cast<size_t>((H + 63) & ~63);
+        const int max_ch_mem = static_cast<int>(std::max<size_t>(
+            256u, (64ULL * 1024ULL * 1024ULL) / std::max<size_t>(1u, static_cast<size_t>(K) * h_pad_est)));
+        const int eval_chunk = std::min({N, 4096, max_ch_mem});
+        metal_backend::MetalTrunkSpec mspec = fold_trunks[f0].build_metal_spec(task, N, 1, eval_chunk);
+        mspec.eval_only = true;
+        mspec.dedicated_queue = true;
+        metal_backend::MetalParamLayout mlay = metal_backend::MetalParamLayout::build(mspec, 1.0);
+        metal_backend::MetalDatasetHostView mview;
+        mview.X_st_rm = (mspec.d_static > 0) ? X_st_rm.data() : nullptr;
+        mview.ple_m_rm = (mspec.n_ple > 0) ? ple_m_rm.data() : nullptr;
+        mview.ple_f_rm = (mspec.n_ple > 0) ? ple_f_rm.data() : nullptr;
+        mview.X_per_rm = (mspec.n_per > 0) ? X_per_rm.data() : nullptr;
+        mview.cat_b_rm = (mspec.n_cat > 0) ? cat_b_rm.data() : nullptr;
+        mview.C_ctx_rm = mspec.use_film ? C_ctx_rm.data() : nullptr;
+        mview.ple_mean = (mspec.n_ple > 0) ? ple_mean.data() : nullptr;
+        mview.ple_mult = (mspec.n_ple > 0) ? ple_mult.data() : nullptr;
+
+        metal_backend::MetalTrunkRunner mrunner(mspec, mlay, mview);
+        if (mrunner.is_valid()) {
+          std::vector<float> flat_w;
+          for (int f = 0; f < k_folds; ++f) {
+            if (!fold_trunks[f].active) continue;
+            fold_trunks[f].pack_to_metal_flat(mlay, flat_w);
+            mrunner.set_theta(flat_w.data());
+            const bool z_ok_f = need_z && q_nn > 0 &&
+                                fold_P_nn[f].rows() == H && fold_P_nn[f].cols() == q_nn &&
+                                fold_h_mean[f].size() == H;
+            mrunner.eval_rows_ext(
+                nullptr, N, false,
+                fd_folds[f].data(), N,
+                need_s ? s_folds[f].data() : nullptr,
+                nullptr, 0,
+                z_ok_f ? fold_P_nn[f].data() : nullptr,
+                z_ok_f ? fold_h_mean[f].data() : nullptr,
+                z_ok_f ? z_folds[f].data() : nullptr, N,
+                z_ok_f ? q_nn : 0);
+          }
+          used_metal_pred = true;
+        }
+      }
+    }
+#endif
+
+    if (!used_metal_pred) {
+      const bool parallel_within_fold = (N >= 12000);
+      auto eval_pd_fold = [&](int f) {
         if (fold_trunks[f].active) {
           fold_trunks[f].eval_rows(X_st_rm, ple_m_rm, ple_f_rm, X_per_rm, cat_b_rm, C_ctx_rm,
                                    ple_mean, ple_mult, empty_rows, fd_folds[f],
@@ -7181,6 +7943,23 @@ public:
                                    nullptr,
                                    need_s ? &s_folds[f] : nullptr);
         }
+      };
+#ifdef _OPENMP
+      const int n_thr_pd = std::min(k_folds, trunk_detail::trunk_omp_threads());
+      const bool par_pd = !math::is_omp_disabled() && !parallel_within_fold && k_folds >= 2 && N >= 200 &&
+                          n_thr_pd > 1 && (omp_in_parallel() == 0);
+      if (par_pd) {
+#pragma omp parallel num_threads(n_thr_pd)
+        {
+          trunk_detail::ScopedSingleThreadBlas blas_guard;
+#pragma omp for schedule(dynamic, 1)
+          for (int f = 0; f < k_folds; ++f) eval_pd_fold(f);
+        }
+      } else
+#endif
+      {
+        trunk_detail::ScopedSingleThreadBlas blas_guard;
+        for (int f = 0; f < k_folds; ++f) eval_pd_fold(f);
       }
     }
 
@@ -7219,7 +7998,12 @@ private:
                                                 const std::vector<std::vector<int>>& va_rows,
                                                 const std::vector<Eigen::MatrixXd>& fh_va,
                                                 bool parallel_within_fold,
-                                                const Eigen::MatrixXd* psi0_anchor = nullptr) {
+                                                const Eigen::MatrixXd* psi0_anchor = nullptr
+#ifdef TABWEAVE_USE_METAL
+                                                , metal_backend::MetalTrunkRunner* eval_mrunner = nullptr,
+                                                const metal_backend::MetalParamLayout* eval_mlay = nullptr
+#endif
+  ) {
     int N = static_cast<int>(X_st_rm.rows());
     q_nn = 4;
     fold_P_nn.assign(k_folds, Eigen::MatrixXd::Zero(H, q_nn));
@@ -7250,21 +8034,46 @@ private:
       }
     }
 
-#ifdef _OPENMP
-    const int n_thr_al = std::min(k_folds, trunk_detail::trunk_omp_threads());
-    const bool par_al = (!parallel_within_fold && k_folds >= 2 && N_s >= 200 && n_thr_al > 1 && omp_in_parallel() == 0);
-#pragma omp parallel num_threads(n_thr_al) if (par_al)
-#endif
-    {
-      trunk_detail::ScopedSingleThreadBlas blas_guard;
-#ifdef _OPENMP
-#pragma omp for schedule(dynamic, 1)
-#endif
+    bool align_eval_metal = false;
+#ifdef TABWEAVE_USE_METAL
+    if (eval_mrunner && eval_mrunner->is_valid() && eval_mlay) {
+      std::vector<float> flat_al;
       for (int f = 0; f < k_folds; ++f) {
         if (!fold_trunks[f].active) continue;
+        fold_trunks[f].pack_to_metal_flat(*eval_mlay, flat_al);
+        eval_mrunner->set_theta(flat_al.data());
+        eval_mrunner->eval_rows_ext(
+            align_rows.data(), N_s, false,
+            fd_align[f].data(), N_s,
+            nullptr,
+            fh_align[f].data(), N_s);
+      }
+      align_eval_metal = true;
+    }
+#endif
+    if (!align_eval_metal) {
+      auto eval_al_fold = [&](int f) {
+        if (!fold_trunks[f].active) return;
         fold_trunks[f].eval_rows(X_st_rm, ple_m_rm, ple_f_rm, X_per_rm, cat_b_rm, C_ctx_rm,
                                  ple_mean, ple_mult, align_rows, fd_align[f],
                                  nullptr, nullptr, nullptr, &fh_align[f]);
+      };
+#ifdef _OPENMP
+      const int n_thr_al = std::min(k_folds, trunk_detail::trunk_omp_threads());
+      const bool par_al = !math::is_omp_disabled() && !parallel_within_fold && k_folds >= 2 && N_s >= 200 &&
+                          n_thr_al > 1 && (omp_in_parallel() == 0);
+      if (par_al) {
+#pragma omp parallel num_threads(n_thr_al)
+        {
+          trunk_detail::ScopedSingleThreadBlas blas_guard;
+#pragma omp for schedule(dynamic, 1)
+          for (int f = 0; f < k_folds; ++f) eval_al_fold(f);
+        }
+      } else
+#endif
+      {
+        trunk_detail::ScopedSingleThreadBlas blas_guard;
+        for (int f = 0; f < k_folds; ++f) eval_al_fold(f);
       }
     }
 
@@ -7427,12 +8236,29 @@ private:
         const int n_inact = static_cast<int>(inactive_rows.size());
         Eigen::MatrixXd z_acc = Eigen::MatrixXd::Zero(n_inact, q_nn);
         const double inv_act = 1.0 / static_cast<double>(n_act_tr);
+#ifdef TABWEAVE_USE_METAL
+        std::vector<float> flat_inact;
+#endif
         for (int fa = 0; fa < k_folds; ++fa) {
           if (!fold_trunks[fa].active) continue;
-          Eigen::MatrixXd fd_tmp(n_inact, out_dim), z_tmp(n_inact, q_nn);
-          fold_trunks[fa].eval_rows(X_st_rm, ple_m_rm, ple_f_rm, X_per_rm, cat_b_rm, C_ctx_rm,
-                                    ple_mean, ple_mult, inactive_rows, fd_tmp,
-                                    &fold_P_nn[fa], &fold_h_mean[fa], &z_tmp, nullptr, nullptr);
+          Eigen::MatrixXd z_tmp(n_inact, q_nn);
+#ifdef TABWEAVE_USE_METAL
+          if (eval_mrunner && eval_mrunner->is_valid() && eval_mlay) {
+            fold_trunks[fa].pack_to_metal_flat(*eval_mlay, flat_inact);
+            eval_mrunner->set_theta(flat_inact.data());
+            eval_mrunner->eval_rows_ext(
+                inactive_rows.data(), n_inact, false,
+                nullptr, 0, nullptr, nullptr, 0,
+                fold_P_nn[fa].data(), fold_h_mean[fa].data(),
+                z_tmp.data(), n_inact, q_nn);
+          } else
+#endif
+          {
+            Eigen::MatrixXd fd_tmp(n_inact, out_dim);
+            fold_trunks[fa].eval_rows(X_st_rm, ple_m_rm, ple_f_rm, X_per_rm, cat_b_rm, C_ctx_rm,
+                                      ple_mean, ple_mult, inactive_rows, fd_tmp,
+                                      &fold_P_nn[fa], &fold_h_mean[fa], &z_tmp, nullptr, nullptr);
+          }
           z_acc.noalias() += inv_act * z_tmp;
         }
         for (int k = 0; k < n_inact; ++k) {

@@ -1683,6 +1683,7 @@ kernel void k_rmsnorm_r3_bwd_fused_p1(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float ms_val = tg_ms[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (active) {
       float dnorm = inv_r * (g_yn - h2n * ms_val);
@@ -1786,6 +1787,7 @@ kernel void k_rmsnorm_r3_bwd_fused_p1_large(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float ms_val = tg_ms[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     slot = 0u;
     for (uint h = lid; h < a.H; h += tg_size, ++slot) {
@@ -1894,6 +1896,7 @@ kernel void k_rmsnorm_r2_bwd_fused_p1(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float ms_val = tg_ms[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (active) {
       float dnorm = inv_r * (g_yn - h1n * ms_val);
@@ -1998,6 +2001,7 @@ kernel void k_rmsnorm_r2_bwd_fused_p1_large(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float ms_val = tg_ms[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     slot = 0u;
     for (uint h = lid; h < a.H; h += tg_size, ++slot) {
