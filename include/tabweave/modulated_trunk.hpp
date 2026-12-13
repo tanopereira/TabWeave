@@ -21,8 +21,1776 @@
 #include <random>
 #include <string>
 #include <vector>
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace tabweave {
+
+namespace trunk_detail {
+
+inline int apple_p_core_count() noexcept {
+  static const int cached = []() -> int {
+#if defined(__APPLE__)
+    int p_cores = 0;
+    size_t sz = sizeof(p_cores);
+    if (sysctlbyname("hw.perflevel0.physicalcpu", &p_cores, &sz, nullptr, 0) == 0 && p_cores > 0) {
+      return p_cores;
+    }
+    int phys = 0;
+    sz = sizeof(phys);
+    if (sysctlbyname("hw.physicalcpu", &phys, &sz, nullptr, 0) == 0 && phys > 0) {
+      return phys;
+    }
+#endif
+    return 0;
+  }();
+  return cached;
+}
+
+inline int trunk_omp_threads() noexcept {
+#ifdef _OPENMP
+  int nt = std::max(1, omp_get_max_threads());
+  int pc = apple_p_core_count();
+  return (pc > 0) ? std::min(nt, pc) : nt;
+#else
+  return 1;
+#endif
+}
+
+struct ScopedSingleThreadBlas {
+#if defined(TABWEAVE_HAS_ACCELERATE_THREAD_API)
+  bool changed = false;
+  enum BLAS_THREADING prev = BLAS_THREADING_MULTI_THREADED;
+  ScopedSingleThreadBlas() noexcept {
+    if (__builtin_available(macOS 15.0, *)) {
+      prev = BLASGetThreading();
+      if (prev != BLAS_THREADING_SINGLE_THREADED) {
+        BLASSetThreading(BLAS_THREADING_SINGLE_THREADED);
+        changed = true;
+      }
+    }
+  }
+  ~ScopedSingleThreadBlas() noexcept {
+    if (changed) {
+      if (__builtin_available(macOS 15.0, *)) {
+        BLASSetThreading(prev);
+      }
+    }
+  }
+#else
+  ScopedSingleThreadBlas() noexcept = default;
+  ~ScopedSingleThreadBlas() noexcept = default;
+#endif
+  ScopedSingleThreadBlas(const ScopedSingleThreadBlas&) = delete;
+  ScopedSingleThreadBlas& operator=(const ScopedSingleThreadBlas&) = delete;
+};
+
+// Branchless IEEE-754 + 5th-degree minimax polynomial expf (rel err < 2e-7, NaN-safe)
+static inline float fast_expf_branchless(float x) noexcept {
+  const bool valid = (x >= -87.3f);
+  const float xc = valid ? ((x < 88.0f) ? x : 88.0f) : -87.3f;
+  const float z = xc * 1.4426950408889634f;
+  const float k = std::rint(z);
+  const float f = (xc - k * 0.693145751953125f) - k * 1.428606765330187e-6f;
+  const float p = 1.0f + f * (1.0f + f * (0.5000009f + f * (0.1666680f + f * (0.0416520f + f * 0.0083298f))));
+  const int32_t ki = static_cast<int32_t>(k) + 127;
+  const uint32_t bits = static_cast<uint32_t>(ki) << 23;
+  float scale;
+  std::memcpy(&scale, &bits, sizeof(float));
+  return valid ? (p * scale) : 0.0f;
+}
+
+static inline float fast_sigmoid_clamped20(float z) noexcept {
+  const float neg_z = -std::clamp(z, -20.0f, 20.0f);
+  return 1.0f / (1.0f + fast_expf_branchless(neg_z));
+}
+
+#if defined(__aarch64__)
+static inline float32x4_t vfast_exp_clamped20_f32(float32x4_t x) noexcept {
+  const float32x4_t inv_ln2 = vdupq_n_f32(1.4426950408889634f);
+  const float32x4_t ln2_hi = vdupq_n_f32(0.693145751953125f);
+  const float32x4_t ln2_lo = vdupq_n_f32(1.428606765330187e-6f);
+  const float32x4_t c1 = vdupq_n_f32(1.0f);
+  const float32x4_t c2 = vdupq_n_f32(0.5000009f);
+  const float32x4_t c3 = vdupq_n_f32(0.1666680f);
+  const float32x4_t c4 = vdupq_n_f32(0.0416520f);
+  const float32x4_t c5 = vdupq_n_f32(0.0083298f);
+
+  float32x4_t k = vrndnq_f32(vmulq_f32(x, inv_ln2));
+  float32x4_t f = vfmsq_f32(vfmsq_f32(x, k, ln2_hi), k, ln2_lo);
+  float32x4_t p = vfmaq_f32(c4, f, c5);
+  p = vfmaq_f32(c3, f, p);
+  p = vfmaq_f32(c2, f, p);
+  p = vfmaq_f32(c1, f, p);
+  p = vfmaq_f32(c1, f, p);
+
+  int32x4_t ki = vaddq_s32(vcvtq_s32_f32(k), vdupq_n_s32(127));
+  float32x4_t scale = vreinterpretq_f32_s32(vshlq_n_s32(ki, 23));
+  return vmulq_f32(p, scale);
+}
+
+static inline float32x4_t vfast_sigmoid_clamped20_f32(float32x4_t z) noexcept {
+  const float32x4_t vlo = vdupq_n_f32(-20.0f);
+  const float32x4_t vhi = vdupq_n_f32(20.0f);
+  const float32x4_t vone = vdupq_n_f32(1.0f);
+  float32x4_t neg_z = vnegq_f32(vmaxq_f32(vlo, vminq_f32(vhi, z)));
+  float32x4_t e = vfast_exp_clamped20_f32(neg_z);
+  return vdivq_f32(vone, vaddq_f32(vone, e));
+}
+#endif
+
+// Shared stateless 32-bit lowbias32 dropout hash (bit-for-bit identical between CPU NEON and Metal GPU)
+static inline uint32_t lowbias32_base(uint64_t batch_salt, uint64_t layer_tag) noexcept {
+  return static_cast<uint32_t>(batch_salt ^ (batch_salt >> 32)) ^
+         (static_cast<uint32_t>(layer_tag) * 0x85ebca6bu);
+}
+
+static inline uint32_t lowbias32_hash(uint32_t x) noexcept {
+  x ^= x >> 16;
+  x *= 0x7feb352du;
+  x ^= x >> 15;
+  x *= 0x846ca68bu;
+  x ^= x >> 16;
+  return x;
+}
+
+static inline bool lowbias32_keep(uint32_t row_seed, uint32_t coord_mix, uint32_t thresh_u24) noexcept {
+  return (lowbias32_hash(row_seed ^ coord_mix) >> 8) >= thresh_u24;
+}
+
+#if defined(__aarch64__)
+static inline uint32x4_t vlowbias32_keep_mask(uint32x4_t vrs, uint32x4_t vcm, uint32x4_t vth24) noexcept {
+  const uint32x4_t vc1 = vdupq_n_u32(0x7feb352du);
+  const uint32x4_t vc2 = vdupq_n_u32(0x846ca68bu);
+  uint32x4_t x = veorq_u32(vrs, vcm);
+  x = veorq_u32(x, vshrq_n_u32(x, 16));
+  x = vmulq_u32(x, vc1);
+  x = veorq_u32(x, vshrq_n_u32(x, 15));
+  x = vmulq_u32(x, vc2);
+  x = veorq_u32(x, vshrq_n_u32(x, 16));
+  return vcgeq_u32(vshrq_n_u32(x, 8), vth24);
+}
+#endif
+
+// Compute out[i] = b_out_k + sum_{c=0..H-1} h_data[c * h_ld + i] * (w_k[c] * inv_sqrt_H) for out_dim == 1
+static inline void head_fwd_dim1(const float* __restrict__ h_data, int h_ld,
+                                 const float* __restrict__ w_k, float bk,
+                                 float inv_sqrt_H, int B, int H,
+                                 float* __restrict__ out) noexcept {
+  for (int i = 0; i < B; ++i) out[i] = bk;
+  int c = 0;
+#if defined(__aarch64__)
+  for (; c + 3 < H; c += 4) {
+    const float32x4_t vw0 = vdupq_n_f32(w_k[c] * inv_sqrt_H);
+    const float32x4_t vw1 = vdupq_n_f32(w_k[c + 1] * inv_sqrt_H);
+    const float32x4_t vw2 = vdupq_n_f32(w_k[c + 2] * inv_sqrt_H);
+    const float32x4_t vw3 = vdupq_n_f32(w_k[c + 3] * inv_sqrt_H);
+    const float* __restrict__ h0 = h_data + static_cast<size_t>(c) * static_cast<size_t>(h_ld);
+    const float* __restrict__ h1 = h0 + h_ld;
+    const float* __restrict__ h2 = h1 + h_ld;
+    const float* __restrict__ h3 = h2 + h_ld;
+    int i = 0;
+    for (; i + 7 < B; i += 8) {
+      float32x4_t a0 = vld1q_f32(out + i);
+      float32x4_t a1 = vld1q_f32(out + i + 4);
+      a0 = vfmaq_f32(a0, vld1q_f32(h0 + i), vw0);
+      a1 = vfmaq_f32(a1, vld1q_f32(h0 + i + 4), vw0);
+      a0 = vfmaq_f32(a0, vld1q_f32(h1 + i), vw1);
+      a1 = vfmaq_f32(a1, vld1q_f32(h1 + i + 4), vw1);
+      a0 = vfmaq_f32(a0, vld1q_f32(h2 + i), vw2);
+      a1 = vfmaq_f32(a1, vld1q_f32(h2 + i + 4), vw2);
+      a0 = vfmaq_f32(a0, vld1q_f32(h3 + i), vw3);
+      a1 = vfmaq_f32(a1, vld1q_f32(h3 + i + 4), vw3);
+      vst1q_f32(out + i, a0);
+      vst1q_f32(out + i + 4, a1);
+    }
+    const float s0 = w_k[c] * inv_sqrt_H;
+    const float s1 = w_k[c + 1] * inv_sqrt_H;
+    const float s2 = w_k[c + 2] * inv_sqrt_H;
+    const float s3 = w_k[c + 3] * inv_sqrt_H;
+    for (; i < B; ++i) {
+      out[i] += h0[i] * s0 + h1[i] * s1 + h2[i] * s2 + h3[i] * s3;
+    }
+  }
+  for (; c < H; ++c) {
+    const float sc = w_k[c] * inv_sqrt_H;
+    const float32x4_t vwc = vdupq_n_f32(sc);
+    const float* __restrict__ hc = h_data + static_cast<size_t>(c) * static_cast<size_t>(h_ld);
+    int i = 0;
+    for (; i + 3 < B; i += 4) {
+      vst1q_f32(out + i, vfmaq_f32(vld1q_f32(out + i), vld1q_f32(hc + i), vwc));
+    }
+    for (; i < B; ++i) out[i] += hc[i] * sc;
+  }
+#else
+  for (; c + 3 < H; c += 4) {
+    const float s0 = w_k[c] * inv_sqrt_H;
+    const float s1 = w_k[c + 1] * inv_sqrt_H;
+    const float s2 = w_k[c + 2] * inv_sqrt_H;
+    const float s3 = w_k[c + 3] * inv_sqrt_H;
+    const float* __restrict__ h0 = h_data + static_cast<size_t>(c) * static_cast<size_t>(h_ld);
+    const float* __restrict__ h1 = h0 + h_ld;
+    const float* __restrict__ h2 = h1 + h_ld;
+    const float* __restrict__ h3 = h2 + h_ld;
+    for (int i = 0; i < B; ++i) {
+      out[i] += h0[i] * s0 + h1[i] * s1 + h2[i] * s2 + h3[i] * s3;
+    }
+  }
+  for (; c < H; ++c) {
+    const float sc = w_k[c] * inv_sqrt_H;
+    const float* __restrict__ hc = h_data + static_cast<size_t>(c) * static_cast<size_t>(h_ld);
+    for (int i = 0; i < B; ++i) out[i] += hc[i] * sc;
+  }
+#endif
+}
+
+// Register-fused Periodic forward for a single feature u:
+// CS_buf is ColMajor (B x 2*k_freq, ld = B), W_u is ColMajor (2*k_freq x d_proj),
+// writes SiLU(CS @ W_u + bias) into out_base (d_proj cols, ld = out_ld) and optionally sigmoid into sig_base (ld = sig_ld).
+static inline void periodic_feature_fwd(const float* __restrict__ xp, int B, int k_freq, int d_proj,
+                                        const float* __restrict__ om_row, int om_stride,
+                                        const float* __restrict__ W_u,
+                                        const float* __restrict__ bias_row, int bias_stride,
+                                        float* __restrict__ th_buf, float* __restrict__ CS_buf,
+                                        float* __restrict__ per_pre_buf,
+                                        float* __restrict__ out_base, int out_ld,
+                                        float* __restrict__ sig_base = nullptr, int sig_ld = 0) noexcept {
+  constexpr float kTwoPi = static_cast<float>(2.0 * math::kPi);
+  for (int f = 0; f < k_freq; ++f) {
+    const float w = kTwoPi * om_row[static_cast<size_t>(f) * static_cast<size_t>(om_stride)];
+    float* __restrict__ th_f = th_buf + static_cast<size_t>(f) * static_cast<size_t>(B);
+    for (int bi = 0; bi < B; ++bi) th_f[bi] = w * xp[bi];
+  }
+  const int n_th = B * k_freq;
+  math::vsincos_f32(n_th, th_buf, CS_buf + static_cast<size_t>(n_th), CS_buf);
+
+  const int two_kf = 2 * k_freq;
+  auto apply_silu_col = [&](float* __restrict__ dst, float* __restrict__ sig_dst) noexcept {
+    int bi = 0;
+#if defined(__aarch64__)
+    for (; bi + 3 < B; bi += 4) {
+      float32x4_t zv = vld1q_f32(dst + bi);
+      float32x4_t sv = vfast_sigmoid_clamped20_f32(zv);
+      if (sig_dst) vst1q_f32(sig_dst + bi, sv);
+      vst1q_f32(dst + bi, vmulq_f32(zv, sv));
+    }
+#endif
+    for (; bi < B; ++bi) {
+      float z = dst[bi];
+      float sig = fast_sigmoid_clamped20(z);
+      if (sig_dst) sig_dst[bi] = sig;
+      dst[bi] = z * sig;
+    }
+  };
+
+  if (d_proj == 4) {
+    float* __restrict__ o0 = out_base;
+    float* __restrict__ o1 = out_base + static_cast<size_t>(out_ld);
+    float* __restrict__ o2 = out_base + static_cast<size_t>(2) * static_cast<size_t>(out_ld);
+    float* __restrict__ o3 = out_base + static_cast<size_t>(3) * static_cast<size_t>(out_ld);
+    const float b0 = bias_row[0];
+    const float b1 = bias_row[static_cast<size_t>(bias_stride)];
+    const float b2 = bias_row[static_cast<size_t>(2) * static_cast<size_t>(bias_stride)];
+    const float b3 = bias_row[static_cast<size_t>(3) * static_cast<size_t>(bias_stride)];
+    for (int bi = 0; bi < B; ++bi) { o0[bi] = b0; o1[bi] = b1; o2[bi] = b2; o3[bi] = b3; }
+    const float* __restrict__ w0_col = W_u;
+    const float* __restrict__ w1_col = W_u + two_kf;
+    const float* __restrict__ w2_col = W_u + 2 * two_kf;
+    const float* __restrict__ w3_col = W_u + 3 * two_kf;
+    for (int r = 0; r < two_kf; ++r) {
+      const float w0 = w0_col[r], w1 = w1_col[r], w2 = w2_col[r], w3 = w3_col[r];
+      const float* __restrict__ cs_col = CS_buf + static_cast<size_t>(r) * static_cast<size_t>(B);
+      int bi = 0;
+#if defined(__aarch64__)
+      const float32x4_t vw0 = vdupq_n_f32(w0), vw1 = vdupq_n_f32(w1);
+      const float32x4_t vw2 = vdupq_n_f32(w2), vw3 = vdupq_n_f32(w3);
+      for (; bi + 3 < B; bi += 4) {
+        float32x4_t z = vld1q_f32(cs_col + bi);
+        vst1q_f32(o0 + bi, vfmaq_f32(vld1q_f32(o0 + bi), z, vw0));
+        vst1q_f32(o1 + bi, vfmaq_f32(vld1q_f32(o1 + bi), z, vw1));
+        vst1q_f32(o2 + bi, vfmaq_f32(vld1q_f32(o2 + bi), z, vw2));
+        vst1q_f32(o3 + bi, vfmaq_f32(vld1q_f32(o3 + bi), z, vw3));
+      }
+#endif
+      for (; bi < B; ++bi) {
+        const float z = cs_col[bi];
+        o0[bi] += w0 * z; o1[bi] += w1 * z; o2[bi] += w2 * z; o3[bi] += w3 * z;
+      }
+    }
+    apply_silu_col(o0, sig_base ? sig_base : nullptr);
+    apply_silu_col(o1, sig_base ? (sig_base + static_cast<size_t>(sig_ld)) : nullptr);
+    apply_silu_col(o2, sig_base ? (sig_base + static_cast<size_t>(2) * static_cast<size_t>(sig_ld)) : nullptr);
+    apply_silu_col(o3, sig_base ? (sig_base + static_cast<size_t>(3) * static_cast<size_t>(sig_ld)) : nullptr);
+  } else if (d_proj == 2) {
+    float* __restrict__ o0 = out_base;
+    float* __restrict__ o1 = out_base + static_cast<size_t>(out_ld);
+    const float b0 = bias_row[0];
+    const float b1 = bias_row[static_cast<size_t>(bias_stride)];
+    for (int bi = 0; bi < B; ++bi) { o0[bi] = b0; o1[bi] = b1; }
+    const float* __restrict__ w0_col = W_u;
+    const float* __restrict__ w1_col = W_u + two_kf;
+    for (int r = 0; r < two_kf; ++r) {
+      const float w0 = w0_col[r], w1 = w1_col[r];
+      const float* __restrict__ cs_col = CS_buf + static_cast<size_t>(r) * static_cast<size_t>(B);
+      int bi = 0;
+#if defined(__aarch64__)
+      const float32x4_t vw0 = vdupq_n_f32(w0), vw1 = vdupq_n_f32(w1);
+      for (; bi + 3 < B; bi += 4) {
+        float32x4_t z = vld1q_f32(cs_col + bi);
+        vst1q_f32(o0 + bi, vfmaq_f32(vld1q_f32(o0 + bi), z, vw0));
+        vst1q_f32(o1 + bi, vfmaq_f32(vld1q_f32(o1 + bi), z, vw1));
+      }
+#endif
+      for (; bi < B; ++bi) {
+        const float z = cs_col[bi];
+        o0[bi] += w0 * z; o1[bi] += w1 * z;
+      }
+    }
+    apply_silu_col(o0, sig_base ? sig_base : nullptr);
+    apply_silu_col(o1, sig_base ? (sig_base + static_cast<size_t>(sig_ld)) : nullptr);
+  } else {
+    math::gemm_f32_raw(false, false, B, d_proj, two_kf,
+                       CS_buf, B, W_u, two_kf,
+                       per_pre_buf, B, 1.0f, 0.0f);
+    for (int c = 0; c < d_proj; ++c) {
+      const float bv = bias_row[static_cast<size_t>(c) * static_cast<size_t>(bias_stride)];
+      const float* __restrict__ pre_c = per_pre_buf + static_cast<size_t>(c) * static_cast<size_t>(B);
+      float* __restrict__ out_c = out_base + static_cast<size_t>(c) * static_cast<size_t>(out_ld);
+      float* __restrict__ sig_c = sig_base ? (sig_base + static_cast<size_t>(c) * static_cast<size_t>(sig_ld)) : nullptr;
+      for (int bi = 0; bi < B; ++bi) out_c[bi] = pre_c[bi] + bv;
+      apply_silu_col(out_c, sig_c);
+    }
+  }
+}
+
+// L1-tiled fused inference activation + RMSNorm + R-adapter (in-place H1/H2 write + out_norm_r write)
+// When prev_skip != nullptr: adds 0.5f * prev_skip to silu(A + B) and writes H_cur to dst_h.
+// When prev_skip == nullptr: writes silu(A + B) in-place into dst_h (which may alias A_in).
+static inline void eval_fused_silu_skip_rmsnorm_r(
+    const float* __restrict__ a_in, int a_ld,
+    const float* __restrict__ prev_skip, int prev_ld,
+    const float* __restrict__ bias_k,
+    const float* __restrict__ r_k,
+    float* __restrict__ dst_h, int h_ld,
+    float* __restrict__ dst_nr, int nr_ld,
+    int B, int H, float inv_H_f) noexcept {
+  constexpr int kTile = 64;
+  alignas(64) float ms[kTile];
+  alignas(64) float inv_r[kTile];
+  for (int b0 = 0; b0 < B; b0 += kTile) {
+    const int bt = std::min(kTile, B - b0);
+    std::memset(ms, 0, static_cast<size_t>(bt) * sizeof(float));
+    if (prev_skip == nullptr) {
+      for (int c = 0; c < H; ++c) {
+        const float bk = bias_k[c];
+        const float* __restrict__ ac = a_in + static_cast<size_t>(c) * static_cast<size_t>(a_ld) + b0;
+        float* __restrict__ hc = dst_h + static_cast<size_t>(c) * static_cast<size_t>(h_ld) + b0;
+        int t = 0;
+#if defined(__aarch64__)
+        const float32x4_t vbk = vdupq_n_f32(bk);
+        for (; t + 3 < bt; t += 4) {
+          float32x4_t zv = vaddq_f32(vld1q_f32(ac + t), vbk);
+          float32x4_t hv = vmulq_f32(zv, vfast_sigmoid_clamped20_f32(zv));
+          vst1q_f32(hc + t, hv);
+          vst1q_f32(ms + t, vfmaq_f32(vld1q_f32(ms + t), hv, hv));
+        }
+#endif
+        for (; t < bt; ++t) {
+          float z = ac[t] + bk;
+          float h = z * fast_sigmoid_clamped20(z);
+          hc[t] = h;
+          ms[t] += h * h;
+        }
+      }
+    } else {
+      for (int c = 0; c < H; ++c) {
+        const float bk = bias_k[c];
+        const float* __restrict__ ac = a_in + static_cast<size_t>(c) * static_cast<size_t>(a_ld) + b0;
+        const float* __restrict__ pc = prev_skip + static_cast<size_t>(c) * static_cast<size_t>(prev_ld) + b0;
+        float* __restrict__ hc = dst_h + static_cast<size_t>(c) * static_cast<size_t>(h_ld) + b0;
+        int t = 0;
+#if defined(__aarch64__)
+        const float32x4_t vbk = vdupq_n_f32(bk);
+        const float32x4_t vhalf = vdupq_n_f32(0.5f);
+        for (; t + 3 < bt; t += 4) {
+          float32x4_t zv = vaddq_f32(vld1q_f32(ac + t), vbk);
+          float32x4_t sv = vmulq_f32(zv, vfast_sigmoid_clamped20_f32(zv));
+          float32x4_t hv = vfmaq_f32(sv, vld1q_f32(pc + t), vhalf);
+          vst1q_f32(hc + t, hv);
+          vst1q_f32(ms + t, vfmaq_f32(vld1q_f32(ms + t), hv, hv));
+        }
+#endif
+        for (; t < bt; ++t) {
+          float z = ac[t] + bk;
+          float h = z * fast_sigmoid_clamped20(z) + 0.5f * pc[t];
+          hc[t] = h;
+          ms[t] += h * h;
+        }
+      }
+    }
+    for (int t = 0; t < bt; ++t) {
+      inv_r[t] = 1.0f / std::sqrt(ms[t] * inv_H_f + 1e-5f);
+    }
+    for (int c = 0; c < H; ++c) {
+      const float rv = r_k[c];
+      const float* __restrict__ hc = dst_h + static_cast<size_t>(c) * static_cast<size_t>(h_ld) + b0;
+      float* __restrict__ nc = dst_nr + static_cast<size_t>(c) * static_cast<size_t>(nr_ld) + b0;
+      int t = 0;
+#if defined(__aarch64__)
+      const float32x4_t vrv = vdupq_n_f32(rv);
+      for (; t + 3 < bt; t += 4) {
+        float32x4_t hv = vld1q_f32(hc + t);
+        float32x4_t ir = vld1q_f32(inv_r + t);
+        vst1q_f32(nc + t, vmulq_f32(vmulq_f32(hv, ir), vrv));
+      }
+#endif
+      for (; t < bt; ++t) {
+        nc[t] = hc[t] * inv_r[t] * rv;
+      }
+    }
+  }
+}
+
+// Fused last-layer inference: dst = silu(A + B) * (1 + Gamma) + Beta + 0.5 * prev_skip (or without FiLM)
+static inline void eval_fused_last_silu_film_skip(
+    float* __restrict__ a_inout, int a_ld,
+    const float* __restrict__ prev_skip, int prev_ld,
+    const float* __restrict__ bias_k,
+    const float* __restrict__ gamma_b, int g_ld,
+    const float* __restrict__ beta_b, int b_ld,
+    int B, int H) noexcept {
+  if (gamma_b != nullptr) {
+    for (int c = 0; c < H; ++c) {
+      const float bk = bias_k[c];
+      float* __restrict__ ac = a_inout + static_cast<size_t>(c) * static_cast<size_t>(a_ld);
+      const float* __restrict__ pc = prev_skip + static_cast<size_t>(c) * static_cast<size_t>(prev_ld);
+      const float* __restrict__ gc = gamma_b + static_cast<size_t>(c) * static_cast<size_t>(g_ld);
+      const float* __restrict__ bc = beta_b + static_cast<size_t>(c) * static_cast<size_t>(b_ld);
+      int i = 0;
+#if defined(__aarch64__)
+      const float32x4_t vbk = vdupq_n_f32(bk);
+      const float32x4_t vone = vdupq_n_f32(1.0f);
+      const float32x4_t vhalf = vdupq_n_f32(0.5f);
+      for (; i + 3 < B; i += 4) {
+        float32x4_t zv = vaddq_f32(vld1q_f32(ac + i), vbk);
+        float32x4_t sv = vmulq_f32(zv, vfast_sigmoid_clamped20_f32(zv));
+        float32x4_t hv = vfmaq_f32(vld1q_f32(bc + i), sv, vaddq_f32(vone, vld1q_f32(gc + i)));
+        hv = vfmaq_f32(hv, vld1q_f32(pc + i), vhalf);
+        vst1q_f32(ac + i, hv);
+      }
+#endif
+      for (; i < B; ++i) {
+        float z = ac[i] + bk;
+        float s = z * fast_sigmoid_clamped20(z);
+        ac[i] = s * (1.0f + gc[i]) + bc[i] + 0.5f * pc[i];
+      }
+    }
+  } else {
+    for (int c = 0; c < H; ++c) {
+      const float bk = bias_k[c];
+      float* __restrict__ ac = a_inout + static_cast<size_t>(c) * static_cast<size_t>(a_ld);
+      const float* __restrict__ pc = prev_skip + static_cast<size_t>(c) * static_cast<size_t>(prev_ld);
+      int i = 0;
+#if defined(__aarch64__)
+      const float32x4_t vbk = vdupq_n_f32(bk);
+      const float32x4_t vhalf = vdupq_n_f32(0.5f);
+      for (; i + 3 < B; i += 4) {
+        float32x4_t zv = vaddq_f32(vld1q_f32(ac + i), vbk);
+        float32x4_t sv = vmulq_f32(zv, vfast_sigmoid_clamped20_f32(zv));
+        vst1q_f32(ac + i, vfmaq_f32(sv, vld1q_f32(pc + i), vhalf));
+      }
+#endif
+      for (; i < B; ++i) {
+        float z = ac[i] + bk;
+        ac[i] = z * fast_sigmoid_clamped20(z) + 0.5f * pc[i];
+      }
+    }
+  }
+}
+
+// Compact reusable per-thread inference workspace (<= 3.5 MB/thread vs 96-128 MB/thread before!)
+struct EvalThreadScratch {
+  std::vector<float> tmp_xst_rm;
+  std::vector<float> tmp_ctx_rm;
+  std::vector<float> tmp_per_rm;
+  std::vector<float> X_in;        // chunk_ld x d_in (ColMajor)
+  std::vector<float> X_per_c;     // chunk x n_per
+  std::vector<float> th_buf;      // chunk * k_freq
+  std::vector<float> CS_buf;      // chunk * 2 * k_freq
+  std::vector<float> per_pre_c;   // chunk * d_proj
+  std::vector<float> Ctx_out;     // chunk * 2 * H (when use_film)
+  std::vector<float> Gamma_c;     // chunk * H (when use_film)
+  std::vector<float> buf0;        // chunk_ld * H
+  std::vector<float> buf1;        // chunk_ld * H
+  std::vector<float> buf2;        // chunk_ld * H
+  std::vector<float> eta_k;       // K * chunk * out_dim
+  std::vector<double> h_sum;      // chunk * H (only if out_h_raw || q_nn_use > 0)
+  std::vector<double> z_chunk;    // chunk * q_nn_use
+
+  void ensure(int chunk, int chunk_ld, int K, int H, int d_in, int n_per, int k_freq, int d_proj,
+              int out_dim, bool use_film, bool need_h, int q_nn_use) {
+    auto grow_f = [](std::vector<float>& v, size_t need) {
+      if (v.size() < need) v.resize(need);
+    };
+    auto grow_d = [](std::vector<double>& v, size_t need) {
+      if (v.size() < need) v.resize(need);
+    };
+    grow_f(X_in, static_cast<size_t>(chunk_ld) * static_cast<size_t>(std::max(1, d_in)));
+    if (n_per > 0) {
+      grow_f(X_per_c, static_cast<size_t>(chunk) * static_cast<size_t>(n_per));
+      grow_f(th_buf, static_cast<size_t>(chunk) * static_cast<size_t>(std::max(1, k_freq)));
+      grow_f(CS_buf, static_cast<size_t>(chunk) * static_cast<size_t>(2 * std::max(1, k_freq)));
+      grow_f(per_pre_c, static_cast<size_t>(chunk) * static_cast<size_t>(std::max(1, d_proj)));
+    }
+    if (use_film) {
+      grow_f(Ctx_out, static_cast<size_t>(chunk) * static_cast<size_t>(2 * H));
+      grow_f(Gamma_c, static_cast<size_t>(chunk) * static_cast<size_t>(H));
+    }
+    const size_t bh = static_cast<size_t>(chunk_ld) * static_cast<size_t>(H);
+    grow_f(buf0, bh);
+    grow_f(buf1, bh);
+    grow_f(buf2, bh);
+    grow_f(eta_k, static_cast<size_t>(K) * static_cast<size_t>(chunk) * static_cast<size_t>(out_dim));
+    if (need_h) {
+      grow_d(h_sum, static_cast<size_t>(chunk) * static_cast<size_t>(H));
+    }
+    if (q_nn_use > 0) {
+      grow_d(z_chunk, static_cast<size_t>(chunk) * static_cast<size_t>(q_nn_use));
+    }
+  }
+};
+
+// Deterministic 24-bit lowbias32 dropout on a single column, optionally packing 1-bit keep mask
+static inline void apply_col_drop_lowbias32(float* __restrict__ col, int B,
+                                            const int* __restrict__ row_ids,
+                                            uint32_t drop_thresh24, float inv_keep,
+                                            uint64_t batch_salt, uint32_t layer_tag, uint32_t col_id,
+                                            uint8_t* __restrict__ mask_out) noexcept {
+  if (drop_thresh24 == 0u) return;
+  const uint32_t base_col = lowbias32_base(batch_salt, layer_tag) ^ (col_id * 0xc2b2ae35u);
+  int i = 0;
+#if defined(__aarch64__)
+  const uint32x4_t vbase = vdupq_n_u32(base_col);
+  const uint32x4_t vrowm = vdupq_n_u32(0x9e3779b1u);
+  const uint32x4_t vth24 = vdupq_n_u32(drop_thresh24);
+  const float32x4_t vinv = vdupq_n_f32(inv_keep);
+  const uint32x4_t kBit03 = {1u, 2u, 4u, 8u};
+  const uint32x4_t kBit47 = {16u, 32u, 64u, 128u};
+  for (; i + 7 < B; i += 8) {
+    uint32x4_t r0 = vmulq_u32(vreinterpretq_u32_s32(vld1q_s32(row_ids + i)), vrowm);
+    uint32x4_t r1 = vmulq_u32(vreinterpretq_u32_s32(vld1q_s32(row_ids + i + 4)), vrowm);
+    uint32x4_t m0 = vlowbias32_keep_mask(r0, vbase, vth24);
+    uint32x4_t m1 = vlowbias32_keep_mask(r1, vbase, vth24);
+    float32x4_t v0 = vmulq_f32(vld1q_f32(col + i), vinv);
+    float32x4_t v1 = vmulq_f32(vld1q_f32(col + i + 4), vinv);
+    vst1q_f32(col + i, vreinterpretq_f32_u32(vandq_u32(m0, vreinterpretq_u32_f32(v0))));
+    vst1q_f32(col + i + 4, vreinterpretq_f32_u32(vandq_u32(m1, vreinterpretq_u32_f32(v1))));
+    if (mask_out) {
+      mask_out[i >> 3] = static_cast<uint8_t>(
+          vaddvq_u32(vorrq_u32(vandq_u32(m0, kBit03), vandq_u32(m1, kBit47))));
+    }
+  }
+#else
+  for (; i + 7 < B; i += 8) {
+    uint8_t mb = 0;
+    for (int u = 0; u < 8; ++u) {
+      const uint32_t rs = static_cast<uint32_t>(row_ids[i + u]) * 0x9e3779b1u;
+      const bool keep = lowbias32_keep(rs, base_col, drop_thresh24);
+      col[i + u] = keep ? (col[i + u] * inv_keep) : 0.0f;
+      if (keep) mb |= static_cast<uint8_t>(1u << u);
+    }
+    if (mask_out) mask_out[i >> 3] = mb;
+  }
+#endif
+  if (i < B) {
+    uint8_t mb = 0;
+    const int mb_idx = i >> 3;
+    for (int bit = 0; i < B; ++i, ++bit) {
+      const uint32_t rs = static_cast<uint32_t>(row_ids[i]) * 0x9e3779b1u;
+      const bool keep = lowbias32_keep(rs, base_col, drop_thresh24);
+      col[i] = keep ? (col[i] * inv_keep) : 0.0f;
+      if (keep) mb |= static_cast<uint8_t>(1u << bit);
+    }
+    if (mask_out) mask_out[mb_idx] = mb;
+  }
+}
+
+// L1-tiled training forward: Bias + SiLU + optional Skip(0.5*prev) + RMSNorm + Drop(1-bit mask) + R-adapter
+static inline void train_fused_silu_skip_rmsnorm_drop_r_fwd(
+    const float* __restrict__ a_in, int a_ld,
+    const float* __restrict__ prev_skip, int prev_ld,
+    const float* __restrict__ bias_k,
+    const float* __restrict__ r_k,
+    float* __restrict__ dst_h, int h_ld,
+    float* __restrict__ dst_sig, int sig_ld,
+    float* __restrict__ dst_h_drop, int hd_ld,
+    float* __restrict__ dst_rms_inv,
+    uint8_t* __restrict__ dst_mask, int mask_col_bytes,
+    int B, int H, float inv_H_f,
+    const int* __restrict__ row_ids,
+    uint32_t drop_thresh24, float inv_keep,
+    uint64_t batch_salt, uint32_t layer_tag, uint32_t k_id) noexcept {
+  constexpr int kTile = 64;
+  alignas(64) float ms[kTile];
+  alignas(64) float inv_r[kTile];
+  alignas(64) uint32_t rs[kTile];
+  const uint32_t base_l = (drop_thresh24 > 0u) ? lowbias32_base(batch_salt, layer_tag) : 0u;
+  for (int b0 = 0; b0 < B; b0 += kTile) {
+    const int bt = std::min(kTile, B - b0);
+    std::memset(ms, 0, static_cast<size_t>(bt) * sizeof(float));
+    if (prev_skip == nullptr) {
+      for (int c = 0; c < H; ++c) {
+        const float bk = bias_k[c];
+        const float* __restrict__ ac = a_in + static_cast<size_t>(c) * static_cast<size_t>(a_ld) + b0;
+        float* __restrict__ hc = dst_h + static_cast<size_t>(c) * static_cast<size_t>(h_ld) + b0;
+        float* __restrict__ sc = dst_sig + static_cast<size_t>(c) * static_cast<size_t>(sig_ld) + b0;
+        int t = 0;
+#if defined(__aarch64__)
+        const float32x4_t vbk = vdupq_n_f32(bk);
+        for (; t + 3 < bt; t += 4) {
+          float32x4_t zv = vaddq_f32(vld1q_f32(ac + t), vbk);
+          float32x4_t sg = vfast_sigmoid_clamped20_f32(zv);
+          float32x4_t hv = vmulq_f32(zv, sg);
+          vst1q_f32(sc + t, sg);
+          vst1q_f32(hc + t, hv);
+          vst1q_f32(ms + t, vfmaq_f32(vld1q_f32(ms + t), hv, hv));
+        }
+#endif
+        for (; t < bt; ++t) {
+          float z = ac[t] + bk;
+          float sg = fast_sigmoid_clamped20(z);
+          float h = z * sg;
+          sc[t] = sg;
+          hc[t] = h;
+          ms[t] += h * h;
+        }
+      }
+    } else {
+      for (int c = 0; c < H; ++c) {
+        const float bk = bias_k[c];
+        const float* __restrict__ ac = a_in + static_cast<size_t>(c) * static_cast<size_t>(a_ld) + b0;
+        const float* __restrict__ pc = prev_skip + static_cast<size_t>(c) * static_cast<size_t>(prev_ld) + b0;
+        float* __restrict__ hc = dst_h + static_cast<size_t>(c) * static_cast<size_t>(h_ld) + b0;
+        float* __restrict__ sc = dst_sig + static_cast<size_t>(c) * static_cast<size_t>(sig_ld) + b0;
+        int t = 0;
+#if defined(__aarch64__)
+        const float32x4_t vbk = vdupq_n_f32(bk);
+        const float32x4_t vhalf = vdupq_n_f32(0.5f);
+        for (; t + 3 < bt; t += 4) {
+          float32x4_t zv = vaddq_f32(vld1q_f32(ac + t), vbk);
+          float32x4_t sg = vfast_sigmoid_clamped20_f32(zv);
+          float32x4_t hv = vfmaq_f32(vmulq_f32(zv, sg), vld1q_f32(pc + t), vhalf);
+          vst1q_f32(sc + t, sg);
+          vst1q_f32(hc + t, hv);
+          vst1q_f32(ms + t, vfmaq_f32(vld1q_f32(ms + t), hv, hv));
+        }
+#endif
+        for (; t < bt; ++t) {
+          float z = ac[t] + bk;
+          float sg = fast_sigmoid_clamped20(z);
+          float h = z * sg + 0.5f * pc[t];
+          sc[t] = sg;
+          hc[t] = h;
+          ms[t] += h * h;
+        }
+      }
+    }
+
+    for (int t = 0; t < bt; ++t) {
+      float ir = 1.0f / std::sqrt(ms[t] * inv_H_f + 1e-5f);
+      inv_r[t] = ir;
+      dst_rms_inv[b0 + t] = ir;
+    }
+
+    if (drop_thresh24 == 0u) {
+      for (int c = 0; c < H; ++c) {
+        const float rv = r_k[c];
+        const float* __restrict__ hc = dst_h + static_cast<size_t>(c) * static_cast<size_t>(h_ld) + b0;
+        float* __restrict__ hdc = dst_h_drop + static_cast<size_t>(c) * static_cast<size_t>(hd_ld) + b0;
+        int t = 0;
+#if defined(__aarch64__)
+        const float32x4_t vrv = vdupq_n_f32(rv);
+        for (; t + 3 < bt; t += 4) {
+          vst1q_f32(hdc + t, vmulq_f32(vmulq_f32(vld1q_f32(hc + t), vld1q_f32(inv_r + t)), vrv));
+        }
+#endif
+        for (; t < bt; ++t) hdc[t] = hc[t] * inv_r[t] * rv;
+      }
+    } else {
+      for (int t = 0; t < bt; ++t) {
+        rs[t] = base_l ^ (static_cast<uint32_t>(row_ids[b0 + t]) * 0x9e3779b1u);
+      }
+      const int byte_off = b0 >> 3;
+      const uint32_t k_base = k_id * 1024u;
+#if defined(__aarch64__)
+      const uint32x4_t vth24 = vdupq_n_u32(drop_thresh24);
+      const uint32x4_t kBit03 = {1u, 2u, 4u, 8u};
+      const uint32x4_t kBit47 = {16u, 32u, 64u, 128u};
+      for (int c = 0; c < H; ++c) {
+        const float sc_r = r_k[c] * inv_keep;
+        const float32x4_t vsc = vdupq_n_f32(sc_r);
+        const uint32_t coord_mix = (k_base + static_cast<uint32_t>(c)) * 0xc2b2ae35u;
+        const uint32x4_t vcm = vdupq_n_u32(coord_mix);
+        const float* __restrict__ hc = dst_h + static_cast<size_t>(c) * static_cast<size_t>(h_ld) + b0;
+        float* __restrict__ hdc = dst_h_drop + static_cast<size_t>(c) * static_cast<size_t>(hd_ld) + b0;
+        uint8_t* __restrict__ mcol = dst_mask + static_cast<size_t>(c) * static_cast<size_t>(mask_col_bytes) + byte_off;
+        int t = 0;
+        for (; t + 7 < bt; t += 8) {
+          uint32x4_t m0 = vlowbias32_keep_mask(vld1q_u32(rs + t), vcm, vth24);
+          uint32x4_t m1 = vlowbias32_keep_mask(vld1q_u32(rs + t + 4), vcm, vth24);
+          float32x4_t v0 = vmulq_f32(vmulq_f32(vld1q_f32(hc + t), vld1q_f32(inv_r + t)), vsc);
+          float32x4_t v1 = vmulq_f32(vmulq_f32(vld1q_f32(hc + t + 4), vld1q_f32(inv_r + t + 4)), vsc);
+          vst1q_f32(hdc + t, vreinterpretq_f32_u32(vandq_u32(m0, vreinterpretq_u32_f32(v0))));
+          vst1q_f32(hdc + t + 4, vreinterpretq_f32_u32(vandq_u32(m1, vreinterpretq_u32_f32(v1))));
+          mcol[t >> 3] = static_cast<uint8_t>(
+              vaddvq_u32(vorrq_u32(vandq_u32(m0, kBit03), vandq_u32(m1, kBit47))));
+        }
+        if (t < bt) {
+          uint8_t mb = 0;
+          const int mb_idx = t >> 3;
+          for (int bit = 0; t < bt; ++t, ++bit) {
+            bool keep = lowbias32_keep(rs[t], coord_mix, drop_thresh24);
+            hdc[t] = keep ? (hc[t] * inv_r[t] * sc_r) : 0.0f;
+            if (keep) mb |= static_cast<uint8_t>(1u << bit);
+          }
+          mcol[mb_idx] = mb;
+        }
+      }
+#else
+      for (int c = 0; c < H; ++c) {
+        const float sc_r = r_k[c] * inv_keep;
+        const uint32_t coord_mix = (k_base + static_cast<uint32_t>(c)) * 0xc2b2ae35u;
+        const float* __restrict__ hc = dst_h + static_cast<size_t>(c) * static_cast<size_t>(h_ld) + b0;
+        float* __restrict__ hdc = dst_h_drop + static_cast<size_t>(c) * static_cast<size_t>(hd_ld) + b0;
+        uint8_t* __restrict__ mcol = dst_mask + static_cast<size_t>(c) * static_cast<size_t>(mask_col_bytes) + byte_off;
+        int t = 0;
+        for (; t + 7 < bt; t += 8) {
+          uint8_t mb = 0;
+          for (int u = 0; u < 8; ++u) {
+            bool keep = lowbias32_keep(rs[t + u], coord_mix, drop_thresh24);
+            hdc[t + u] = keep ? (hc[t + u] * inv_r[t + u] * sc_r) : 0.0f;
+            if (keep) mb |= static_cast<uint8_t>(1u << u);
+          }
+          mcol[t >> 3] = mb;
+        }
+        if (t < bt) {
+          uint8_t mb = 0;
+          const int mb_idx = t >> 3;
+          for (int bit = 0; t < bt; ++t, ++bit) {
+            bool keep = lowbias32_keep(rs[t], coord_mix, drop_thresh24);
+            hdc[t] = keep ? (hc[t] * inv_r[t] * sc_r) : 0.0f;
+            if (keep) mb |= static_cast<uint8_t>(1u << bit);
+          }
+          mcol[mb_idx] = mb;
+        }
+      }
+#endif
+    }
+  }
+}
+
+// Last-layer training forward: Bias + SiLU + optional FiLM + Skip(0.5*prev) + Drop(1-bit mask)
+static inline void train_fused_last_silu_film_skip_drop_fwd(
+    const float* __restrict__ a_in, int a_ld,
+    const float* __restrict__ prev_skip, int prev_ld,
+    const float* __restrict__ bias_k,
+    const float* __restrict__ gamma_b, int g_ld,
+    const float* __restrict__ beta_b, int b_ld,
+    float* __restrict__ dst_sig, int sig_ld,
+    float* __restrict__ dst_s, int s_ld,
+    float* __restrict__ dst_h_drop, int hd_ld,
+    uint8_t* __restrict__ dst_mask, int mask_col_bytes,
+    int B, int H,
+    const int* __restrict__ row_ids,
+    uint32_t drop_thresh24, float inv_keep,
+    uint64_t batch_salt, uint32_t layer_tag, uint32_t k_id) noexcept {
+  const bool has_film = (gamma_b != nullptr);
+  if (drop_thresh24 == 0u) {
+    for (int c = 0; c < H; ++c) {
+      const float bk = bias_k[c];
+      const float* __restrict__ ac = a_in + static_cast<size_t>(c) * static_cast<size_t>(a_ld);
+      const float* __restrict__ pc = prev_skip + static_cast<size_t>(c) * static_cast<size_t>(prev_ld);
+      float* __restrict__ sgc = dst_sig + static_cast<size_t>(c) * static_cast<size_t>(sig_ld);
+      float* __restrict__ sc = dst_s + static_cast<size_t>(c) * static_cast<size_t>(s_ld);
+      float* __restrict__ hdc = dst_h_drop + static_cast<size_t>(c) * static_cast<size_t>(hd_ld);
+      const float* __restrict__ gc = has_film ? (gamma_b + static_cast<size_t>(c) * static_cast<size_t>(g_ld)) : nullptr;
+      const float* __restrict__ bc = has_film ? (beta_b + static_cast<size_t>(c) * static_cast<size_t>(b_ld)) : nullptr;
+      int i = 0;
+#if defined(__aarch64__)
+      const float32x4_t vbk = vdupq_n_f32(bk);
+      const float32x4_t vhalf = vdupq_n_f32(0.5f);
+      if (has_film) {
+        const float32x4_t vone = vdupq_n_f32(1.0f);
+        for (; i + 3 < B; i += 4) {
+          float32x4_t zv = vaddq_f32(vld1q_f32(ac + i), vbk);
+          float32x4_t sg = vfast_sigmoid_clamped20_f32(zv);
+          float32x4_t sv = vmulq_f32(zv, sg);
+          vst1q_f32(sgc + i, sg);
+          vst1q_f32(sc + i, sv);
+          float32x4_t hv = vfmaq_f32(vld1q_f32(bc + i), sv, vaddq_f32(vone, vld1q_f32(gc + i)));
+          vst1q_f32(hdc + i, vfmaq_f32(hv, vld1q_f32(pc + i), vhalf));
+        }
+      } else {
+        for (; i + 3 < B; i += 4) {
+          float32x4_t zv = vaddq_f32(vld1q_f32(ac + i), vbk);
+          float32x4_t sg = vfast_sigmoid_clamped20_f32(zv);
+          float32x4_t sv = vmulq_f32(zv, sg);
+          vst1q_f32(sgc + i, sg);
+          vst1q_f32(sc + i, sv);
+          vst1q_f32(hdc + i, vfmaq_f32(sv, vld1q_f32(pc + i), vhalf));
+        }
+      }
+#endif
+      for (; i < B; ++i) {
+        float z = ac[i] + bk;
+        float sg = fast_sigmoid_clamped20(z);
+        float sv = z * sg;
+        sgc[i] = sg;
+        sc[i] = sv;
+        hdc[i] = has_film ? (sv * (1.0f + gc[i]) + bc[i] + 0.5f * pc[i]) : (sv + 0.5f * pc[i]);
+      }
+    }
+    return;
+  }
+
+  constexpr int kTile = 64;
+  alignas(64) uint32_t rs[kTile];
+  const uint32_t base_l = lowbias32_base(batch_salt, layer_tag);
+  const uint32_t k_base = k_id * 1024u;
+  for (int b0 = 0; b0 < B; b0 += kTile) {
+    const int bt = std::min(kTile, B - b0);
+    const int byte_off = b0 >> 3;
+    for (int t = 0; t < bt; ++t) {
+      rs[t] = base_l ^ (static_cast<uint32_t>(row_ids[b0 + t]) * 0x9e3779b1u);
+    }
+#if defined(__aarch64__)
+    const uint32x4_t vth24 = vdupq_n_u32(drop_thresh24);
+    const float32x4_t vinv = vdupq_n_f32(inv_keep);
+    const float32x4_t vhalf = vdupq_n_f32(0.5f);
+    const float32x4_t vone = vdupq_n_f32(1.0f);
+    const uint32x4_t kBit03 = {1u, 2u, 4u, 8u};
+    const uint32x4_t kBit47 = {16u, 32u, 64u, 128u};
+    for (int c = 0; c < H; ++c) {
+      const float bk = bias_k[c];
+      const float32x4_t vbk = vdupq_n_f32(bk);
+      const uint32_t coord_mix = (k_base + static_cast<uint32_t>(c)) * 0xc2b2ae35u;
+      const uint32x4_t vcm = vdupq_n_u32(coord_mix);
+      const float* __restrict__ ac = a_in + static_cast<size_t>(c) * static_cast<size_t>(a_ld) + b0;
+      const float* __restrict__ pc = prev_skip + static_cast<size_t>(c) * static_cast<size_t>(prev_ld) + b0;
+      float* __restrict__ sgc = dst_sig + static_cast<size_t>(c) * static_cast<size_t>(sig_ld) + b0;
+      float* __restrict__ sc = dst_s + static_cast<size_t>(c) * static_cast<size_t>(s_ld) + b0;
+      float* __restrict__ hdc = dst_h_drop + static_cast<size_t>(c) * static_cast<size_t>(hd_ld) + b0;
+      uint8_t* __restrict__ mcol = dst_mask + static_cast<size_t>(c) * static_cast<size_t>(mask_col_bytes) + byte_off;
+      const float* __restrict__ gc = has_film ? (gamma_b + static_cast<size_t>(c) * static_cast<size_t>(g_ld) + b0) : nullptr;
+      const float* __restrict__ bc = has_film ? (beta_b + static_cast<size_t>(c) * static_cast<size_t>(b_ld) + b0) : nullptr;
+      int t = 0;
+      for (; t + 7 < bt; t += 8) {
+        uint32x4_t m0 = vlowbias32_keep_mask(vld1q_u32(rs + t), vcm, vth24);
+        uint32x4_t m1 = vlowbias32_keep_mask(vld1q_u32(rs + t + 4), vcm, vth24);
+        float32x4_t z0 = vaddq_f32(vld1q_f32(ac + t), vbk);
+        float32x4_t z1 = vaddq_f32(vld1q_f32(ac + t + 4), vbk);
+        float32x4_t sg0 = vfast_sigmoid_clamped20_f32(z0);
+        float32x4_t sg1 = vfast_sigmoid_clamped20_f32(z1);
+        float32x4_t sv0 = vmulq_f32(z0, sg0);
+        float32x4_t sv1 = vmulq_f32(z1, sg1);
+        vst1q_f32(sgc + t, sg0);
+        vst1q_f32(sgc + t + 4, sg1);
+        vst1q_f32(sc + t, sv0);
+        vst1q_f32(sc + t + 4, sv1);
+        float32x4_t h0, h1;
+        if (has_film) {
+          h0 = vfmaq_f32(vfmaq_f32(vld1q_f32(bc + t), sv0, vaddq_f32(vone, vld1q_f32(gc + t))),
+                         vld1q_f32(pc + t), vhalf);
+          h1 = vfmaq_f32(vfmaq_f32(vld1q_f32(bc + t + 4), sv1, vaddq_f32(vone, vld1q_f32(gc + t + 4))),
+                         vld1q_f32(pc + t + 4), vhalf);
+        } else {
+          h0 = vfmaq_f32(sv0, vld1q_f32(pc + t), vhalf);
+          h1 = vfmaq_f32(sv1, vld1q_f32(pc + t + 4), vhalf);
+        }
+        vst1q_f32(hdc + t, vreinterpretq_f32_u32(vandq_u32(m0, vreinterpretq_u32_f32(vmulq_f32(h0, vinv)))));
+        vst1q_f32(hdc + t + 4, vreinterpretq_f32_u32(vandq_u32(m1, vreinterpretq_u32_f32(vmulq_f32(h1, vinv)))));
+        mcol[t >> 3] = static_cast<uint8_t>(
+            vaddvq_u32(vorrq_u32(vandq_u32(m0, kBit03), vandq_u32(m1, kBit47))));
+      }
+      if (t < bt) {
+        uint8_t mb = 0;
+        const int mb_idx = t >> 3;
+        for (int bit = 0; t < bt; ++t, ++bit) {
+          bool keep = lowbias32_keep(rs[t], coord_mix, drop_thresh24);
+          float z = ac[t] + bk;
+          float sg = fast_sigmoid_clamped20(z);
+          float sv = z * sg;
+          sgc[t] = sg;
+          sc[t] = sv;
+          float hv = has_film ? (sv * (1.0f + gc[t]) + bc[t] + 0.5f * pc[t]) : (sv + 0.5f * pc[t]);
+          hdc[t] = keep ? (hv * inv_keep) : 0.0f;
+          if (keep) mb |= static_cast<uint8_t>(1u << bit);
+        }
+        mcol[mb_idx] = mb;
+      }
+    }
+#else
+    for (int c = 0; c < H; ++c) {
+      const float bk = bias_k[c];
+      const uint32_t coord_mix = (k_base + static_cast<uint32_t>(c)) * 0xc2b2ae35u;
+      const float* __restrict__ ac = a_in + static_cast<size_t>(c) * static_cast<size_t>(a_ld) + b0;
+      const float* __restrict__ pc = prev_skip + static_cast<size_t>(c) * static_cast<size_t>(prev_ld) + b0;
+      float* __restrict__ sgc = dst_sig + static_cast<size_t>(c) * static_cast<size_t>(sig_ld) + b0;
+      float* __restrict__ sc = dst_s + static_cast<size_t>(c) * static_cast<size_t>(s_ld) + b0;
+      float* __restrict__ hdc = dst_h_drop + static_cast<size_t>(c) * static_cast<size_t>(hd_ld) + b0;
+      uint8_t* __restrict__ mcol = dst_mask + static_cast<size_t>(c) * static_cast<size_t>(mask_col_bytes) + byte_off;
+      const float* __restrict__ gc = has_film ? (gamma_b + static_cast<size_t>(c) * static_cast<size_t>(g_ld) + b0) : nullptr;
+      const float* __restrict__ bc = has_film ? (beta_b + static_cast<size_t>(c) * static_cast<size_t>(b_ld) + b0) : nullptr;
+      int t = 0;
+      for (; t + 7 < bt; t += 8) {
+        uint8_t mb = 0;
+        for (int u = 0; u < 8; ++u) {
+          int idx = t + u;
+          bool keep = lowbias32_keep(rs[idx], coord_mix, drop_thresh24);
+          float z = ac[idx] + bk;
+          float sg = fast_sigmoid_clamped20(z);
+          float sv = z * sg;
+          sgc[idx] = sg;
+          sc[idx] = sv;
+          float hv = has_film ? (sv * (1.0f + gc[idx]) + bc[idx] + 0.5f * pc[idx]) : (sv + 0.5f * pc[idx]);
+          hdc[idx] = keep ? (hv * inv_keep) : 0.0f;
+          if (keep) mb |= static_cast<uint8_t>(1u << u);
+        }
+        mcol[t >> 3] = mb;
+      }
+      if (t < bt) {
+        uint8_t mb = 0;
+        const int mb_idx = t >> 3;
+        for (int bit = 0; t < bt; ++t, ++bit) {
+          bool keep = lowbias32_keep(rs[t], coord_mix, drop_thresh24);
+          float z = ac[t] + bk;
+          float sg = fast_sigmoid_clamped20(z);
+          float sv = z * sg;
+          sgc[t] = sg;
+          sc[t] = sv;
+          float hv = has_film ? (sv * (1.0f + gc[t]) + bc[t] + 0.5f * pc[t]) : (sv + 0.5f * pc[t]);
+          hdc[t] = keep ? (hv * inv_keep) : 0.0f;
+          if (keep) mb |= static_cast<uint8_t>(1u << bit);
+        }
+        mcol[mb_idx] = mb;
+      }
+    }
+#endif
+  }
+}
+
+// Single-pass fused Head + Drop + FiLM + SiLU backward for out_dim == 1 (ZERO RNG, reads 1-bit mask!)
+static inline void train_fused_head_drop_film_silu_bwd_dim1(
+    const float* __restrict__ h_drop, int hd_ld,
+    const float* __restrict__ d_eta,
+    const float* __restrict__ w_out_k, float inv_sqrt_H,
+    const float* __restrict__ sig_last, int sig_ld,
+    const float* __restrict__ s_last, int s_ld,
+    const float* __restrict__ gamma_b, int g_ld,
+    const uint8_t* __restrict__ mask_last, int mask_col_bytes,
+    bool do_drop, float inv_keep,
+    float* __restrict__ dst_dh, int dh_ld,
+    float* __restrict__ dst_da, int da_ld,
+    float* __restrict__ dst_dctx, int dctx_ld,
+    float* __restrict__ gw_out_acc,
+    float* __restrict__ gb_last_acc,
+    float& gb_out_acc,
+    int B, int H) noexcept {
+  // Accumulate grad_b_out
+  float bsum = 0.0f;
+  for (int i = 0; i < B; ++i) bsum += d_eta[i];
+  gb_out_acc += bsum;
+
+  const bool has_film = (gamma_b != nullptr);
+#if defined(__aarch64__)
+  const float32x4_t vone = vdupq_n_f32(1.0f);
+  const float32x4_t vzero = vdupq_n_f32(0.0f);
+  const uint32x4_t kBit03 = {1u, 2u, 4u, 8u};
+  const uint32x4_t kBit47 = {16u, 32u, 64u, 128u};
+#endif
+
+  for (int c = 0; c < H; ++c) {
+    const float* __restrict__ hdc = h_drop + static_cast<size_t>(c) * static_cast<size_t>(hd_ld);
+    const float* __restrict__ sgc = sig_last + static_cast<size_t>(c) * static_cast<size_t>(sig_ld);
+    const float* __restrict__ sc = s_last + static_cast<size_t>(c) * static_cast<size_t>(s_ld);
+    float* __restrict__ dhc = dst_dh + static_cast<size_t>(c) * static_cast<size_t>(dh_ld);
+    float* __restrict__ dac = dst_da + static_cast<size_t>(c) * static_cast<size_t>(da_ld);
+    const float* __restrict__ gc = has_film ? (gamma_b + static_cast<size_t>(c) * static_cast<size_t>(g_ld)) : nullptr;
+    float* __restrict__ dgc = has_film ? (dst_dctx + static_cast<size_t>(c) * static_cast<size_t>(dctx_ld)) : nullptr;
+    float* __restrict__ dbc = has_film ? (dst_dctx + static_cast<size_t>(H + c) * static_cast<size_t>(dctx_ld)) : nullptr;
+    const uint8_t* __restrict__ mcol = do_drop ? (mask_last + static_cast<size_t>(c) * static_cast<size_t>(mask_col_bytes)) : nullptr;
+
+    const float wc_scaled = w_out_k[c] * inv_sqrt_H;
+    const float wc_drop = do_drop ? (wc_scaled * inv_keep) : wc_scaled;
+    int i = 0;
+#if defined(__aarch64__)
+    float32x4_t gw0 = vzero, gw1 = vzero;
+    float32x4_t gb0 = vzero, gb1 = vzero;
+    const float32x4_t vwd = vdupq_n_f32(wc_drop);
+    for (; i + 7 < B; i += 8) {
+      float32x4_t de0 = vld1q_f32(d_eta + i);
+      float32x4_t de1 = vld1q_f32(d_eta + i + 4);
+      gw0 = vfmaq_f32(gw0, vld1q_f32(hdc + i), de0);
+      gw1 = vfmaq_f32(gw1, vld1q_f32(hdc + i + 4), de1);
+      float32x4_t dh0 = vmulq_f32(de0, vwd);
+      float32x4_t dh1 = vmulq_f32(de1, vwd);
+      if (do_drop) {
+        uint32x4_t vb = vdupq_n_u32(static_cast<uint32_t>(mcol[i >> 3]));
+        uint32x4_t m0 = vtstq_u32(vb, kBit03);
+        uint32x4_t m1 = vtstq_u32(vb, kBit47);
+        dh0 = vreinterpretq_f32_u32(vandq_u32(m0, vreinterpretq_u32_f32(dh0)));
+        dh1 = vreinterpretq_f32_u32(vandq_u32(m1, vreinterpretq_u32_f32(dh1)));
+      }
+      vst1q_f32(dhc + i, dh0);
+      vst1q_f32(dhc + i + 4, dh1);
+      float32x4_t sg0 = vld1q_f32(sgc + i);
+      float32x4_t sg1 = vld1q_f32(sgc + i + 4);
+      float32x4_t sv0 = vld1q_f32(sc + i);
+      float32x4_t sv1 = vld1q_f32(sc + i + 4);
+      float32x4_t ds0 = dh0, ds1 = dh1;
+      if (has_film) {
+        float32x4_t gv0 = vld1q_f32(gc + i);
+        float32x4_t gv1 = vld1q_f32(gc + i + 4);
+        vst1q_f32(dgc + i, vmulq_f32(vmulq_f32(dh0, sv0), vfmsq_f32(vone, gv0, gv0)));
+        vst1q_f32(dgc + i + 4, vmulq_f32(vmulq_f32(dh1, sv1), vfmsq_f32(vone, gv1, gv1)));
+        vst1q_f32(dbc + i, dh0);
+        vst1q_f32(dbc + i + 4, dh1);
+        ds0 = vmulq_f32(dh0, vaddq_f32(vone, gv0));
+        ds1 = vmulq_f32(dh1, vaddq_f32(vone, gv1));
+      }
+      float32x4_t da0 = vmulq_f32(ds0, vfmaq_f32(sg0, sv0, vsubq_f32(vone, sg0)));
+      float32x4_t da1 = vmulq_f32(ds1, vfmaq_f32(sg1, sv1, vsubq_f32(vone, sg1)));
+      vst1q_f32(dac + i, da0);
+      vst1q_f32(dac + i + 4, da1);
+      gb0 = vaddq_f32(gb0, da0);
+      gb1 = vaddq_f32(gb1, da1);
+    }
+    float gws = vaddvq_f32(vaddq_f32(gw0, gw1));
+    float gbs = vaddvq_f32(vaddq_f32(gb0, gb1));
+#else
+    float gws = 0.0f, gbs = 0.0f;
+#endif
+    for (; i < B; ++i) {
+      const float de = d_eta[i];
+      gws += hdc[i] * de;
+      float dh = de * wc_drop;
+      if (do_drop && (((mcol[i >> 3] >> (i & 7)) & 1u) == 0u)) dh = 0.0f;
+      dhc[i] = dh;
+      const float sg = sgc[i];
+      const float sv = sc[i];
+      float ds = dh;
+      if (has_film) {
+        const float gv = gc[i];
+        dgc[i] = dh * sv * (1.0f - gv * gv);
+        dbc[i] = dh;
+        ds = dh * (1.0f + gv);
+      }
+      const float da = ds * (sg + sv * (1.0f - sg));
+      dac[i] = da;
+      gbs += da;
+    }
+    gw_out_acc[c] += gws * inv_sqrt_H;
+    gb_last_acc[c] += gbs;
+  }
+}
+
+// General (out_dim > 1) fused Drop + FiLM + SiLU backward (dH_last already in dst_dh from GEMM)
+static inline void train_fused_drop_film_silu_bwd_general(
+    float* __restrict__ dh_inout, int dh_ld,
+    const float* __restrict__ sig_last, int sig_ld,
+    const float* __restrict__ s_last, int s_ld,
+    const float* __restrict__ gamma_b, int g_ld,
+    const uint8_t* __restrict__ mask_last, int mask_col_bytes,
+    bool do_drop, float inv_keep,
+    float* __restrict__ dst_da, int da_ld,
+    float* __restrict__ dst_dctx, int dctx_ld,
+    float* __restrict__ gb_last_acc,
+    int B, int H) noexcept {
+  const bool has_film = (gamma_b != nullptr);
+#if defined(__aarch64__)
+  const float32x4_t vone = vdupq_n_f32(1.0f);
+  const float32x4_t vzero = vdupq_n_f32(0.0f);
+  const float32x4_t vinv = vdupq_n_f32(inv_keep);
+  const uint32x4_t kBit03 = {1u, 2u, 4u, 8u};
+  const uint32x4_t kBit47 = {16u, 32u, 64u, 128u};
+#endif
+  for (int c = 0; c < H; ++c) {
+    float* __restrict__ dhc = dh_inout + static_cast<size_t>(c) * static_cast<size_t>(dh_ld);
+    const float* __restrict__ sgc = sig_last + static_cast<size_t>(c) * static_cast<size_t>(sig_ld);
+    const float* __restrict__ sc = s_last + static_cast<size_t>(c) * static_cast<size_t>(s_ld);
+    float* __restrict__ dac = dst_da + static_cast<size_t>(c) * static_cast<size_t>(da_ld);
+    const float* __restrict__ gc = has_film ? (gamma_b + static_cast<size_t>(c) * static_cast<size_t>(g_ld)) : nullptr;
+    float* __restrict__ dgc = has_film ? (dst_dctx + static_cast<size_t>(c) * static_cast<size_t>(dctx_ld)) : nullptr;
+    float* __restrict__ dbc = has_film ? (dst_dctx + static_cast<size_t>(H + c) * static_cast<size_t>(dctx_ld)) : nullptr;
+    const uint8_t* __restrict__ mcol = do_drop ? (mask_last + static_cast<size_t>(c) * static_cast<size_t>(mask_col_bytes)) : nullptr;
+    int i = 0;
+#if defined(__aarch64__)
+    float32x4_t gb0 = vzero, gb1 = vzero;
+    for (; i + 7 < B; i += 8) {
+      float32x4_t dh0 = vld1q_f32(dhc + i);
+      float32x4_t dh1 = vld1q_f32(dhc + i + 4);
+      if (do_drop) {
+        uint32x4_t vb = vdupq_n_u32(static_cast<uint32_t>(mcol[i >> 3]));
+        uint32x4_t m0 = vtstq_u32(vb, kBit03);
+        uint32x4_t m1 = vtstq_u32(vb, kBit47);
+        dh0 = vreinterpretq_f32_u32(vandq_u32(m0, vreinterpretq_u32_f32(vmulq_f32(dh0, vinv))));
+        dh1 = vreinterpretq_f32_u32(vandq_u32(m1, vreinterpretq_u32_f32(vmulq_f32(dh1, vinv))));
+        vst1q_f32(dhc + i, dh0);
+        vst1q_f32(dhc + i + 4, dh1);
+      }
+      float32x4_t sg0 = vld1q_f32(sgc + i);
+      float32x4_t sg1 = vld1q_f32(sgc + i + 4);
+      float32x4_t sv0 = vld1q_f32(sc + i);
+      float32x4_t sv1 = vld1q_f32(sc + i + 4);
+      float32x4_t ds0 = dh0, ds1 = dh1;
+      if (has_film) {
+        float32x4_t gv0 = vld1q_f32(gc + i);
+        float32x4_t gv1 = vld1q_f32(gc + i + 4);
+        vst1q_f32(dgc + i, vmulq_f32(vmulq_f32(dh0, sv0), vfmsq_f32(vone, gv0, gv0)));
+        vst1q_f32(dgc + i + 4, vmulq_f32(vmulq_f32(dh1, sv1), vfmsq_f32(vone, gv1, gv1)));
+        vst1q_f32(dbc + i, dh0);
+        vst1q_f32(dbc + i + 4, dh1);
+        ds0 = vmulq_f32(dh0, vaddq_f32(vone, gv0));
+        ds1 = vmulq_f32(dh1, vaddq_f32(vone, gv1));
+      }
+      float32x4_t da0 = vmulq_f32(ds0, vfmaq_f32(sg0, sv0, vsubq_f32(vone, sg0)));
+      float32x4_t da1 = vmulq_f32(ds1, vfmaq_f32(sg1, sv1, vsubq_f32(vone, sg1)));
+      vst1q_f32(dac + i, da0);
+      vst1q_f32(dac + i + 4, da1);
+      gb0 = vaddq_f32(gb0, da0);
+      gb1 = vaddq_f32(gb1, da1);
+    }
+    float gbs = vaddvq_f32(vaddq_f32(gb0, gb1));
+#else
+    float gbs = 0.0f;
+#endif
+    for (; i < B; ++i) {
+      float dh = dhc[i];
+      if (do_drop) {
+        dh = (((mcol[i >> 3] >> (i & 7)) & 1u) != 0u) ? (dh * inv_keep) : 0.0f;
+        dhc[i] = dh;
+      }
+      const float sg = sgc[i];
+      const float sv = sc[i];
+      float ds = dh;
+      if (has_film) {
+        const float gv = gc[i];
+        dgc[i] = dh * sv * (1.0f - gv * gv);
+        dbc[i] = dh;
+        ds = dh * (1.0f + gv);
+      }
+      const float da = ds * (sg + sv * (1.0f - sg));
+      dac[i] = da;
+      gbs += da;
+    }
+    gb_last_acc[c] += gbs;
+  }
+}
+
+// L1-tiled fused RMSNorm + R-adapter + Drop(1-bit mask) + Skip(0.5*dH_next) + SiLU backward
+// Note: dhn_inout is overwritten in-place with g_yn; dst_dh may alias dh_next (safe: elementwise read-then-write).
+static inline void train_fused_rmsnorm_r_drop_skip_silu_bwd(
+    float* __restrict__ dhn_inout, int dhn_ld,
+    const float* __restrict__ h_cur, int h_ld,
+    const float* __restrict__ prev_h_for_s, int prev_h_ld, // nullptr for L1 (s1=h1), H1 for L2 (s2=H2-0.5*H1)
+    const float* __restrict__ sig_cur, int sig_ld,
+    const float* __restrict__ dh_next, int dhnx_ld,
+    const float* __restrict__ rms_inv,
+    const float* __restrict__ r_k,
+    const uint8_t* __restrict__ mask_cur, int mask_col_bytes,
+    bool do_drop, float inv_keep,
+    float* __restrict__ dst_dh, int dst_dh_ld, // nullptr for L1, may alias dh_next for L2
+    float* __restrict__ dst_da, int dst_da_ld,
+    float* __restrict__ gr_acc,
+    float* __restrict__ gb_acc,
+    int B, int H, float inv_H_f) noexcept {
+  constexpr int kTile = 64;
+  alignas(64) float ms[kTile];
+#if defined(__aarch64__)
+  const float32x4_t vzero = vdupq_n_f32(0.0f);
+  const float32x4_t vone = vdupq_n_f32(1.0f);
+  const float32x4_t vhalf = vdupq_n_f32(0.5f);
+  const float32x4_t vinv = vdupq_n_f32(inv_keep);
+  const uint32x4_t kBit03 = {1u, 2u, 4u, 8u};
+  const uint32x4_t kBit47 = {16u, 32u, 64u, 128u};
+#endif
+
+  for (int b0 = 0; b0 < B; b0 += kTile) {
+    const int bt = std::min(kTile, B - b0);
+    const float* __restrict__ ir_b = rms_inv + b0;
+    const int byte_off = b0 >> 3;
+    std::memset(ms, 0, static_cast<size_t>(bt) * sizeof(float));
+
+    // Pass 1: R-adapter + drop mask + ms accumulation (writes g_yn in-place to dhn_inout, hot in L1!)
+    for (int c = 0; c < H; ++c) {
+      const float rv = r_k[c];
+      float* __restrict__ dhnc = dhn_inout + static_cast<size_t>(c) * static_cast<size_t>(dhn_ld) + b0;
+      const float* __restrict__ hc = h_cur + static_cast<size_t>(c) * static_cast<size_t>(h_ld) + b0;
+      const uint8_t* __restrict__ mcol = do_drop ? (mask_cur + static_cast<size_t>(c) * static_cast<size_t>(mask_col_bytes) + byte_off) : nullptr;
+      int t = 0;
+#if defined(__aarch64__)
+      float32x4_t gr0 = vzero, gr1 = vzero;
+      const float32x4_t vrv = vdupq_n_f32(rv);
+      if (!do_drop) {
+        for (; t + 7 < bt; t += 8) {
+          float32x4_t dv0 = vld1q_f32(dhnc + t);
+          float32x4_t dv1 = vld1q_f32(dhnc + t + 4);
+          float32x4_t yn0 = vmulq_f32(vld1q_f32(hc + t), vld1q_f32(ir_b + t));
+          float32x4_t yn1 = vmulq_f32(vld1q_f32(hc + t + 4), vld1q_f32(ir_b + t + 4));
+          gr0 = vfmaq_f32(gr0, dv0, yn0);
+          gr1 = vfmaq_f32(gr1, dv1, yn1);
+          float32x4_t gy0 = vmulq_f32(dv0, vrv);
+          float32x4_t gy1 = vmulq_f32(dv1, vrv);
+          vst1q_f32(dhnc + t, gy0);
+          vst1q_f32(dhnc + t + 4, gy1);
+          vst1q_f32(ms + t, vfmaq_f32(vld1q_f32(ms + t), gy0, yn0));
+          vst1q_f32(ms + t + 4, vfmaq_f32(vld1q_f32(ms + t + 4), gy1, yn1));
+        }
+      } else {
+        for (; t + 7 < bt; t += 8) {
+          uint32x4_t vb = vdupq_n_u32(static_cast<uint32_t>(mcol[t >> 3]));
+          float32x4_t ds0 = vreinterpretq_f32_u32(vandq_u32(vtstq_u32(vb, kBit03), vreinterpretq_u32_f32(vinv)));
+          float32x4_t ds1 = vreinterpretq_f32_u32(vandq_u32(vtstq_u32(vb, kBit47), vreinterpretq_u32_f32(vinv)));
+          float32x4_t dv0 = vld1q_f32(dhnc + t);
+          float32x4_t dv1 = vld1q_f32(dhnc + t + 4);
+          float32x4_t yn0 = vmulq_f32(vld1q_f32(hc + t), vld1q_f32(ir_b + t));
+          float32x4_t yn1 = vmulq_f32(vld1q_f32(hc + t + 4), vld1q_f32(ir_b + t + 4));
+          float32x4_t ynds0 = vmulq_f32(yn0, ds0);
+          float32x4_t ynds1 = vmulq_f32(yn1, ds1);
+          gr0 = vfmaq_f32(gr0, dv0, ynds0);
+          gr1 = vfmaq_f32(gr1, dv1, ynds1);
+          float32x4_t gy0 = vmulq_f32(vmulq_f32(dv0, vrv), ds0);
+          float32x4_t gy1 = vmulq_f32(vmulq_f32(dv1, vrv), ds1);
+          vst1q_f32(dhnc + t, gy0);
+          vst1q_f32(dhnc + t + 4, gy1);
+          vst1q_f32(ms + t, vfmaq_f32(vld1q_f32(ms + t), gy0, yn0));
+          vst1q_f32(ms + t + 4, vfmaq_f32(vld1q_f32(ms + t + 4), gy1, yn1));
+        }
+      }
+      float grs = vaddvq_f32(vaddq_f32(gr0, gr1));
+#else
+      float grs = 0.0f;
+#endif
+      for (; t < bt; ++t) {
+        const float dv = dhnc[t];
+        const float yn = hc[t] * ir_b[t];
+        const float ds = do_drop ? ((((mcol[t >> 3] >> (t & 7)) & 1u) != 0u) ? inv_keep : 0.0f) : 1.0f;
+        grs += dv * (yn * ds);
+        const float gy = dv * rv * ds;
+        dhnc[t] = gy;
+        ms[t] += gy * yn;
+      }
+      gr_acc[c] += grs;
+    }
+
+    for (int t = 0; t < bt; ++t) ms[t] *= inv_H_f;
+
+    // Pass 2: RMSNorm bwd + Skip(0.5*dH_next) + SiLU bwd + grad_B (all buffers hot in L1!)
+    for (int c = 0; c < H; ++c) {
+      const float* __restrict__ gyc = dhn_inout + static_cast<size_t>(c) * static_cast<size_t>(dhn_ld) + b0;
+      const float* __restrict__ hc = h_cur + static_cast<size_t>(c) * static_cast<size_t>(h_ld) + b0;
+      const float* __restrict__ phc = prev_h_for_s ? (prev_h_for_s + static_cast<size_t>(c) * static_cast<size_t>(prev_h_ld) + b0) : nullptr;
+      const float* __restrict__ sgc = sig_cur + static_cast<size_t>(c) * static_cast<size_t>(sig_ld) + b0;
+      const float* __restrict__ dnx = dh_next + static_cast<size_t>(c) * static_cast<size_t>(dhnx_ld) + b0;
+      float* __restrict__ out_dh = dst_dh ? (dst_dh + static_cast<size_t>(c) * static_cast<size_t>(dst_dh_ld) + b0) : nullptr;
+      float* __restrict__ out_da = dst_da + static_cast<size_t>(c) * static_cast<size_t>(dst_da_ld) + b0;
+      int t = 0;
+#if defined(__aarch64__)
+      float32x4_t gb0 = vzero, gb1 = vzero;
+      for (; t + 7 < bt; t += 8) {
+        float32x4_t ir0 = vld1q_f32(ir_b + t);
+        float32x4_t ir1 = vld1q_f32(ir_b + t + 4);
+        float32x4_t h0 = vld1q_f32(hc + t);
+        float32x4_t h1 = vld1q_f32(hc + t + 4);
+        float32x4_t yn0 = vmulq_f32(h0, ir0);
+        float32x4_t yn1 = vmulq_f32(h1, ir1);
+        float32x4_t dn0 = vmulq_f32(ir0, vfmsq_f32(vld1q_f32(gyc + t), yn0, vld1q_f32(ms + t)));
+        float32x4_t dn1 = vmulq_f32(ir1, vfmsq_f32(vld1q_f32(gyc + t + 4), yn1, vld1q_f32(ms + t + 4)));
+        float32x4_t dh0 = vfmaq_f32(dn0, vld1q_f32(dnx + t), vhalf);
+        float32x4_t dh1 = vfmaq_f32(dn1, vld1q_f32(dnx + t + 4), vhalf);
+        if (out_dh) {
+          vst1q_f32(out_dh + t, dh0);
+          vst1q_f32(out_dh + t + 4, dh1);
+        }
+        float32x4_t s0 = phc ? vfmsq_f32(h0, vld1q_f32(phc + t), vhalf) : h0;
+        float32x4_t s1 = phc ? vfmsq_f32(h1, vld1q_f32(phc + t + 4), vhalf) : h1;
+        float32x4_t sg0 = vld1q_f32(sgc + t);
+        float32x4_t sg1 = vld1q_f32(sgc + t + 4);
+        float32x4_t da0 = vmulq_f32(dh0, vfmaq_f32(sg0, s0, vsubq_f32(vone, sg0)));
+        float32x4_t da1 = vmulq_f32(dh1, vfmaq_f32(sg1, s1, vsubq_f32(vone, sg1)));
+        vst1q_f32(out_da + t, da0);
+        vst1q_f32(out_da + t + 4, da1);
+        gb0 = vaddq_f32(gb0, da0);
+        gb1 = vaddq_f32(gb1, da1);
+      }
+      float gbs = vaddvq_f32(vaddq_f32(gb0, gb1));
+#else
+      float gbs = 0.0f;
+#endif
+      for (; t < bt; ++t) {
+        const float ir = ir_b[t];
+        const float hv = hc[t];
+        const float yn = hv * ir;
+        const float dnorm = ir * (gyc[t] - yn * ms[t]);
+        const float dh = dnorm + 0.5f * dnx[t];
+        if (out_dh) out_dh[t] = dh;
+        const float sv = phc ? (hv - 0.5f * phc[t]) : hv;
+        const float sg = sgc[t];
+        const float da = dh * (sg + sv * (1.0f - sg));
+        out_da[t] = da;
+        gbs += da;
+      }
+      gb_acc[c] += gbs;
+    }
+  }
+}
+
+// Register-fused Periodic backward for a single feature u (CS is ColMajor B x 2*k_freq, dpre is B x d_proj)
+static inline void periodic_feature_bwd(const float* __restrict__ xp, int B, int k_freq, int d_proj,
+                                        const float* __restrict__ CS_buf,
+                                        const float* __restrict__ W_u,
+                                        const float* __restrict__ dpre, int dpre_ld,
+                                        float* __restrict__ grad_W_u,
+                                        float* __restrict__ grad_om_row, int grad_om_stride,
+                                        float* __restrict__ grad_cs_tmp) noexcept {
+  constexpr float kTwoPi = static_cast<float>(2.0 * math::kPi);
+  const int two_kf = 2 * k_freq;
+  if (d_proj == 4) {
+    const float* __restrict__ p0 = dpre;
+    const float* __restrict__ p1 = dpre + static_cast<size_t>(dpre_ld);
+    const float* __restrict__ p2 = dpre + static_cast<size_t>(2) * static_cast<size_t>(dpre_ld);
+    const float* __restrict__ p3 = dpre + static_cast<size_t>(3) * static_cast<size_t>(dpre_ld);
+    for (int r = 0; r < two_kf; ++r) {
+      const float* __restrict__ cs = CS_buf + static_cast<size_t>(r) * static_cast<size_t>(B);
+      int bi = 0;
+#if defined(__aarch64__)
+      float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+      float32x4_t a2 = vdupq_n_f32(0.0f), a3 = vdupq_n_f32(0.0f);
+      for (; bi + 3 < B; bi += 4) {
+        float32x4_t z = vld1q_f32(cs + bi);
+        a0 = vfmaq_f32(a0, z, vld1q_f32(p0 + bi));
+        a1 = vfmaq_f32(a1, z, vld1q_f32(p1 + bi));
+        a2 = vfmaq_f32(a2, z, vld1q_f32(p2 + bi));
+        a3 = vfmaq_f32(a3, z, vld1q_f32(p3 + bi));
+      }
+      float d0 = vaddvq_f32(a0), d1 = vaddvq_f32(a1), d2 = vaddvq_f32(a2), d3 = vaddvq_f32(a3);
+#else
+      float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+#endif
+      for (; bi < B; ++bi) {
+        const float z = cs[bi];
+        d0 += z * p0[bi]; d1 += z * p1[bi]; d2 += z * p2[bi]; d3 += z * p3[bi];
+      }
+      grad_W_u[r] = d0;
+      grad_W_u[two_kf + r] = d1;
+      grad_W_u[2 * two_kf + r] = d2;
+      grad_W_u[3 * two_kf + r] = d3;
+    }
+    for (int f = 0; f < k_freq; ++f) {
+      const float wc0 = W_u[f], wc1 = W_u[two_kf + f], wc2 = W_u[2 * two_kf + f], wc3 = W_u[3 * two_kf + f];
+      const float ws0 = W_u[k_freq + f], ws1 = W_u[two_kf + k_freq + f], ws2 = W_u[2 * two_kf + k_freq + f], ws3 = W_u[3 * two_kf + k_freq + f];
+      const float* __restrict__ v_cos = CS_buf + static_cast<size_t>(f) * static_cast<size_t>(B);
+      const float* __restrict__ v_sin = CS_buf + static_cast<size_t>(k_freq + f) * static_cast<size_t>(B);
+      int bi = 0;
+#if defined(__aarch64__)
+      float32x4_t acc = vdupq_n_f32(0.0f);
+      const float32x4_t vwc0 = vdupq_n_f32(wc0), vwc1 = vdupq_n_f32(wc1), vwc2 = vdupq_n_f32(wc2), vwc3 = vdupq_n_f32(wc3);
+      const float32x4_t vws0 = vdupq_n_f32(ws0), vws1 = vdupq_n_f32(ws1), vws2 = vdupq_n_f32(ws2), vws3 = vdupq_n_f32(ws3);
+      for (; bi + 3 < B; bi += 4) {
+        float32x4_t u0 = vld1q_f32(p0 + bi), u1 = vld1q_f32(p1 + bi);
+        float32x4_t u2 = vld1q_f32(p2 + bi), u3 = vld1q_f32(p3 + bi);
+        float32x4_t gc = vfmaq_f32(vfmaq_f32(vfmaq_f32(vmulq_f32(vwc0, u0), vwc1, u1), vwc2, u2), vwc3, u3);
+        float32x4_t gs = vfmaq_f32(vfmaq_f32(vfmaq_f32(vmulq_f32(vws0, u0), vws1, u1), vws2, u2), vws3, u3);
+        float32x4_t gth = vfmsq_f32(vmulq_f32(gs, vld1q_f32(v_cos + bi)), gc, vld1q_f32(v_sin + bi));
+        acc = vfmaq_f32(acc, vld1q_f32(xp + bi), gth);
+      }
+      float sum_om = vaddvq_f32(acc);
+#else
+      float sum_om = 0.0f;
+#endif
+      for (; bi < B; ++bi) {
+        const float u0 = p0[bi], u1 = p1[bi], u2 = p2[bi], u3 = p3[bi];
+        const float gc = wc0 * u0 + wc1 * u1 + wc2 * u2 + wc3 * u3;
+        const float gs = ws0 * u0 + ws1 * u1 + ws2 * u2 + ws3 * u3;
+        sum_om += xp[bi] * (gs * v_cos[bi] - gc * v_sin[bi]);
+      }
+      grad_om_row[static_cast<size_t>(f) * static_cast<size_t>(grad_om_stride)] = kTwoPi * sum_om;
+    }
+  } else if (d_proj == 2) {
+    const float* __restrict__ p0 = dpre;
+    const float* __restrict__ p1 = dpre + static_cast<size_t>(dpre_ld);
+    for (int r = 0; r < two_kf; ++r) {
+      const float* __restrict__ cs = CS_buf + static_cast<size_t>(r) * static_cast<size_t>(B);
+      int bi = 0;
+#if defined(__aarch64__)
+      float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+      for (; bi + 3 < B; bi += 4) {
+        float32x4_t z = vld1q_f32(cs + bi);
+        a0 = vfmaq_f32(a0, z, vld1q_f32(p0 + bi));
+        a1 = vfmaq_f32(a1, z, vld1q_f32(p1 + bi));
+      }
+      float d0 = vaddvq_f32(a0), d1 = vaddvq_f32(a1);
+#else
+      float d0 = 0.0f, d1 = 0.0f;
+#endif
+      for (; bi < B; ++bi) { const float z = cs[bi]; d0 += z * p0[bi]; d1 += z * p1[bi]; }
+      grad_W_u[r] = d0;
+      grad_W_u[two_kf + r] = d1;
+    }
+    for (int f = 0; f < k_freq; ++f) {
+      const float wc0 = W_u[f], wc1 = W_u[two_kf + f];
+      const float ws0 = W_u[k_freq + f], ws1 = W_u[two_kf + k_freq + f];
+      const float* __restrict__ v_cos = CS_buf + static_cast<size_t>(f) * static_cast<size_t>(B);
+      const float* __restrict__ v_sin = CS_buf + static_cast<size_t>(k_freq + f) * static_cast<size_t>(B);
+      float sum_om = 0.0f;
+      for (int bi = 0; bi < B; ++bi) {
+        const float u0 = p0[bi], u1 = p1[bi];
+        const float gc = wc0 * u0 + wc1 * u1;
+        const float gs = ws0 * u0 + ws1 * u1;
+        sum_om += xp[bi] * (gs * v_cos[bi] - gc * v_sin[bi]);
+      }
+      grad_om_row[static_cast<size_t>(f) * static_cast<size_t>(grad_om_stride)] = kTwoPi * sum_om;
+    }
+  } else {
+    math::gemm_f32_raw(true, false, two_kf, d_proj, B,
+                       CS_buf, B, dpre, dpre_ld,
+                       grad_W_u, two_kf, 1.0f, 0.0f);
+    math::gemm_f32_raw(false, true, B, two_kf, d_proj,
+                       dpre, dpre_ld, W_u, two_kf,
+                       grad_cs_tmp, B, 1.0f, 0.0f);
+    for (int f = 0; f < k_freq; ++f) {
+      const float* __restrict__ g_cos = grad_cs_tmp + static_cast<size_t>(f) * static_cast<size_t>(B);
+      const float* __restrict__ g_sin = grad_cs_tmp + static_cast<size_t>(k_freq + f) * static_cast<size_t>(B);
+      const float* __restrict__ v_cos = CS_buf + static_cast<size_t>(f) * static_cast<size_t>(B);
+      const float* __restrict__ v_sin = CS_buf + static_cast<size_t>(k_freq + f) * static_cast<size_t>(B);
+      float sum_om = 0.0f;
+      for (int bi = 0; bi < B; ++bi) {
+        sum_om += xp[bi] * (g_sin[bi] * v_cos[bi] - g_cos[bi] * v_sin[bi]);
+      }
+      grad_om_row[static_cast<size_t>(f) * static_cast<size_t>(grad_om_stride)] = kTwoPi * sum_om;
+    }
+  }
+}
+
+// Single-pass fused Clip + AdamW + EMA update over [0, sz)
+static inline void adamw_ema_fused_update(float* __restrict__ vp,
+                                          float* __restrict__ mp,
+                                          float* __restrict__ wp,
+                                          float* __restrict__ ep,
+                                          const float* __restrict__ gp,
+                                          int sz, float clip_sc,
+                                          double lr_i, double beta1, double beta2, double eps,
+                                          double b1c, double b2c, double wd_i,
+                                          float ema_decay) noexcept {
+  const float alpha = static_cast<float>(lr_i * std::sqrt(b2c) / std::max(1e-12, b1c));
+  const float eps_scaled = static_cast<float>(eps * std::sqrt(b2c));
+  const float b1 = static_cast<float>(beta1);
+  const float omb1 = static_cast<float>(1.0 - beta1);
+  const float b2 = static_cast<float>(beta2);
+  const float omb2 = static_cast<float>(1.0 - beta2);
+  const float wd_step = std::min(0.5f, static_cast<float>(lr_i * wd_i));
+  const float one_m_wd = 1.0f - wd_step;
+  const float one_m_ema = 1.0f - ema_decay;
+  if (wd_step > 0.0f) {
+    for (int i = 0; i < sz; ++i) {
+      const float g = gp[i] * clip_sc;
+      const float mv = b1 * mp[i] + omb1 * g;
+      const float vv = b2 * wp[i] + omb2 * g * g;
+      mp[i] = mv;
+      wp[i] = vv;
+      const float nv = vp[i] * one_m_wd - alpha * mv / (std::sqrt(std::max(0.0f, vv)) + eps_scaled);
+      vp[i] = nv;
+      ep[i] = ema_decay * ep[i] + one_m_ema * nv;
+    }
+  } else {
+    for (int i = 0; i < sz; ++i) {
+      const float g = gp[i] * clip_sc;
+      const float mv = b1 * mp[i] + omb1 * g;
+      const float vv = b2 * wp[i] + omb2 * g * g;
+      mp[i] = mv;
+      wp[i] = vv;
+      const float nv = vp[i] - alpha * mv / (std::sqrt(std::max(0.0f, vv)) + eps_scaled);
+      vp[i] = nv;
+      ep[i] = ema_decay * ep[i] + one_m_ema * nv;
+    }
+  }
+}
+
+static inline void compute_sub_batch_plan(int B, int& n_sub, int& sub_step) noexcept {
+  constexpr int kMaxSubB = 576;
+  if (B <= kMaxSubB) {
+    n_sub = 1;
+    sub_step = B;
+  } else {
+    n_sub = (B + kMaxSubB - 1) / kMaxSubB;
+    sub_step = (((B + n_sub - 1) / n_sub) + 63) & ~63;
+  }
+}
+
+struct EpochShuffledData {
+  bool use_xst_shuf = false;
+  Eigen::MatrixXf X_st_shuf;  // n_tr x d_static ColMajor
+  Eigen::Matrix<uint8_t, Eigen::Dynamic, Eigen::Dynamic> ple_m_shuf;  // n_tr x n_ple ColMajor
+  Eigen::MatrixXf ple_f_shuf; // n_tr x n_ple ColMajor
+  Eigen::MatrixXf X_per_shuf; // n_tr x n_per ColMajor
+  Eigen::Matrix<uint8_t, Eigen::Dynamic, Eigen::Dynamic> cat_b_shuf;  // n_tr x n_cat ColMajor
+  Eigen::MatrixXf C_ctx_shuf; // n_tr x d_ctx ColMajor (when use_film)
+  std::vector<double> y_shuf;
+  Eigen::MatrixXd base_shuf;  // n_tr x out_dim ColMajor
+  std::vector<double> sw_shuf;
+
+  void allocate(int n_tr, int d_static, int n_ple, int n_per, int n_cat,
+                int d_ctx, int out_dim, bool use_film, bool has_sw) {
+    use_xst_shuf = (d_static > 0) &&
+                   (static_cast<size_t>(n_tr) * static_cast<size_t>(d_static) <= 100000000ULL);
+    if (use_xst_shuf) X_st_shuf.resize(n_tr, d_static);
+    if (n_ple > 0) {
+      ple_m_shuf.resize(n_tr, n_ple);
+      ple_f_shuf.resize(n_tr, n_ple);
+    }
+    if (n_per > 0) X_per_shuf.resize(n_tr, n_per);
+    if (n_cat > 0) cat_b_shuf.resize(n_tr, n_cat);
+    if (use_film && d_ctx > 0) C_ctx_shuf.resize(n_tr, d_ctx);
+    y_shuf.resize(n_tr);
+    base_shuf.resize(n_tr, out_dim);
+    if (has_sw) sw_shuf.resize(n_tr);
+  }
+
+  void shuffle_from(const Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>& X_st_rm,
+                    const Eigen::Matrix<uint8_t, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>& ple_m_rm,
+                    const Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>& ple_f_rm,
+                    const Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>& X_per_rm,
+                    const Eigen::Matrix<uint8_t, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>& cat_b_rm,
+                    const Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>& C_ctx_rm,
+                    const std::vector<double>& y_work, const Eigen::MatrixXd& base_work,
+                    const double* sample_weight, const std::vector<int>& perm,
+                    int d_static, int n_ple, int n_per, int n_cat, int d_ctx, int out_dim,
+                    bool use_film, bool allow_par, int n_thr) {
+    const int n_tr = static_cast<int>(perm.size());
+    constexpr int kBlk = 64;
+    const int n_blk = (n_tr + kBlk - 1) / kBlk;
+    const int* pidx = perm.data();
+    const bool par = allow_par && (n_thr > 1) && (n_blk >= 4) && (n_tr >= 2048);
+
+#ifdef _OPENMP
+#pragma omp parallel num_threads(n_thr) if (par)
+#endif
+    {
+      std::vector<float> tmp_f;
+      const int max_cols_f = std::max({use_xst_shuf ? d_static : 0, n_ple, n_per, use_film ? d_ctx : 0});
+      if (max_cols_f > 0) tmp_f.resize(static_cast<size_t>(kBlk) * static_cast<size_t>(max_cols_f));
+      std::vector<uint8_t> tmp_u8;
+      const int max_cols_u8 = std::max(n_ple, n_cat);
+      if (max_cols_u8 > 0) tmp_u8.resize(static_cast<size_t>(kBlk) * static_cast<size_t>(max_cols_u8));
+
+      auto gather_transpose_f = [&](const Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>& src,
+                                    Eigen::MatrixXf& dst, int cols, int r0, int rn) {
+        if (cols <= 0) return;
+        const size_t row_bytes = static_cast<size_t>(cols) * sizeof(float);
+        for (int t = 0; t < rn; ++t) {
+          std::memcpy(tmp_f.data() + static_cast<size_t>(t) * static_cast<size_t>(cols),
+                      src.data() + static_cast<size_t>(pidx[r0 + t]) * static_cast<size_t>(cols),
+                      row_bytes);
+        }
+        float tile[8][8];
+        for (int t0 = 0; t0 < rn; t0 += 8) {
+          const int dt = std::min(8, rn - t0);
+          for (int c0 = 0; c0 < cols; c0 += 8) {
+            const int dc = std::min(8, cols - c0);
+            for (int t = 0; t < dt; ++t) {
+              const float* sr = tmp_f.data() + static_cast<size_t>(t0 + t) * static_cast<size_t>(cols) + c0;
+              for (int c = 0; c < dc; ++c) tile[c][t] = sr[c];
+            }
+            for (int c = 0; c < dc; ++c) {
+              float* dcol = dst.col(c0 + c).data() + r0 + t0;
+              for (int t = 0; t < dt; ++t) dcol[t] = tile[c][t];
+            }
+          }
+        }
+      };
+
+      auto gather_transpose_u8 = [&](const Eigen::Matrix<uint8_t, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>& src,
+                                     Eigen::Matrix<uint8_t, Eigen::Dynamic, Eigen::Dynamic>& dst, int cols, int r0, int rn) {
+        if (cols <= 0) return;
+        const size_t row_bytes = static_cast<size_t>(cols);
+        for (int t = 0; t < rn; ++t) {
+          std::memcpy(tmp_u8.data() + static_cast<size_t>(t) * static_cast<size_t>(cols),
+                      src.data() + static_cast<size_t>(pidx[r0 + t]) * static_cast<size_t>(cols),
+                      row_bytes);
+        }
+        for (int c = 0; c < cols; ++c) {
+          uint8_t* dcol = dst.col(c).data() + r0;
+          for (int t = 0; t < rn; ++t) dcol[t] = tmp_u8[static_cast<size_t>(t) * static_cast<size_t>(cols) + c];
+        }
+      };
+
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+      for (int blk = 0; blk < n_blk; ++blk) {
+        const int r0 = blk * kBlk;
+        const int rn = std::min(kBlk, n_tr - r0);
+        if (use_xst_shuf) gather_transpose_f(X_st_rm, X_st_shuf, d_static, r0, rn);
+        if (n_ple > 0) {
+          gather_transpose_u8(ple_m_rm, ple_m_shuf, n_ple, r0, rn);
+          gather_transpose_f(ple_f_rm, ple_f_shuf, n_ple, r0, rn);
+        }
+        if (n_per > 0) gather_transpose_f(X_per_rm, X_per_shuf, n_per, r0, rn);
+        if (n_cat > 0) gather_transpose_u8(cat_b_rm, cat_b_shuf, n_cat, r0, rn);
+        if (use_film && d_ctx > 0) gather_transpose_f(C_ctx_rm, C_ctx_shuf, d_ctx, r0, rn);
+        for (int t = 0; t < rn; ++t) {
+          const int r = pidx[r0 + t];
+          y_shuf[r0 + t] = y_work[r];
+          if (sample_weight) sw_shuf[r0 + t] = sample_weight[r];
+        }
+        for (int oc = 0; oc < out_dim; ++oc) {
+          const double* bsrc = base_work.col(oc).data();
+          double* bdst = base_shuf.col(oc).data() + r0;
+          for (int t = 0; t < rn; ++t) bdst[t] = bsrc[pidx[r0 + t]];
+        }
+      }
+    }
+  }
+};
+
+struct alignas(128) KParThreadScratch {
+  std::vector<float> H1, sig1, H1_drop;
+  std::vector<float> H2, sig2, H2_r3_drop;
+  std::vector<float> S_last, sig_last, H_last_drop;
+  std::vector<float> delta_a, delta_b;
+  std::vector<float> dCtx_sub;
+  std::vector<float> W1_eff_tmp, grad_W1_eff_tmp;
+  std::vector<float> Eta_tmp, dEta_tmp;
+  std::vector<float> rms_inv1, rms_inv2;
+  std::vector<uint8_t> mask1, mask2, mask3;
+  std::vector<float> gb1_acc, gb2_acc, gb3_acc, gr2_acc, gr3_acc;
+  std::vector<float> col_dx;
+  std::vector<float> per_th, per_pre, per_dpre, per_grad_cs;
+  std::vector<float> ple_acc_pref, ple_acc_frac;
+  std::vector<double> e_tmp;
+  std::vector<double> loss_exp_buf;
+
+  void allocate(int max_B, int max_sub_ld, int H, int d_in, int out_dim,
+                int n_ple, int ple_bins, int k_ple_emb, int n_per, int k_freq, int d_proj,
+                bool use_film, int n_layers, bool has_hid_drop) {
+    const size_t bh = static_cast<size_t>(max_sub_ld) * static_cast<size_t>(H);
+    H1.resize(bh);
+    sig1.resize(bh);
+    H1_drop.resize(bh);
+    if (n_layers >= 3) {
+      H2.resize(bh);
+      sig2.resize(bh);
+      H2_r3_drop.resize(bh);
+    }
+    S_last.resize(bh);
+    sig_last.resize(bh);
+    H_last_drop.resize(bh);
+    delta_a.resize(bh);
+    delta_b.resize(bh);
+    if (use_film) dCtx_sub.resize(static_cast<size_t>(max_sub_ld) * static_cast<size_t>(2 * H));
+    W1_eff_tmp.resize(static_cast<size_t>(d_in) * static_cast<size_t>(H));
+    grad_W1_eff_tmp.resize(static_cast<size_t>(d_in) * static_cast<size_t>(H));
+    Eta_tmp.resize(static_cast<size_t>(max_sub_ld) * static_cast<size_t>(out_dim));
+    dEta_tmp.resize(static_cast<size_t>(max_sub_ld) * static_cast<size_t>(out_dim));
+    rms_inv1.resize(max_sub_ld);
+    if (n_layers >= 3) rms_inv2.resize(max_sub_ld);
+    if (has_hid_drop) {
+      const size_t mb = static_cast<size_t>((max_sub_ld + 7) / 8) * static_cast<size_t>(H);
+      mask1.resize(mb);
+      mask2.resize(mb);
+      if (n_layers >= 3) mask3.resize(mb);
+    }
+    gb1_acc.resize(H);
+    gb2_acc.resize(H);
+    gr2_acc.resize(H);
+    if (n_layers >= 3) {
+      gb3_acc.resize(H);
+      gr3_acc.resize(H);
+    }
+    const int max_B_ld = (max_B + 3) & ~3;
+    col_dx.resize(max_B_ld);
+    if (n_per > 0) {
+      per_th.resize(static_cast<size_t>(max_B) * static_cast<size_t>(k_freq));
+      per_pre.resize(static_cast<size_t>(max_B) * static_cast<size_t>(d_proj));
+      per_dpre.resize(static_cast<size_t>(max_B_ld) * static_cast<size_t>(d_proj));
+      if (d_proj != 4 && d_proj != 2) {
+        per_grad_cs.resize(static_cast<size_t>(max_B) * static_cast<size_t>(2 * k_freq));
+      }
+    }
+    if (n_ple > 0) {
+      ple_acc_pref.resize(static_cast<size_t>(ple_bins) * static_cast<size_t>(k_ple_emb));
+      ple_acc_frac.resize(static_cast<size_t>(ple_bins) * static_cast<size_t>(k_ple_emb));
+    }
+    e_tmp.resize(out_dim);
+    loss_exp_buf.resize(static_cast<size_t>(max_sub_ld) * static_cast<size_t>(out_dim));
+  }
+};
+
+struct KParBatchWork {
+  std::vector<float> X_in;        // max_B_ld * d_in
+  std::vector<float> X_ple_sig;   // max_B_ld * (n_ple * k_ple_emb)
+  std::vector<std::vector<float>> cache_CS; // n_per x (max_B * 2 * k_freq)
+  std::vector<std::vector<float>> cache_Ps; // n_per x (max_B_ld * d_proj)
+  std::vector<uint8_t> in_mask_tr; // ((max_B_ld + 7) / 8) * d_train
+  std::vector<float> ple_pref, ple_beff;
+  Eigen::MatrixXf W_ctx_pack;     // d_ctx x 2*H
+  std::vector<float> Ctx_out;     // max_B_ld * 2*H
+  std::vector<float> Gamma_b;     // max_B_ld * H
+
+  // Per-k deterministic gradient outputs (enables 1T == 8T bitwise exactness + schedule(dynamic,1))
+  std::vector<Eigen::MatrixXf> grad_W1_k;  // K x (d_in x H)
+  std::vector<Eigen::MatrixXf> grad_W2_k;  // K x (H x H)
+  std::vector<Eigen::MatrixXf> grad_W3_k;  // K x (H x H)
+  std::vector<Eigen::MatrixXf> grad_ctx_k; // K x (d_ctx x 2*H)
+  std::vector<std::vector<float>> dX_tr_k; // K x (max_B_ld * d_train)
+
+  // Deterministic fixed-order norm2 reduction buffers
+  std::vector<double> w1_col_n2, w2_col_n2, w3_col_n2;
+  std::vector<double> ple_bias_n2, per_bias_n2, per_om_n2;
+
+  void allocate(int max_B, int K, int H, int d_in, int d_train, int d_ctx,
+                int n_ple, int ple_bins, int k_ple_emb, int n_per, int k_freq, int d_proj,
+                bool use_film, int n_layers, bool has_in_drop) {
+    const int max_B_ld = (max_B + 3) & ~3;
+    X_in.resize(static_cast<size_t>(max_B_ld) * static_cast<size_t>(std::max(1, d_in)));
+    if (n_ple > 0) {
+      X_ple_sig.resize(static_cast<size_t>(max_B_ld) * static_cast<size_t>(n_ple * k_ple_emb));
+      ple_pref.resize(static_cast<size_t>(n_ple) * static_cast<size_t>((ple_bins + 1) * k_ple_emb));
+      ple_beff.resize(static_cast<size_t>(n_ple) * static_cast<size_t>(k_ple_emb));
+      ple_bias_n2.assign(n_ple, 0.0);
+    }
+    if (n_per > 0) {
+      cache_CS.assign(n_per, std::vector<float>(static_cast<size_t>(max_B) * static_cast<size_t>(2 * k_freq)));
+      cache_Ps.assign(n_per, std::vector<float>(static_cast<size_t>(max_B_ld) * static_cast<size_t>(d_proj)));
+      per_bias_n2.assign(n_per, 0.0);
+      per_om_n2.assign(n_per, 0.0);
+    }
+    if (has_in_drop && d_train > 0) {
+      in_mask_tr.resize(static_cast<size_t>((max_B_ld + 7) / 8) * static_cast<size_t>(d_train));
+    }
+    if (use_film) {
+      W_ctx_pack.resize(d_ctx, 2 * H);
+      Ctx_out.resize(static_cast<size_t>(max_B_ld) * static_cast<size_t>(2 * H));
+      Gamma_b.resize(static_cast<size_t>(max_B_ld) * static_cast<size_t>(H));
+      grad_ctx_k.assign(K, Eigen::MatrixXf(d_ctx, 2 * H));
+    }
+    grad_W1_k.assign(K, Eigen::MatrixXf(d_in, H));
+    grad_W2_k.assign(K, Eigen::MatrixXf(H, H));
+    if (n_layers >= 3) grad_W3_k.assign(K, Eigen::MatrixXf(H, H));
+    if (d_train > 0) {
+      dX_tr_k.assign(K, std::vector<float>(static_cast<size_t>(max_B_ld) * static_cast<size_t>(d_train)));
+    }
+    w1_col_n2.assign(H, 0.0);
+    w2_col_n2.assign(H, 0.0);
+    if (n_layers >= 3) w3_col_n2.assign(H, 0.0);
+  }
+};
+
+} // namespace trunk_detail
 
 using RowMatXf = Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
 using RowMatU8 = Eigen::Matrix<uint8_t, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
@@ -669,11 +2437,17 @@ struct SubTrunk {
     void build(const SubTrunk& m, const std::vector<float>& ple_mean, const std::vector<float>& ple_mult) {
       const int KH = m.K * m.H;
       W1_eff.resize(m.d_in, KH);
+#ifdef _OPENMP
+      const int n_thr_bp = std::min(m.K, trunk_detail::trunk_omp_threads());
+      const bool par_bp = (omp_in_parallel() == 0) && (n_thr_bp > 1) &&
+                          (static_cast<size_t>(m.K) * static_cast<size_t>(m.H) * static_cast<size_t>(m.d_in) >= 65536u);
+#pragma omp parallel for schedule(static) num_threads(n_thr_bp) if (par_bp)
+#endif
       for (int k = 0; k < m.K; ++k) {
+        const float* rk = m.R_in.val.col(k).data();
         for (int h = 0; h < m.H; ++h) {
-          float* dst = W1_eff.col(k * m.H + h).data();
-          const float* w1_h = m.W1.val.col(h).data();
-          const float* rk = m.R_in.val.col(k).data();
+          float* __restrict__ dst = W1_eff.col(k * m.H + h).data();
+          const float* __restrict__ w1_h = m.W1.val.col(h).data();
           for (int c = 0; c < m.d_in; ++c) dst[c] = w1_h[c] * rk[c];
         }
       }
@@ -871,11 +2645,10 @@ struct SubTrunk {
   static inline float det_drop_scale(uint64_t batch_salt, int row_id, uint64_t layer_tag,
                                      uint64_t coord, uint32_t thresh_u24, float inv_keep) noexcept {
     if (thresh_u24 == 0u) return 1.0f;
-    uint64_t h = math::splitmix64(batch_salt ^
-                                  (static_cast<uint64_t>(row_id) * 0x9e3779b97f4a7c15ULL) ^
-                                  (layer_tag << 48) ^ coord);
-    uint32_t r24 = static_cast<uint32_t>(h >> 40);
-    return (r24 < thresh_u24) ? 0.0f : inv_keep;
+    uint32_t s = trunk_detail::lowbias32_base(batch_salt, layer_tag) ^
+                 (static_cast<uint32_t>(row_id) * 0x9e3779b1u);
+    uint32_t x = trunk_detail::lowbias32_hash(s ^ (static_cast<uint32_t>(coord) * 0xc2b2ae35u));
+    return ((x >> 8) < thresh_u24) ? 0.0f : inv_keep;
   }
 
   void compute_slice_grads(const RowMatXf& X_st_rm, const RowMatU8& ple_m_rm, const RowMatXf& ple_f_rm,
@@ -1782,7 +3555,7 @@ struct SubTrunk {
     }
   }
 
-  // Evaluate rows; optionally projects hidden state directly into out_z_nn(n_eval, q_nn) in 512-row chunks (P11)
+  // Evaluate rows using compact reusable L2-resident ping-pong workspace (zero per-call mmap storm)
   void eval_rows(const RowMatXf& X_st_rm, const RowMatU8& ple_m_rm, const RowMatXf& ple_f_rm,
                  const RowMatXf& X_per_rm, const RowMatU8& cat_b_rm, const RowMatXf& C_ctx_rm,
                  const std::vector<float>& ple_mean, const std::vector<float>& ple_mult,
@@ -1791,17 +3564,18 @@ struct SubTrunk {
                  const Eigen::MatrixXd* P_nn_f, const Eigen::VectorXd* h_mean_f,
                  Eigen::MatrixXd* out_z_nn, Eigen::MatrixXd* out_h_raw = nullptr,
                  Eigen::VectorXd* out_sigma_nn = nullptr) const {
-    int n_eval = rows.empty() ? static_cast<int>(X_st_rm.rows()) : static_cast<int>(rows.size());
+    const int n_eval = rows.empty() ? static_cast<int>(X_st_rm.rows()) : static_cast<int>(rows.size());
     if (n_eval <= 0) return;
 
     BatchPrecomp bp;
     bp.build(*this, ple_mean, ple_mult);
 
-    constexpr int kEvalChunk = 512;
+    // Pure function of n_eval (independent of thread count) for strict 1T == 8T bitwise determinism
+    const int kEvalChunk = (n_eval >= 16384) ? 512 : 256;
     const int chunk = std::min(n_eval, kEvalChunk);
+    const int chunk_ld = (chunk + 3) & ~3;
     const int n_chunks = (n_eval + chunk - 1) / chunk;
     const int* row_ids = rows.empty() ? nullptr : rows.data();
-    const int KH = K * H;
     const int ctx_pack_cols = use_film ? 2 * H : 0;
     const float inv_sqrt_din = 1.0f / std::sqrt(static_cast<float>(std::max(1, d_in)));
     const float inv_sqrt_dctx = 1.0f / std::sqrt(static_cast<float>(std::max(1, d_ctx)));
@@ -1809,70 +3583,42 @@ struct SubTrunk {
     const float w1_scale = 1.55f * inv_sqrt_din;
     const float w2_scale = 1.60f * inv_sqrt_H;
     const float inv_H_f = 1.0f / static_cast<float>(std::max(1, H));
-    constexpr float kTwoPi = static_cast<float>(2.0 * math::kPi);
     const int q_nn_use = (out_z_nn && P_nn_f && h_mean_f && P_nn_f->rows() == H && h_mean_f->size() == H)
                              ? static_cast<int>(P_nn_f->cols())
                              : 0;
+    const bool need_h = (out_h_raw != nullptr) || (q_nn_use > 0);
+    const double inv_K = 1.0 / static_cast<double>(K);
+    const double inv_out_d = 1.0 / static_cast<double>(out_dim);
 
+    const int n_thr_cap = trunk_detail::trunk_omp_threads();
 #ifdef _OPENMP
-    const bool par = (omp_in_parallel() == 0) && (n_chunks >= 2) && (n_eval >= 2048);
-#pragma omp parallel if (par)
+    const bool par = (omp_in_parallel() == 0) && (n_thr_cap > 1) && (n_chunks >= 2) && (n_eval >= 512);
+    const int n_thr_use = par ? std::min(n_thr_cap, n_chunks) : 1;
+#pragma omp parallel num_threads(n_thr_use) if (par)
 #endif
     {
-#ifdef _OPENMP
-      if (par) {
-#  if defined(TABWEAVE_HAS_ACCELERATE_THREAD_API)
-        if (__builtin_available(macOS 15.0, *)) {
-          BLASSetThreading(BLAS_THREADING_SINGLE_THREADED);
-        }
-#  endif
-      }
-#endif
-      std::vector<float> tmp_xst_rm, tmp_ctx_rm, tmp_per_rm;
-      std::vector<float> ple_sig_buf(chunk), ms_buf(chunk), inv_r_buf(chunk);
-      Eigen::MatrixXf X_tr_c(chunk, std::max(1, d_train));
-      Eigen::MatrixXf X_per_c(chunk, std::max(1, n_per));
-      Eigen::MatrixXf th_buf(chunk, 1);
-      Eigen::MatrixXf CS_buf(chunk, 2 * std::max(1, k_freq));
-      Eigen::MatrixXf per_pre_c(chunk, std::max(1, d_proj));
-      Eigen::MatrixXf Ctx_out(use_film ? chunk : 0, use_film ? 2 * H : 0);
-      Eigen::MatrixXf Gamma_c(use_film ? chunk : 0, use_film ? H : 0);
-      Eigen::MatrixXf A1_all(K * chunk, H), H1_all(K * chunk, H), H1_norm(K * chunk, H);
-      Eigen::MatrixXf A2_all(K * chunk, H), H2_all(K * chunk, H);
-      Eigen::MatrixXf H2_norm, A3_all, H3_all;
-      if (n_layers >= 3) {
-        H2_norm.resize(K * chunk, H);
-        A3_all.resize(K * chunk, H);
-        H3_all.resize(K * chunk, H);
-      }
-      std::vector<Eigen::MatrixXf> Eta_all(K, Eigen::MatrixXf(chunk, out_dim));
-      Eigen::MatrixXd Hc_chunk;
-      Eigen::MatrixXd Z_chunk;
-      if (q_nn_use > 0) {
-        Hc_chunk.resize(chunk, H);
-        Z_chunk.resize(chunk, q_nn_use);
-      }
+      trunk_detail::ScopedSingleThreadBlas blas_guard;
+      thread_local trunk_detail::EvalThreadScratch tls;
+      tls.ensure(chunk, chunk_ld, K, H, d_in, n_per, k_freq, d_proj, out_dim, use_film, need_h, q_nn_use);
 
 #ifdef _OPENMP
-#pragma omp for schedule(dynamic, 2)
+#pragma omp for schedule(dynamic, 1)
 #endif
       for (int ch = 0; ch < n_chunks; ++ch) {
-        int st = ch * chunk;
-        int B = std::min(chunk, n_eval - st);
-        int KB = K * B;
+        const int st = ch * chunk;
+        const int B = std::min(chunk, n_eval - st);
+        const int B_ld = (B + 3) & ~3;
 
-        const float* X_st_ptr = nullptr;
+        // 1. Gather static + trainable embeddings into unified ColMajor X_in (B_ld x d_in)
         if (d_static > 0) {
-          X_st_ptr = gather_rows_rowmajor_view(X_st_rm, row_ids, st, B, d_static, tmp_xst_rm);
+          gather_rows_to_colmajor(X_st_rm, row_ids, st, B, d_static, tls.X_in.data(), B_ld, tls.tmp_xst_rm);
         }
         if (ctx_pack_cols > 0) {
-          const float* C_rm_ptr = gather_rows_rowmajor_view(C_ctx_rm, row_ids, st, B, d_ctx, tmp_ctx_rm);
+          const float* C_rm_ptr = gather_rows_rowmajor_view(C_ctx_rm, row_ids, st, B, d_ctx, tls.tmp_ctx_rm);
           math::gemm_f32_raw(true, false, B, ctx_pack_cols, d_ctx,
                              C_rm_ptr, d_ctx, bp.W_ctx_pack.data(), d_ctx,
-                             Ctx_out.data(), B, inv_sqrt_dctx, 0.0f);
-          if (use_film) {
-            math::vtanh_f32(B * H, Ctx_out.data(), Gamma_c.data());
-          }
+                             tls.Ctx_out.data(), B, inv_sqrt_dctx, 0.0f);
+          math::vtanh_f32(B * H, tls.Ctx_out.data(), tls.Gamma_c.data());
         }
 
         if (n_ple > 0) {
@@ -1880,64 +3626,57 @@ struct SubTrunk {
           for (int p = 0; p < n_ple; ++p) {
             const float* pr = bp.ple_pref.data() + static_cast<size_t>(p) * stride_p;
             const float* wm_p = ple_W[p].val.data();
+            const float* pm_c = ple_mult.data() + p * ple_bins;
             for (int c = 0; c < kPleEmb; ++c) {
-              float be = bp.ple_beff[p * kPleEmb + c];
-              float* dst = X_tr_c.data() + static_cast<size_t>(p * kPleEmb + c) * B;
+              const float be = bp.ple_beff[p * kPleEmb + c];
+              float* __restrict__ dst = tls.X_in.data() + static_cast<size_t>(d_static + p * kPleEmb + c) * B_ld;
               const float* wm_c = wm_p + static_cast<size_t>(c) * ple_bins;
-              const float* pm_c = ple_mult.data() + p * ple_bins;
               for (int bi = 0; bi < B; ++bi) {
                 int r = row_ids ? row_ids[st + bi] : (st + bi);
                 uint8_t ms = ple_m_rm(r, p);
                 float f = ple_f_rm(r, p);
-                float z = (ms >= ple_bins)
+                dst[bi] = (ms >= ple_bins)
                               ? be
                               : (be + pr[ms * kPleEmb + c] + f * pm_c[ms] * wm_c[ms]);
-                dst[bi] = z;
-                ple_sig_buf[bi] = -std::clamp(z, -20.0f, 20.0f);
               }
-              math::vexp_f32(B, ple_sig_buf.data(), ple_sig_buf.data());
-              for (int bi = 0; bi < B; ++bi) {
-                dst[bi] *= 1.0f / (1.0f + ple_sig_buf[bi]);
+              int bi = 0;
+#if defined(__aarch64__)
+              for (; bi + 3 < B; bi += 4) {
+                float32x4_t zv = vld1q_f32(dst + bi);
+                vst1q_f32(dst + bi, vmulq_f32(zv, trunk_detail::vfast_sigmoid_clamped20_f32(zv)));
+              }
+#endif
+              for (; bi < B; ++bi) {
+                float z = dst[bi];
+                dst[bi] = z * trunk_detail::fast_sigmoid_clamped20(z);
               }
             }
           }
         }
         if (n_per > 0) {
-          gather_rows_to_colmajor(X_per_rm, row_ids, st, B, n_per, X_per_c.data(), B, tmp_per_rm);
-          const int per_col0 = n_ple * kPleEmb;
+          gather_rows_to_colmajor(X_per_rm, row_ids, st, B, n_per, tls.X_per_c.data(), B, tls.tmp_per_rm);
+          const int per_col0 = d_static + n_ple * kPleEmb;
           for (int u = 0; u < n_per; ++u) {
-            const float* xp = X_per_c.data() + static_cast<size_t>(u) * B;
-            for (int f = 0; f < k_freq; ++f) {
-              float w = kTwoPi * per_omega.val(u, f);
-              for (int bi = 0; bi < B; ++bi) th_buf.data()[bi] = w * xp[bi];
-              math::vsincos_f32(B, th_buf.data(),
-                                CS_buf.data() + static_cast<size_t>(k_freq + f) * B,
-                                CS_buf.data() + static_cast<size_t>(f) * B);
-            }
-            math::gemm_f32_raw(false, false, B, d_proj, 2 * k_freq,
-                               CS_buf.data(), B, per_W[u].val.data(), 2 * k_freq,
-                               per_pre_c.data(), B, 1.0f, 0.0f);
-            for (int c = 0; c < d_proj; ++c) {
-              float bv = per_bias.val(u, c);
-              const float* pre_c = per_pre_c.data() + static_cast<size_t>(c) * B;
-              float* out_c = X_tr_c.data() + static_cast<size_t>(per_col0 + u * d_proj + c) * B;
-              for (int bi = 0; bi < B; ++bi) {
-                float z = pre_c[bi] + bv;
-                float sig = 1.0f / (1.0f + std::exp(-std::clamp(z, -20.0f, 20.0f)));
-                out_c[bi] = z * sig;
-              }
-            }
+            const float* xp = tls.X_per_c.data() + static_cast<size_t>(u) * B;
+            float* out_u = tls.X_in.data() + static_cast<size_t>(per_col0 + u * d_proj) * B_ld;
+            trunk_detail::periodic_feature_fwd(
+                xp, B, k_freq, d_proj,
+                &per_omega.val(u, 0), static_cast<int>(per_omega.val.outerStride()),
+                per_W[u].val.data(),
+                &per_bias.val(u, 0), static_cast<int>(per_bias.val.outerStride()),
+                tls.th_buf.data(), tls.CS_buf.data(), tls.per_pre_c.data(),
+                out_u, B_ld, nullptr, 0);
           }
         }
         if (n_cat > 0) {
-          int cat_off = n_ple * kPleEmb + n_per * d_proj;
+          int cat_off = d_static + n_ple * kPleEmb + n_per * d_proj;
           for (int c = 0; c < n_cat; ++c) {
             const int dm = cat_dims[c];
             const int crd = cat_card[c];
             const Eigen::MatrixXf& Ec = cat_E[c].val;
             for (int u = 0; u < dm; ++u) {
               const float* e_col = Ec.col(u).data();
-              float* dst = X_tr_c.data() + static_cast<size_t>(cat_off + u) * B;
+              float* __restrict__ dst = tls.X_in.data() + static_cast<size_t>(cat_off + u) * B_ld;
               for (int bi = 0; bi < B; ++bi) {
                 int r = row_ids ? row_ids[st + bi] : (st + bi);
                 int slot = std::min(static_cast<int>(cat_b_rm(r, c)), crd - 1);
@@ -1948,227 +3687,138 @@ struct SubTrunk {
           }
         }
 
-        if (d_static > 0) {
-          math::gemm_f32_raw(true, false, B, KH, d_static,
-                             X_st_ptr, d_static, bp.W1_eff.data(), d_in,
-                             A1_all.data(), B, w1_scale, 0.0f);
-        }
-        if (d_train > 0) {
-          math::gemm_f32_raw(false, false, B, KH, d_train,
-                             X_tr_c.data(), B, bp.W1_eff.data() + d_static, d_in,
-                             A1_all.data(), B, w1_scale, (d_static > 0) ? 1.0f : 0.0f);
-        }
-        const int n_act = KB * H;
-        float* a1_base = A1_all.data();
-        float* neg1_buf = H1_all.data();
-        float* exp1_buf = A2_all.data();
-        for (int k = 0; k < K; ++k) {
-          for (int c = 0; c < H; ++c) {
-            size_t off = static_cast<size_t>(k * H + c) * B;
-            float* a_col = a1_base + off;
-            float* n_col = neg1_buf + off;
-            float bk = B1.val(c, k);
-            for (int bi = 0; bi < B; ++bi) {
-              float z = a_col[bi] + bk;
-              a_col[bi] = z;
-              n_col[bi] = std::clamp(-z, -20.0f, 20.0f);
-            }
-          }
-        }
-        math::vexp_f32(n_act, neg1_buf, exp1_buf);
-        for (int i = 0; i < n_act; ++i) {
-          neg1_buf[i] = a1_base[i] / (1.0f + exp1_buf[i]);
+        if (need_h) {
+          std::memset(tls.h_sum.data(), 0, static_cast<size_t>(B) * static_cast<size_t>(H) * sizeof(double));
         }
 
-        // Stride-1 Contiguous Pre-Layer-2 RMSNorm + R2 adapter
-        for (int k = 0; k < K; ++k) {
-          std::memset(ms_buf.data(), 0, static_cast<size_t>(B) * sizeof(float));
-          for (int c = 0; c < H; ++c) {
-            const float* h1_c = neg1_buf + static_cast<size_t>(k * H + c) * B;
-            for (int bi = 0; bi < B; ++bi) ms_buf[bi] += h1_c[bi] * h1_c[bi];
-          }
-          for (int bi = 0; bi < B; ++bi) inv_r_buf[bi] = 1.0f / std::sqrt(ms_buf[bi] * inv_H_f + 1e-5f);
-          for (int c = 0; c < H; ++c) {
-            const float* h1_c = neg1_buf + static_cast<size_t>(k * H + c) * B;
-            float* hn_c = H1_norm.data() + static_cast<size_t>(c) * KB + static_cast<size_t>(k) * B;
-            float r2v = R2.val(c, k);
-            for (int bi = 0; bi < B; ++bi) hn_c[bi] = h1_c[bi] * inv_r_buf[bi] * r2v;
-          }
-        }
+        float* buf0 = tls.buf0.data();
+        float* buf1 = tls.buf1.data();
+        float* buf2 = tls.buf2.data();
+        const float* g_ptr = use_film ? tls.Gamma_c.data() : nullptr;
+        const float* b_ptr = use_film ? (tls.Ctx_out.data() + static_cast<size_t>(H) * B) : nullptr;
 
-        math::gemm_f32_raw(false, false, KB, H, H,
-                           H1_norm.data(), KB, W2.val.data(), H,
-                           A2_all.data(), KB, w2_scale, 0.0f);
-        float* a2_base = A2_all.data();
-        float* neg2_buf = A1_all.data();
-        float* exp2_buf = H2_all.data();
-        for (int c = 0; c < H; ++c) {
-          float* a2_cbase = a2_base + static_cast<size_t>(c) * KB;
-          float* n2_cbase = neg2_buf + static_cast<size_t>(c) * KB;
-          for (int k = 0; k < K; ++k) {
-            float bk = B2.val(c, k);
-            size_t off = static_cast<size_t>(k) * B;
-            float* a2_col = a2_cbase + off;
-            float* n2_col = n2_cbase + off;
-            for (int bi = 0; bi < B; ++bi) {
-              float z = a2_col[bi] + bk;
-              a2_col[bi] = z;
-              n2_col[bi] = std::clamp(-z, -20.0f, 20.0f);
+        // 2. Pathway-sequential L2-resident ping-pong forward across k = 0..K-1
+        for (int k = 0; k < K; ++k) {
+          const float* w1_eff_k = bp.W1_eff.data() + static_cast<size_t>(k * H) * static_cast<size_t>(d_in);
+          math::gemm_f32_raw(false, false, B, H, d_in,
+                             tls.X_in.data(), B_ld, w1_eff_k, d_in,
+                             buf0, B_ld, w1_scale, 0.0f);
+
+          // Fused L1 SiLU + RMSNorm1 + R2: buf0 -> buf0 (H1), buf1 (H1_norm * R2)
+          trunk_detail::eval_fused_silu_skip_rmsnorm_r(
+              buf0, B_ld, nullptr, 0,
+              B1.val.col(k).data(), R2.val.col(k).data(),
+              buf0, B_ld, buf1, B_ld, B, H, inv_H_f);
+
+          // L2 GEMM: buf2 = w2_scale * buf1 @ W2
+          math::gemm_f32_raw(false, false, B, H, H,
+                             buf1, B_ld, W2.val.data(), H,
+                             buf2, B_ld, w2_scale, 0.0f);
+
+          if (n_layers >= 3) {
+            // Fused L2 SiLU + Skip(0.5*H1) + RMSNorm2 + R3: (buf2, buf0) -> buf0 (H2), buf1 (H2_norm * R3)
+            trunk_detail::eval_fused_silu_skip_rmsnorm_r(
+                buf2, B_ld, buf0, B_ld,
+                B2.val.col(k).data(), R3.val.col(k).data(),
+                buf0, B_ld, buf1, B_ld, B, H, inv_H_f);
+
+            // L3 GEMM: buf2 = w2_scale * buf1 @ W3
+            math::gemm_f32_raw(false, false, B, H, H,
+                               buf1, B_ld, W3.val.data(), H,
+                               buf2, B_ld, w2_scale, 0.0f);
+
+            // Fused L3 SiLU + FiLM + Skip(0.5*H2) in-place into buf2
+            trunk_detail::eval_fused_last_silu_film_skip(
+                buf2, B_ld, buf0, B_ld, B3.val.col(k).data(),
+                g_ptr, B, b_ptr, B, B, H);
+          } else {
+            // Fused L2 SiLU + FiLM + Skip(0.5*H1) in-place into buf2
+            trunk_detail::eval_fused_last_silu_film_skip(
+                buf2, B_ld, buf0, B_ld, B2.val.col(k).data(),
+                g_ptr, B, b_ptr, B, B, H);
+          }
+
+          // Output head into eta_k[k] (B x out_dim ColMajor)
+          float* ek_dst = tls.eta_k.data() + static_cast<size_t>(k) * static_cast<size_t>(B) * static_cast<size_t>(out_dim);
+          if (out_dim == 1) {
+            trunk_detail::head_fwd_dim1(buf2, B_ld, W_out[k].val.data(), b_out.val(0, k),
+                                        inv_sqrt_H, B, H, ek_dst);
+          } else {
+            math::gemm_f32_raw(false, false, B, out_dim, H,
+                               buf2, B_ld, W_out[k].val.data(), H,
+                               ek_dst, B, inv_sqrt_H, 0.0f);
+            for (int oc = 0; oc < out_dim; ++oc) {
+              const float bk = b_out.val(oc, k);
+              float* __restrict__ oc_p = ek_dst + static_cast<size_t>(oc) * B;
+              for (int bi = 0; bi < B; ++bi) oc_p[bi] += bk;
             }
           }
-        }
-        math::vexp_f32(n_act, neg2_buf, exp2_buf);
-        const Eigen::MatrixXf* H_last = &H2_all;
-        if (n_layers >= 3) {
-          for (int c = 0; c < H; ++c) {
-            const float* a2_cbase = a2_base + static_cast<size_t>(c) * KB;
-            float* h2_cbase = exp2_buf + static_cast<size_t>(c) * KB;
-            for (int k = 0; k < K; ++k) {
-              size_t off = static_cast<size_t>(k) * B;
-              const float* a2_col = a2_cbase + off;
-              const float* h1_col = neg1_buf + static_cast<size_t>(k * H + c) * B;
-              float* h2_col = h2_cbase + off;
-              for (int bi = 0; bi < B; ++bi) {
-                float s2 = a2_col[bi] / (1.0f + h2_col[bi]);
-                h2_col[bi] = s2 + 0.5f * h1_col[bi];
-              }
-            }
-          }
-          for (int k = 0; k < K; ++k) {
-            std::memset(ms_buf.data(), 0, static_cast<size_t>(B) * sizeof(float));
+
+          if (need_h) {
             for (int c = 0; c < H; ++c) {
-              const float* h2_c = H2_all.data() + static_cast<size_t>(c) * KB + static_cast<size_t>(k) * B;
-              for (int bi = 0; bi < B; ++bi) ms_buf[bi] += h2_c[bi] * h2_c[bi];
-            }
-            for (int bi = 0; bi < B; ++bi) inv_r_buf[bi] = 1.0f / std::sqrt(ms_buf[bi] * inv_H_f + 1e-5f);
-            for (int c = 0; c < H; ++c) {
-              const float* h2_c = H2_all.data() + static_cast<size_t>(c) * KB + static_cast<size_t>(k) * B;
-              float* hn2_c = H2_norm.data() + static_cast<size_t>(c) * KB + static_cast<size_t>(k) * B;
-              float r3v = R3.val(c, k);
-              for (int bi = 0; bi < B; ++bi) hn2_c[bi] = h2_c[bi] * inv_r_buf[bi] * r3v;
+              const float* __restrict__ hc = buf2 + static_cast<size_t>(c) * B_ld;
+              double* __restrict__ hs = tls.h_sum.data() + static_cast<size_t>(c) * B;
+              for (int bi = 0; bi < B; ++bi) hs[bi] += static_cast<double>(hc[bi]);
             }
           }
-          math::gemm_f32_raw(false, false, KB, H, H,
-                             H2_norm.data(), KB, W3.val.data(), H,
-                             A3_all.data(), KB, w2_scale, 0.0f);
-          float* a3_base = A3_all.data();
-          float* neg3_buf = A1_all.data();
-          float* exp3_buf = H3_all.data();
-          for (int c = 0; c < H; ++c) {
-            float* a3_cbase = a3_base + static_cast<size_t>(c) * KB;
-            float* n3_cbase = neg3_buf + static_cast<size_t>(c) * KB;
-            for (int k = 0; k < K; ++k) {
-              float bk = B3.val(c, k);
-              size_t off = static_cast<size_t>(k) * B;
-              float* a3_col = a3_cbase + off;
-              float* n3_col = n3_cbase + off;
-              for (int bi = 0; bi < B; ++bi) {
-                float z = a3_col[bi] + bk;
-                a3_col[bi] = z;
-                n3_col[bi] = std::clamp(-z, -20.0f, 20.0f);
-              }
-            }
-          }
-          math::vexp_f32(n_act, neg3_buf, exp3_buf);
-          for (int c = 0; c < H; ++c) {
-            const float* g_col = use_film ? (Gamma_c.data() + static_cast<size_t>(c) * B) : nullptr;
-            const float* b_col = use_film ? (Ctx_out.data() + static_cast<size_t>(H + c) * B) : nullptr;
-            const float* a3_cbase = a3_base + static_cast<size_t>(c) * KB;
-            const float* h2_cbase = H2_all.data() + static_cast<size_t>(c) * KB;
-            float* h3_cbase = exp3_buf + static_cast<size_t>(c) * KB;
-            for (int k = 0; k < K; ++k) {
-              size_t off = static_cast<size_t>(k) * B;
-              const float* a3_col = a3_cbase + off;
-              const float* h2_col = h2_cbase + off;
-              float* h3_col = h3_cbase + off;
-              if (use_film) {
-                for (int bi = 0; bi < B; ++bi) {
-                  float s3 = a3_col[bi] / (1.0f + h3_col[bi]);
-                  h3_col[bi] = s3 * (1.0f + g_col[bi]) + b_col[bi] + 0.5f * h2_col[bi];
-                }
-              } else {
-                for (int bi = 0; bi < B; ++bi) {
-                  float s3 = a3_col[bi] / (1.0f + h3_col[bi]);
-                  h3_col[bi] = s3 + 0.5f * h2_col[bi];
-                }
-              }
-            }
-          }
-          H_last = &H3_all;
-        } else {
-          for (int c = 0; c < H; ++c) {
-            const float* g_col = use_film ? (Gamma_c.data() + static_cast<size_t>(c) * B) : nullptr;
-            const float* b_col = use_film ? (Ctx_out.data() + static_cast<size_t>(H + c) * B) : nullptr;
-            const float* a2_cbase = a2_base + static_cast<size_t>(c) * KB;
-            float* h2_cbase = exp2_buf + static_cast<size_t>(c) * KB;
-            for (int k = 0; k < K; ++k) {
-              size_t off = static_cast<size_t>(k) * B;
-              const float* a2_col = a2_cbase + off;
-              const float* h1_col = neg1_buf + static_cast<size_t>(k * H + c) * B;
-              float* h2_col = h2_cbase + off;
-              if (use_film) {
-                for (int bi = 0; bi < B; ++bi) {
-                  float s2 = a2_col[bi] / (1.0f + h2_col[bi]);
-                  h2_col[bi] = s2 * (1.0f + g_col[bi]) + b_col[bi] + 0.5f * h1_col[bi];
-                }
-              } else {
-                for (int bi = 0; bi < B; ++bi) {
-                  float s2 = a2_col[bi] / (1.0f + h2_col[bi]);
-                  h2_col[bi] = s2 + 0.5f * h1_col[bi];
-                }
-              }
-            }
-          }
-        }
-        for (int k = 0; k < K; ++k) {
-          const float* h_k = H_last->data() + static_cast<size_t>(k) * B;
-          math::gemm_f32_raw(false, false, B, out_dim, H,
-                             h_k, KB, W_out[k].val.data(), H,
-                             Eta_all[k].data(), B, inv_sqrt_H, 0.0f);
         }
 
-        const double inv_K = 1.0 / static_cast<double>(K);
-        const double inv_out_d = 1.0 / static_cast<double>(out_dim);
-        for (int bi = 0; bi < B; ++bi) {
-          double var_acc = 0.0;
-          for (int oc = 0; oc < out_dim; ++oc) {
+        // 3. Finalize mean delta, epistemic sigma_nn, raw hidden state, and z_nn projection
+        const size_t k_stride_ek = static_cast<size_t>(B) * static_cast<size_t>(out_dim);
+        for (int oc = 0; oc < out_dim; ++oc) {
+          double* __restrict__ od_col = out_delta.col(oc).data() + st;
+          const size_t oc_off = static_cast<size_t>(oc) * B;
+          for (int bi = 0; bi < B; ++bi) {
             double dv = 0.0;
             for (int k = 0; k < K; ++k) {
-              dv += static_cast<double>(Eta_all[k].data()[static_cast<size_t>(oc) * B + bi] + b_out.val(oc, k));
+              dv += static_cast<double>(tls.eta_k[static_cast<size_t>(k) * k_stride_ek + oc_off + bi]);
             }
-            dv *= inv_K;
-            out_delta(st + bi, oc) = dv;
-            if (out_sigma_nn) {
+            od_col[bi] = dv * inv_K;
+          }
+        }
+        if (out_sigma_nn) {
+          double* __restrict__ sig_out = out_sigma_nn->data() + st;
+          for (int bi = 0; bi < B; ++bi) {
+            double var_acc = 0.0;
+            for (int oc = 0; oc < out_dim; ++oc) {
+              const double dv = out_delta(st + bi, oc);
+              const size_t oc_off = static_cast<size_t>(oc) * B + bi;
               for (int k = 0; k < K; ++k) {
-                double ek = static_cast<double>(Eta_all[k].data()[static_cast<size_t>(oc) * B + bi] + b_out.val(oc, k));
-                double diff = ek - dv;
+                double diff = static_cast<double>(tls.eta_k[static_cast<size_t>(k) * k_stride_ek + oc_off]) - dv;
                 var_acc += inv_K * diff * diff;
               }
             }
-          }
-          if (out_sigma_nn) {
-            (*out_sigma_nn)(st + bi) = std::sqrt(std::max(0.0, var_acc * inv_out_d));
-          }
-          if (out_h_raw || q_nn_use > 0) {
-            for (int c = 0; c < H; ++c) {
-              double hv = 0.0;
-              const float* h_col = H_last->data() + static_cast<size_t>(c) * KB + bi;
-              for (int k = 0; k < K; ++k) {
-                hv += static_cast<double>(h_col[static_cast<size_t>(k) * B]);
-              }
-              hv *= inv_K;
-              if (out_h_raw) (*out_h_raw)(st + bi, c) = hv;
-              if (q_nn_use > 0) Hc_chunk(bi, c) = hv - (*h_mean_f)(c);
-            }
+            sig_out[bi] = std::sqrt(std::max(0.0, var_acc * inv_out_d));
           }
         }
-        if (q_nn_use > 0) {
-          math::gemm_f64_raw(false, false, B, q_nn_use, H,
-                             Hc_chunk.data(), chunk, P_nn_f->data(), H,
-                             Z_chunk.data(), chunk, 1.0, 0.0);
-          for (int m = 0; m < q_nn_use; ++m) {
-            std::memcpy(out_z_nn->col(m).data() + st, Z_chunk.col(m).data(),
-                        static_cast<size_t>(B) * sizeof(double));
+        if (need_h) {
+          for (int c = 0; c < H; ++c) {
+            double* __restrict__ hs = tls.h_sum.data() + static_cast<size_t>(c) * B;
+            if (out_h_raw && q_nn_use > 0) {
+              double* __restrict__ hr = out_h_raw->col(c).data() + st;
+              const double hm = (*h_mean_f)(c);
+              for (int bi = 0; bi < B; ++bi) {
+                double hv = hs[bi] * inv_K;
+                hr[bi] = hv;
+                hs[bi] = hv - hm;
+              }
+            } else if (out_h_raw) {
+              double* __restrict__ hr = out_h_raw->col(c).data() + st;
+              for (int bi = 0; bi < B; ++bi) hr[bi] = hs[bi] * inv_K;
+            } else {
+              const double hm = (*h_mean_f)(c);
+              for (int bi = 0; bi < B; ++bi) hs[bi] = hs[bi] * inv_K - hm;
+            }
+          }
+          if (q_nn_use > 0) {
+            math::gemm_f64_raw(false, false, B, q_nn_use, H,
+                               tls.h_sum.data(), B, P_nn_f->data(), H,
+                               tls.z_chunk.data(), B, 1.0, 0.0);
+            for (int m = 0; m < q_nn_use; ++m) {
+              std::memcpy(out_z_nn->col(m).data() + st,
+                          tls.z_chunk.data() + static_cast<size_t>(m) * B,
+                          static_cast<size_t>(B) * sizeof(double));
+            }
           }
         }
       }
@@ -2598,19 +4248,24 @@ struct SubTrunk {
 #endif
 
     if (!use_metal_ok) {
-    // Pre-allocate deterministic slice-parallel workspaces (P8: slice_sz=128 when eff_batch>=512, hoisted)
+    const int n_thr_cpu = parallel_slices ? trunk_detail::trunk_omp_threads() : 1;
+    const bool use_kpar = (K >= 4);
+    const float keep_prob_in = (in_thresh_u24 > 0u) ? (1.0f / inv_keep_in) : 1.0f;
+
+    // Pre-allocate gradient container(s): 1 SliceGrad for K-parallel engine, max_slices only for K < 4 fallback
     const int kTrainSlice = (eff_batch >= 512) ? 128 : 64;
-    const int max_slice = parallel_slices ? std::min(eff_batch, kTrainSlice) : eff_batch;
-    const int max_slices = (eff_batch + max_slice - 1) / max_slice;
+    const int max_slice = (!use_kpar) ? std::min(eff_batch, kTrainSlice) : eff_batch;
+    const int max_slices = (!use_kpar) ? ((eff_batch + max_slice - 1) / max_slice) : 1;
     std::vector<SliceGrad> slice_grads(max_slices);
     for (int si = 0; si < max_slices; ++si) {
       slice_grads[si].allocate(K, H, d_in, d_ctx, out_dim, n_ple, ple_bins, n_per, k_freq, d_proj,
                                n_cat, cat_card, cat_dims, use_film, n_layers);
     }
 
-    // Build flat descriptor table for parallel SliceGrad reduce + global clip + AdamW + EMA
+    // Build flat descriptor table for deterministic norm2 + clip + AdamW + EMA
     std::vector<ParamSlot> slots;
-    auto push_slot = [&](math::AdamParam* p, auto get_grad, float lrm, float wdm) {
+    auto push_slot = [&](math::AdamParam* p, auto get_grad, float lrm, float wdm) -> int {
+      int idx = static_cast<int>(slots.size());
       ParamSlot s;
       s.param = p;
       s.lr_mult = lrm;
@@ -2619,104 +4274,923 @@ struct SubTrunk {
       s.s_grad.resize(max_slices);
       for (int si = 0; si < max_slices; ++si) s.s_grad[si] = get_grad(slice_grads[si]);
       slots.push_back(std::move(s));
+      return idx;
     };
-    push_slot(&W1, [](SliceGrad& sg) { return &sg.grad_W1; }, 1.0f, 1.0f);
-    push_slot(&B1, [](SliceGrad& sg) { return &sg.grad_B1; }, 1.0f, 0.0f);
-    push_slot(&R2, [](SliceGrad& sg) { return &sg.grad_R2; }, 1.0f, use_film ? 0.15f : 0.0f);
-    push_slot(&W2, [](SliceGrad& sg) { return &sg.grad_W2; }, 1.0f, 1.0f);
-    push_slot(&B2, [](SliceGrad& sg) { return &sg.grad_B2; }, 1.0f, 0.0f);
+    const int slot_W1 = push_slot(&W1, [](SliceGrad& sg) { return &sg.grad_W1; }, 1.0f, 1.0f);
+    const int slot_B1 = push_slot(&B1, [](SliceGrad& sg) { return &sg.grad_B1; }, 1.0f, 0.0f);
+    const int slot_R2 = push_slot(&R2, [](SliceGrad& sg) { return &sg.grad_R2; }, 1.0f, use_film ? 0.15f : 0.0f);
+    const int slot_W2 = push_slot(&W2, [](SliceGrad& sg) { return &sg.grad_W2; }, 1.0f, 1.0f);
+    const int slot_B2 = push_slot(&B2, [](SliceGrad& sg) { return &sg.grad_B2; }, 1.0f, 0.0f);
+    int slot_R3 = -1, slot_W3 = -1, slot_B3 = -1;
     if (n_layers >= 3) {
-      push_slot(&R3, [](SliceGrad& sg) { return &sg.grad_R3; }, 1.0f, use_film ? 0.15f : 0.0f);
-      push_slot(&W3, [](SliceGrad& sg) { return &sg.grad_W3; }, 1.0f, 1.0f);
-      push_slot(&B3, [](SliceGrad& sg) { return &sg.grad_B3; }, 1.0f, 0.0f);
+      slot_R3 = push_slot(&R3, [](SliceGrad& sg) { return &sg.grad_R3; }, 1.0f, use_film ? 0.15f : 0.0f);
+      slot_W3 = push_slot(&W3, [](SliceGrad& sg) { return &sg.grad_W3; }, 1.0f, 1.0f);
+      slot_B3 = push_slot(&B3, [](SliceGrad& sg) { return &sg.grad_B3; }, 1.0f, 0.0f);
     }
-    push_slot(&R_in, [](SliceGrad& sg) { return &sg.grad_R_in; }, use_film ? 0.5f : 1.0f, use_film ? 0.5f : 0.0f);
+    const int slot_R_in = push_slot(&R_in, [](SliceGrad& sg) { return &sg.grad_R_in; }, use_film ? 0.5f : 1.0f, use_film ? 0.5f : 0.0f);
+    int slot_Gamma = -1, slot_Beta = -1;
     if (use_film) {
-      push_slot(&Gamma_film, [](SliceGrad& sg) { return &sg.grad_Gamma; }, 0.5f, 1.0f);
-      push_slot(&Beta_film, [](SliceGrad& sg) { return &sg.grad_Beta; }, 0.5f, 1.0f);
+      slot_Gamma = push_slot(&Gamma_film, [](SliceGrad& sg) { return &sg.grad_Gamma; }, 0.5f, 1.0f);
+      slot_Beta = push_slot(&Beta_film, [](SliceGrad& sg) { return &sg.grad_Beta; }, 0.5f, 1.0f);
     }
-    push_slot(&b_out, [](SliceGrad& sg) { return &sg.grad_b_out; },
-              use_film ? static_cast<float>(0.40 * out_lr_scale) : 1.0f, 0.0f);
+    const int slot_b_out = push_slot(&b_out, [](SliceGrad& sg) { return &sg.grad_b_out; },
+                                     use_film ? static_cast<float>(0.40 * out_lr_scale) : 1.0f, 0.0f);
+    const int slot_W_out0 = static_cast<int>(slots.size());
     for (int k = 0; k < K; ++k) {
       push_slot(&W_out[k], [k](SliceGrad& sg) { return &sg.grad_W_out[k]; },
                 use_film ? static_cast<float>(0.65 * out_lr_scale) : 1.0f,
                 use_film ? 1.5f : 0.5f);
     }
+    int slot_ple_bias = -1, slot_ple_W0 = -1;
     if (n_ple > 0) {
-      push_slot(&ple_bias, [](SliceGrad& sg) { return &sg.grad_ple_bias; }, 1.0f, 0.0f);
+      slot_ple_bias = push_slot(&ple_bias, [](SliceGrad& sg) { return &sg.grad_ple_bias; }, 1.0f, 0.0f);
+      slot_ple_W0 = static_cast<int>(slots.size());
       for (int p = 0; p < n_ple; ++p) {
         push_slot(&ple_W[p], [p](SliceGrad& sg) { return &sg.grad_ple_W[p]; }, 1.0f, 1.0f);
       }
     }
+    int slot_per_bias = -1, slot_per_om = -1, slot_per_W0 = -1;
     if (n_per > 0) {
-      push_slot(&per_bias, [](SliceGrad& sg) { return &sg.grad_per_bias; }, 1.0f, 0.0f);
-      push_slot(&per_omega, [](SliceGrad& sg) { return &sg.grad_per_om; },
-                use_film ? 0.5f : 0.75f, use_film ? 1.0f : 0.0f);
+      slot_per_bias = push_slot(&per_bias, [](SliceGrad& sg) { return &sg.grad_per_bias; }, 1.0f, 0.0f);
+      slot_per_om = push_slot(&per_omega, [](SliceGrad& sg) { return &sg.grad_per_om; },
+                              use_film ? 0.5f : 0.75f, use_film ? 1.0f : 0.0f);
+      slot_per_W0 = static_cast<int>(slots.size());
       for (int u = 0; u < n_per; ++u) {
         push_slot(&per_W[u], [u](SliceGrad& sg) { return &sg.grad_per_W[u]; }, 1.0f, 1.0f);
       }
     }
+    int slot_cat0 = -1;
     if (n_cat > 0) {
+      slot_cat0 = static_cast<int>(slots.size());
       for (int c = 0; c < n_cat; ++c) {
         push_slot(&cat_E[c], [c](SliceGrad& sg) { return &sg.grad_cat_E[c]; }, 1.0f, 0.5f);
       }
     }
     const int n_slots = static_cast<int>(slots.size());
 
-    int n_thr_pool = 1;
-#ifdef _OPENMP
-    if (parallel_slices) n_thr_pool = std::max(1, omp_get_max_threads());
-#endif
-    std::vector<SliceWork> sw_pool(parallel_slices ? n_thr_pool : 1);
-    for (auto& sw_i : sw_pool) {
-      sw_i.allocate(max_slice, K, H, d_in, d_train, d_ctx, out_dim, n_ple, ple_bins, n_per, k_freq, d_proj, use_film, n_layers);
+    // Direct slots whose gradients are written directly by k-tasks (no cross-k reduction needed)
+    std::vector<int> direct_norm_slots;
+    direct_norm_slots.reserve(8 + K);
+    direct_norm_slots.push_back(slot_B1);
+    direct_norm_slots.push_back(slot_R2);
+    direct_norm_slots.push_back(slot_B2);
+    if (n_layers >= 3) {
+      direct_norm_slots.push_back(slot_R3);
+      direct_norm_slots.push_back(slot_B3);
     }
+    direct_norm_slots.push_back(slot_R_in);
+    direct_norm_slots.push_back(slot_b_out);
+    for (int k = 0; k < K; ++k) direct_norm_slots.push_back(slot_W_out0 + k);
+    const int n_direct_norm = static_cast<int>(direct_norm_slots.size());
+
+    // Non-W1/W2/W3 slots for Stage 4 AdamW+EMA update
+    std::vector<int> other_update_slots;
+    other_update_slots.reserve(n_slots);
+    for (int ti = 0; ti < n_slots; ++ti) {
+      if (ti != slot_W1 && ti != slot_W2 && ti != slot_W3) other_update_slots.push_back(ti);
+    }
+    const int n_other_update = static_cast<int>(other_update_slots.size());
+
+    // Hoisted K-parallel workspaces (or fallback SliceWork only if K < 4 && parallel_slices)
+    trunk_detail::EpochShuffledData shuf_data;
+    trunk_detail::KParBatchWork kpar_bw;
+    std::vector<trunk_detail::KParThreadScratch> kpar_tls;
+    std::vector<double> gamma_col_n2, beta_col_n2;
+    std::vector<SliceWork> sw_pool;
     BatchPrecomp bp_shared;
+
+    if (use_kpar) {
+      shuf_data.allocate(n_tr, d_static, n_ple, n_per, n_cat, d_ctx, out_dim, use_film, sample_weight != nullptr);
+      kpar_bw.allocate(eff_batch, K, H, d_in, d_train, d_ctx, n_ple, ple_bins, kPleEmb,
+                       n_per, k_freq, d_proj, use_film, n_layers, in_thresh_u24 > 0u);
+      int max_n_sub = 1, max_sub_step = eff_batch;
+      trunk_detail::compute_sub_batch_plan(eff_batch, max_n_sub, max_sub_step);
+      (void)max_n_sub;
+      (void)max_sub_step;
+      const int max_sub_ld = (std::min(eff_batch, 576) + 3) & ~3;
+      kpar_tls.resize(n_thr_cpu);
+      for (int t = 0; t < n_thr_cpu; ++t) {
+        kpar_tls[t].allocate(eff_batch, max_sub_ld, H, d_in, out_dim, n_ple, ple_bins, kPleEmb,
+                             n_per, k_freq, d_proj, use_film, n_layers, hid_thresh_u24 > 0u);
+      }
+      if (use_film) {
+        gamma_col_n2.assign(H, 0.0);
+        beta_col_n2.assign(H, 0.0);
+      }
+    } else {
+      sw_pool.resize(n_thr_cpu);
+      for (auto& sw_i : sw_pool) {
+        sw_i.allocate(max_slice, K, H, d_in, d_train, d_ctx, out_dim, n_ple, ple_bins, n_per, k_freq, d_proj, use_film, n_layers);
+      }
+    }
 
     auto apply_ema_to_model = [&]() {
       for (int ti = 0; ti < n_slots; ++ti) slots[ti].param->val = slots[ti].ema;
     };
 
+    const float inv_sqrt_din = 1.0f / std::sqrt(static_cast<float>(std::max(1, d_in)));
+    const float inv_sqrt_dctx = 1.0f / std::sqrt(static_cast<float>(std::max(1, d_ctx)));
+    const float inv_sqrt_H = 1.0f / std::sqrt(static_cast<float>(std::max(1, H)));
+    const float w1_scale = 1.55f * inv_sqrt_din;
+    const float w2_scale = 1.60f * inv_sqrt_H;
+    const float inv_H_f = 1.0f / static_cast<float>(std::max(1, H));
+    const double inv_K_d = 1.0 / static_cast<double>(K);
+
     for (int ep = 0; ep < cfg.max_epochs; ++ep) {
       if (cfg.has_deadline && ep > 0 && std::chrono::steady_clock::now() >= cfg.deadline) break;
       std::shuffle(perm.begin(), perm.end(), rng);
-      if (!parallel_slices) {
-        const int n_batches = (n_tr + eff_batch - 1) / eff_batch;
-        for (int b_idx = 0; b_idx < n_batches; ++b_idx) {
-          const int st = b_idx * eff_batch;
-          const int B = std::min(eff_batch, n_tr - st);
-          const float inv_b = 1.0f / static_cast<float>(B);
-          uint64_t b_salt = math::splitmix64(static_cast<uint64_t>(seed) ^
-                                             (static_cast<uint64_t>(fold_idx) << 32) ^
-                                             (static_cast<uint64_t>(ep) << 16) ^
-                                             static_cast<uint64_t>(b_idx));
-          bp_shared.build(*this, ple_mean, ple_mult);
-          compute_slice_grads(X_st_rm, ple_m_rm, ple_f_rm, X_per_rm, cat_b_rm, C_ctx_rm, ple_mean, ple_mult,
-                              bp_shared, y_work, base_work, &perm[st], B, inv_b, task, huber_delta,
-                              b_salt, in_thresh_u24, inv_keep_in, hid_thresh_u24, inv_keep_hid,
-                              sw_pool[0], slice_grads[0], sample_weight);
-          ++global_step;
-          ++adam_step;
-          double tot_n2 = 0.0;
-          for (int ti = 0; ti < n_slots; ++ti) tot_n2 += slots[ti].s_grad[0]->squaredNorm();
-          double tot_n = std::sqrt(tot_n2);
-          float clip_sc = (tot_n > 2.0 && std::isfinite(tot_n)) ? static_cast<float>(2.0 / tot_n) : 1.0f;
-          double cur_lr = cfg.lr * compute_lr_mult(ep, global_step);
-          double b1c = 1.0 - std::pow(beta1, adam_step);
-          double b2c = 1.0 - std::pow(beta2, global_step);
-          float cur_ema_decay = use_film ? kEmaDecay
-                                         : std::min(kDirEmaMax, static_cast<float>(global_step) /
-                                                                    static_cast<float>(global_step + 10));
-          for (int ti = 0; ti < n_slots; ++ti) {
-            Eigen::MatrixXf& g0 = *slots[ti].s_grad[0];
-            if (clip_sc < 1.0f) g0 *= clip_sc;
-            slots[ti].param->update(g0, cur_lr * slots[ti].lr_mult, beta1, beta2, eps,
-                                    b1c, b2c, eff_wd * slots[ti].wd_mult);
-            slots[ti].ema.noalias() = cur_ema_decay * slots[ti].ema + (1.0f - cur_ema_decay) * slots[ti].param->val;
+      const int n_batches = (n_tr + eff_batch - 1) / eff_batch;
+
+      if (use_kpar) {
+        shuf_data.shuffle_from(X_st_rm, ple_m_rm, ple_f_rm, X_per_rm, cat_b_rm, C_ctx_rm,
+                               y_work, base_work, sample_weight, perm,
+                               d_static, n_ple, n_per, n_cat, d_ctx, out_dim,
+                               use_film, parallel_slices && (n_thr_cpu > 1), n_thr_cpu);
+
+        SliceGrad& gtot = slice_grads[0];
+        const int base_step = global_step;
+        const int base_adam = adam_step;
+        float shared_clip_sc = 1.0f;
+        double shared_cur_lr = cfg.lr;
+        double shared_b1c = 1.0, shared_b2c = 1.0;
+        float shared_ema_decay = kEmaDecay;
+        const bool par_ep = parallel_slices && (n_thr_cpu > 1);
+        const int n_emb_tasks = n_ple + n_per + n_cat;
+        const int n_stage1_tasks = d_static + n_ple + n_per + n_cat;
+        const int per_col0_tr = n_ple * kPleEmb;
+        const int cat_col0_tr = per_col0_tr + n_per * d_proj;
+
+        // Precompute categorical column offsets inside d_train
+        std::vector<int> cat_tr_off(n_cat, 0);
+        {
+          int co = cat_col0_tr;
+          for (int c = 0; c < n_cat; ++c) {
+            cat_tr_off[c] = co;
+            co += cat_dims[c];
           }
         }
+
+#ifdef _OPENMP
+#pragma omp parallel num_threads(n_thr_cpu) if (par_ep)
+#endif
+        {
+          trunk_detail::ScopedSingleThreadBlas blas_guard;
+          int tid = 0;
+#ifdef _OPENMP
+          tid = par_ep ? std::min(n_thr_cpu - 1, omp_get_thread_num()) : 0;
+#endif
+          trunk_detail::KParThreadScratch& ts = kpar_tls[tid];
+
+          for (int b_idx = 0; b_idx < n_batches; ++b_idx) {
+            const int st = b_idx * eff_batch;
+            const int B = std::min(eff_batch, n_tr - st);
+            const int B_ld = (B + 3) & ~3;
+            const int in_mask_bytes = (B + 7) >> 3;
+            const float inv_b = 1.0f / static_cast<float>(B);
+            const double scale_loss = static_cast<double>(inv_b) * inv_K_d;
+            const uint64_t b_salt = math::splitmix64(static_cast<uint64_t>(seed) ^
+                                                     (static_cast<uint64_t>(fold_idx) << 32) ^
+                                                     (static_cast<uint64_t>(ep) << 16) ^
+                                                     static_cast<uint64_t>(b_idx));
+            int n_sub = 1, sub_step = B;
+            trunk_detail::compute_sub_batch_plan(B, n_sub, sub_step);
+
+            // Stage 1a: Rebuild tiny PLE prefix sums & FiLM packed context matrix
+            if (n_ple > 0 || use_film) {
+#ifdef _OPENMP
+#pragma omp single
+#endif
+              {
+                if (use_film) {
+                  for (int c = 0; c < H; ++c) {
+                    std::memcpy(kpar_bw.W_ctx_pack.col(c).data(), Gamma_film.val.col(c).data(),
+                                static_cast<size_t>(d_ctx) * sizeof(float));
+                    std::memcpy(kpar_bw.W_ctx_pack.col(H + c).data(), Beta_film.val.col(c).data(),
+                                static_cast<size_t>(d_ctx) * sizeof(float));
+                  }
+                }
+                if (n_ple > 0) {
+                  const int stride_p = (ple_bins + 1) * kPleEmb;
+                  std::fill(kpar_bw.ple_pref.begin(), kpar_bw.ple_pref.end(), 0.0f);
+                  for (int p = 0; p < n_ple; ++p) {
+                    const Eigen::MatrixXf& Wp = ple_W[p].val;
+                    float* pr = kpar_bw.ple_pref.data() + static_cast<size_t>(p) * stride_p;
+                    for (int c = 0; c < kPleEmb; ++c) {
+                      float acc = 0.0f;
+                      float b_shift = 0.0f;
+                      pr[c] = 0.0f;
+                      for (int mb = 0; mb < ple_bins; ++mb) {
+                        int idx = p * ple_bins + mb;
+                        float sw = ple_mult[idx] * Wp(mb, c);
+                        acc += sw;
+                        pr[(mb + 1) * kPleEmb + c] = acc;
+                        b_shift += ple_mean[idx] * sw;
+                      }
+                      kpar_bw.ple_beff[p * kPleEmb + c] = ple_bias.val(p, c) - b_shift;
+                    }
+                  }
+                }
+              }
+            }
+
+            // Stage 1b: Parallel shared input & embeddings forward into ColMajor X_in (B_ld x d_in)
+#ifdef _OPENMP
+#pragma omp for schedule(static) nowait
+#endif
+            for (int t_idx = 0; t_idx < n_stage1_tasks; ++t_idx) {
+              if (t_idx < d_static) {
+                const int c = t_idx;
+                float* __restrict__ dst = kpar_bw.X_in.data() + static_cast<size_t>(c) * B_ld;
+                if (shuf_data.use_xst_shuf) {
+                  std::memcpy(dst, shuf_data.X_st_shuf.col(c).data() + st, static_cast<size_t>(B) * sizeof(float));
+                } else {
+                  const int* pidx = perm.data() + st;
+                  for (int bi = 0; bi < B; ++bi) dst[bi] = X_st_rm(pidx[bi], c);
+                }
+                if (in_thresh_u24 > 0u) {
+                  trunk_detail::apply_col_drop_lowbias32(
+                      dst, B, perm.data() + st, in_thresh_u24, inv_keep_in, b_salt, 1u, static_cast<uint32_t>(c), nullptr);
+                }
+              } else if (t_idx < d_static + n_ple) {
+                const int p = t_idx - d_static;
+                const int stride_p = (ple_bins + 1) * kPleEmb;
+                const float* pr = kpar_bw.ple_pref.data() + static_cast<size_t>(p) * stride_p;
+                const float* wm_p = ple_W[p].val.data();
+                const float* pm_c = ple_mult.data() + p * ple_bins;
+                const uint8_t* m_col = shuf_data.ple_m_shuf.col(p).data() + st;
+                const float* f_col = shuf_data.ple_f_shuf.col(p).data() + st;
+                for (int c = 0; c < kPleEmb; ++c) {
+                  const int tr_col = p * kPleEmb + c;
+                  const float be = kpar_bw.ple_beff[tr_col];
+                  const float* wm_c = wm_p + static_cast<size_t>(c) * ple_bins;
+                  float* __restrict__ dst = kpar_bw.X_in.data() + static_cast<size_t>(d_static + tr_col) * B_ld;
+                  float* __restrict__ sig_dst = kpar_bw.X_ple_sig.data() + static_cast<size_t>(tr_col) * B_ld;
+                  for (int bi = 0; bi < B; ++bi) {
+                    const uint8_t ms = m_col[bi];
+                    dst[bi] = (ms >= ple_bins)
+                                  ? be
+                                  : (be + pr[ms * kPleEmb + c] + f_col[bi] * pm_c[ms] * wm_c[ms]);
+                  }
+                  int bi = 0;
+#if defined(__aarch64__)
+                  for (; bi + 3 < B; bi += 4) {
+                    float32x4_t zv = vld1q_f32(dst + bi);
+                    float32x4_t sg = trunk_detail::vfast_sigmoid_clamped20_f32(zv);
+                    vst1q_f32(sig_dst + bi, sg);
+                    vst1q_f32(dst + bi, vmulq_f32(zv, sg));
+                  }
+#endif
+                  for (; bi < B; ++bi) {
+                    float z = dst[bi];
+                    float sg = trunk_detail::fast_sigmoid_clamped20(z);
+                    sig_dst[bi] = sg;
+                    dst[bi] = z * sg;
+                  }
+                  if (in_thresh_u24 > 0u) {
+                    uint8_t* m_out = kpar_bw.in_mask_tr.data() + static_cast<size_t>(tr_col) * in_mask_bytes;
+                    trunk_detail::apply_col_drop_lowbias32(
+                        dst, B, perm.data() + st, in_thresh_u24, inv_keep_in, b_salt, 1u, static_cast<uint32_t>(d_static + tr_col), m_out);
+                  }
+                }
+              } else if (t_idx < d_static + n_ple + n_per) {
+                const int u = t_idx - d_static - n_ple;
+                const float* xp = shuf_data.X_per_shuf.col(u).data() + st;
+                const int tr_col0 = per_col0_tr + u * d_proj;
+                float* out_u = kpar_bw.X_in.data() + static_cast<size_t>(d_static + tr_col0) * B_ld;
+                float* sig_u = kpar_bw.cache_Ps[u].data();
+                trunk_detail::periodic_feature_fwd(
+                    xp, B, k_freq, d_proj,
+                    &per_omega.val(u, 0), static_cast<int>(per_omega.val.outerStride()),
+                    per_W[u].val.data(),
+                    &per_bias.val(u, 0), static_cast<int>(per_bias.val.outerStride()),
+                    ts.per_th.data(), kpar_bw.cache_CS[u].data(), ts.per_pre.data(),
+                    out_u, B_ld, sig_u, B_ld);
+                if (in_thresh_u24 > 0u) {
+                  for (int c = 0; c < d_proj; ++c) {
+                    const int tr_col = tr_col0 + c;
+                    float* dst_c = out_u + static_cast<size_t>(c) * B_ld;
+                    uint8_t* m_out = kpar_bw.in_mask_tr.data() + static_cast<size_t>(tr_col) * in_mask_bytes;
+                    trunk_detail::apply_col_drop_lowbias32(
+                        dst_c, B, perm.data() + st, in_thresh_u24, inv_keep_in, b_salt, 1u, static_cast<uint32_t>(d_static + tr_col), m_out);
+                  }
+                }
+              } else {
+                const int c = t_idx - d_static - n_ple - n_per;
+                const int dm = cat_dims[c];
+                const int crd = cat_card[c];
+                const int tr_col0 = cat_tr_off[c];
+                const Eigen::MatrixXf& Ec = cat_E[c].val;
+                const uint8_t* cb_col = shuf_data.cat_b_shuf.col(c).data() + st;
+                for (int u = 0; u < dm; ++u) {
+                  const int tr_col = tr_col0 + u;
+                  const float* e_col = Ec.col(u).data();
+                  float* __restrict__ dst = kpar_bw.X_in.data() + static_cast<size_t>(d_static + tr_col) * B_ld;
+                  for (int bi = 0; bi < B; ++bi) {
+                    int slot = std::min(static_cast<int>(cb_col[bi]), crd - 1);
+                    dst[bi] = e_col[slot];
+                  }
+                  if (in_thresh_u24 > 0u) {
+                    uint8_t* m_out = kpar_bw.in_mask_tr.data() + static_cast<size_t>(tr_col) * in_mask_bytes;
+                    trunk_detail::apply_col_drop_lowbias32(
+                        dst, B, perm.data() + st, in_thresh_u24, inv_keep_in, b_salt, 1u, static_cast<uint32_t>(d_static + tr_col), m_out);
+                  }
+                }
+              }
+            }
+
+            // FiLM forward in parallel across column blocks (nowait -> shared Barrier 1)
+            if (use_film) {
+              constexpr int kCtxBlk = 32;
+              const int n_cblk = (2 * H + kCtxBlk - 1) / kCtxBlk;
+#ifdef _OPENMP
+#pragma omp for schedule(static) nowait
+#endif
+              for (int cb = 0; cb < n_cblk; ++cb) {
+                const int c0 = cb * kCtxBlk;
+                const int cn = std::min(kCtxBlk, 2 * H - c0);
+                math::gemm_f32_raw(false, false, B, cn, d_ctx,
+                                   shuf_data.C_ctx_shuf.data() + st, n_tr,
+                                   kpar_bw.W_ctx_pack.data() + static_cast<size_t>(c0) * d_ctx, d_ctx,
+                                   kpar_bw.Ctx_out.data() + static_cast<size_t>(c0) * B_ld, B_ld,
+                                   inv_sqrt_dctx, 0.0f);
+                if (c0 < H) {
+                  const int g_end = std::min(H, c0 + cn);
+                  for (int c = c0; c < g_end; ++c) {
+                    math::vtanh_f32(B,
+                                    kpar_bw.Ctx_out.data() + static_cast<size_t>(c) * B_ld,
+                                    kpar_bw.Gamma_b.data() + static_cast<size_t>(c) * B_ld);
+                  }
+                }
+              }
+            }
+
+#ifdef _OPENMP
+#pragma omp barrier
+#endif
+
+            // Stage 2: K-Parallel independent Forward -> Loss -> Backward per pathway k = 0..K-1
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 1)
+#endif
+            for (int k = 0; k < K; ++k) {
+              // Build L2-resident W1_eff_tmp = diag(R_in[:,k]) * W1 ONCE per pathway k (reused across sub-batches!)
+              const float* __restrict__ rk = R_in.val.col(k).data();
+              for (int h = 0; h < H; ++h) {
+                const float* __restrict__ w1h = W1.val.col(h).data();
+                float* __restrict__ dst = ts.W1_eff_tmp.data() + static_cast<size_t>(h) * d_in;
+                for (int d = 0; d < d_in; ++d) dst[d] = w1h[d] * rk[d];
+              }
+
+              std::memset(ts.gb1_acc.data(), 0, static_cast<size_t>(H) * sizeof(float));
+              std::memset(ts.gb2_acc.data(), 0, static_cast<size_t>(H) * sizeof(float));
+              std::memset(ts.gr2_acc.data(), 0, static_cast<size_t>(H) * sizeof(float));
+              if (n_layers >= 3) {
+                std::memset(ts.gb3_acc.data(), 0, static_cast<size_t>(H) * sizeof(float));
+                std::memset(ts.gr3_acc.data(), 0, static_cast<size_t>(H) * sizeof(float));
+              }
+              if (out_dim == 1) {
+                gtot.grad_W_out[k].setZero();
+                gtot.grad_b_out(0, k) = 0.0f;
+              } else {
+                for (int oc = 0; oc < out_dim; ++oc) gtot.grad_b_out(oc, k) = 0.0f;
+              }
+
+              for (int s = 0; s < n_sub; ++s) {
+                const int s_off = s * sub_step;
+                if (s_off >= B) break;
+                const int Bs = std::min(sub_step, B - s_off);
+                const int sub_ld = (Bs + 3) & ~3;
+                const int mask_bytes = (Bs + 7) >> 3;
+                const float beta_acc = (s == 0) ? 0.0f : 1.0f;
+                const int row0 = st + s_off;
+
+                // --- Forward L1 ---
+                math::gemm_f32_raw(false, false, Bs, H, d_in,
+                                   kpar_bw.X_in.data() + s_off, B_ld,
+                                   ts.W1_eff_tmp.data(), d_in,
+                                   ts.H1.data(), sub_ld, w1_scale, 0.0f);
+
+                trunk_detail::train_fused_silu_skip_rmsnorm_drop_r_fwd(
+                    ts.H1.data(), sub_ld, nullptr, 0,
+                    B1.val.col(k).data(), R2.val.col(k).data(),
+                    ts.H1.data(), sub_ld, ts.sig1.data(), sub_ld,
+                    ts.H1_drop.data(), sub_ld, ts.rms_inv1.data(),
+                    (hid_thresh_u24 > 0u) ? ts.mask1.data() : nullptr, mask_bytes,
+                    Bs, H, inv_H_f, perm.data() + row0, hid_thresh_u24, inv_keep_hid,
+                    b_salt, 2u, static_cast<uint32_t>(k));
+
+                // --- Forward L2 ---
+                const float* g_sub = use_film ? (kpar_bw.Gamma_b.data() + s_off) : nullptr;
+                const float* b_sub = use_film ? (kpar_bw.Ctx_out.data() + static_cast<size_t>(H) * B_ld + s_off) : nullptr;
+                if (n_layers >= 3) {
+                  math::gemm_f32_raw(false, false, Bs, H, H,
+                                     ts.H1_drop.data(), sub_ld, W2.val.data(), H,
+                                     ts.H2.data(), sub_ld, w2_scale, 0.0f);
+
+                  trunk_detail::train_fused_silu_skip_rmsnorm_drop_r_fwd(
+                      ts.H2.data(), sub_ld, ts.H1.data(), sub_ld,
+                      B2.val.col(k).data(), R3.val.col(k).data(),
+                      ts.H2.data(), sub_ld, ts.sig2.data(), sub_ld,
+                      ts.H2_r3_drop.data(), sub_ld, ts.rms_inv2.data(),
+                      (hid_thresh_u24 > 0u) ? ts.mask2.data() : nullptr, mask_bytes,
+                      Bs, H, inv_H_f, perm.data() + row0, hid_thresh_u24, inv_keep_hid,
+                      b_salt, 3u, static_cast<uint32_t>(k));
+
+                  // --- Forward L3 ---
+                  math::gemm_f32_raw(false, false, Bs, H, H,
+                                     ts.H2_r3_drop.data(), sub_ld, W3.val.data(), H,
+                                     ts.delta_a.data(), sub_ld, w2_scale, 0.0f);
+
+                  trunk_detail::train_fused_last_silu_film_skip_drop_fwd(
+                      ts.delta_a.data(), sub_ld, ts.H2.data(), sub_ld,
+                      B3.val.col(k).data(), g_sub, B_ld, b_sub, B_ld,
+                      ts.sig_last.data(), sub_ld, ts.S_last.data(), sub_ld,
+                      ts.H_last_drop.data(), sub_ld,
+                      (hid_thresh_u24 > 0u) ? ts.mask3.data() : nullptr, mask_bytes,
+                      Bs, H, perm.data() + row0, hid_thresh_u24, inv_keep_hid,
+                      b_salt, 4u, static_cast<uint32_t>(k));
+                } else {
+                  math::gemm_f32_raw(false, false, Bs, H, H,
+                                     ts.H1_drop.data(), sub_ld, W2.val.data(), H,
+                                     ts.delta_a.data(), sub_ld, w2_scale, 0.0f);
+
+                  trunk_detail::train_fused_last_silu_film_skip_drop_fwd(
+                      ts.delta_a.data(), sub_ld, ts.H1.data(), sub_ld,
+                      B2.val.col(k).data(), g_sub, B_ld, b_sub, B_ld,
+                      ts.sig_last.data(), sub_ld, ts.S_last.data(), sub_ld,
+                      ts.H_last_drop.data(), sub_ld,
+                      (hid_thresh_u24 > 0u) ? ts.mask2.data() : nullptr, mask_bytes,
+                      Bs, H, perm.data() + row0, hid_thresh_u24, inv_keep_hid,
+                      b_salt, 3u, static_cast<uint32_t>(k));
+                }
+
+                // --- Forward Head ---
+                if (out_dim == 1) {
+                  trunk_detail::head_fwd_dim1(ts.H_last_drop.data(), sub_ld, W_out[k].val.data(),
+                                              b_out.val(0, k), inv_sqrt_H, Bs, H, ts.Eta_tmp.data());
+                } else {
+                  math::gemm_f32_raw(false, false, Bs, out_dim, H,
+                                     ts.H_last_drop.data(), sub_ld, W_out[k].val.data(), H,
+                                     ts.Eta_tmp.data(), Bs, inv_sqrt_H, 0.0f);
+                  for (int oc = 0; oc < out_dim; ++oc) {
+                    const float bk = b_out.val(oc, k);
+                    float* __restrict__ ep_oc = ts.Eta_tmp.data() + static_cast<size_t>(oc) * Bs;
+                    for (int bi = 0; bi < Bs; ++bi) ep_oc[bi] += bk;
+                  }
+                }
+
+                // --- Independent Per-Pathway Loss Backward ---
+                const double* y_p = shuf_data.y_shuf.data() + row0;
+                const double* sw_p = sample_weight ? (shuf_data.sw_shuf.data() + row0) : nullptr;
+                if (task == TaskType::Regression) {
+                  const double* b_p = shuf_data.base_shuf.col(0).data() + row0;
+                  const double inv_hd = 1.0 / huber_delta;
+                  for (int bi = 0; bi < Bs; ++bi) {
+                    const double wi = sw_p ? sw_p[bi] : 1.0;
+                    const double err_k = b_p[bi] + static_cast<double>(ts.Eta_tmp[bi]) - y_p[bi];
+                    const double ratio_k = err_k * inv_hd;
+                    ts.dEta_tmp[bi] = static_cast<float>(wi * (err_k / std::sqrt(1.0 + ratio_k * ratio_k)) * scale_loss);
+                  }
+                } else if (task == TaskType::Binary) {
+                  const double* b_p = shuf_data.base_shuf.col(0).data() + row0;
+                  for (int bi = 0; bi < Bs; ++bi) {
+                    double eta = std::clamp(b_p[bi] + static_cast<double>(ts.Eta_tmp[bi]), -30.0, 30.0);
+                    ts.loss_exp_buf[bi] = -eta;
+                  }
+                  math::vexp_f64(Bs, ts.loss_exp_buf.data(), ts.loss_exp_buf.data());
+                  for (int bi = 0; bi < Bs; ++bi) {
+                    const double wi = sw_p ? sw_p[bi] : 1.0;
+                    const double p = 1.0 / (1.0 + ts.loss_exp_buf[bi]);
+                    ts.dEta_tmp[bi] = static_cast<float>(wi * (p - y_p[bi]) * scale_loss);
+                  }
+                } else {
+                  double* e_tmp = ts.e_tmp.data();
+                  for (int bi = 0; bi < Bs; ++bi) {
+                    const double wi = sw_p ? sw_p[bi] : 1.0;
+                    const int cls = std::clamp(static_cast<int>(std::llround(y_p[bi])), 0, out_dim - 1);
+                    double max_e = -std::numeric_limits<double>::infinity();
+                    for (int oc = 0; oc < out_dim; ++oc) {
+                      double ev = shuf_data.base_shuf(row0 + bi, oc) +
+                                  static_cast<double>(ts.Eta_tmp[static_cast<size_t>(oc) * Bs + bi]);
+                      e_tmp[oc] = ev;
+                      if (ev > max_e) max_e = ev;
+                    }
+                    double se = 0.0;
+                    for (int oc = 0; oc < out_dim; ++oc) {
+                      e_tmp[oc] = std::exp(std::clamp(e_tmp[oc] - max_e, -60.0, 0.0));
+                      se += e_tmp[oc];
+                    }
+                    const double inv_se = (se > 0.0) ? (1.0 / se) : (1.0 / out_dim);
+                    for (int oc = 0; oc < out_dim; ++oc) {
+                      ts.dEta_tmp[static_cast<size_t>(oc) * Bs + bi] =
+                          static_cast<float>(wi * (e_tmp[oc] * inv_se - ((oc == cls) ? 1.0 : 0.0)) * scale_loss);
+                    }
+                  }
+                }
+
+                // --- Backward Head + Last Drop + FiLM + Last SiLU ---
+                const uint8_t* mask_last = (hid_thresh_u24 > 0u)
+                                               ? ((n_layers >= 3) ? ts.mask3.data() : ts.mask2.data())
+                                               : nullptr;
+                float* gb_last_ptr = (n_layers >= 3) ? ts.gb3_acc.data() : ts.gb2_acc.data();
+                if (out_dim == 1) {
+                  float gb_out_ref = gtot.grad_b_out(0, k);
+                  trunk_detail::train_fused_head_drop_film_silu_bwd_dim1(
+                      ts.H_last_drop.data(), sub_ld, ts.dEta_tmp.data(),
+                      W_out[k].val.data(), inv_sqrt_H,
+                      ts.sig_last.data(), sub_ld, ts.S_last.data(), sub_ld,
+                      g_sub, B_ld, mask_last, mask_bytes,
+                      hid_thresh_u24 > 0u, inv_keep_hid,
+                      ts.delta_a.data(), sub_ld, ts.delta_b.data(), sub_ld,
+                      use_film ? ts.dCtx_sub.data() : nullptr, sub_ld,
+                      gtot.grad_W_out[k].data(), gb_last_ptr, gb_out_ref, Bs, H);
+                  gtot.grad_b_out(0, k) = gb_out_ref;
+                } else {
+                  math::gemm_f32_raw(true, false, H, out_dim, Bs,
+                                     ts.H_last_drop.data(), sub_ld, ts.dEta_tmp.data(), Bs,
+                                     gtot.grad_W_out[k].data(), H, inv_sqrt_H, beta_acc);
+                  for (int oc = 0; oc < out_dim; ++oc) {
+                    float sb = 0.0f;
+                    const float* de = ts.dEta_tmp.data() + static_cast<size_t>(oc) * Bs;
+                    for (int bi = 0; bi < Bs; ++bi) sb += de[bi];
+                    gtot.grad_b_out(oc, k) += sb;
+                  }
+                  math::gemm_f32_raw(false, true, Bs, H, out_dim,
+                                     ts.dEta_tmp.data(), Bs, W_out[k].val.data(), H,
+                                     ts.delta_a.data(), sub_ld, inv_sqrt_H, 0.0f);
+                  trunk_detail::train_fused_drop_film_silu_bwd_general(
+                      ts.delta_a.data(), sub_ld, ts.sig_last.data(), sub_ld, ts.S_last.data(), sub_ld,
+                      g_sub, B_ld, mask_last, mask_bytes,
+                      hid_thresh_u24 > 0u, inv_keep_hid,
+                      ts.delta_b.data(), sub_ld,
+                      use_film ? ts.dCtx_sub.data() : nullptr, sub_ld,
+                      gb_last_ptr, Bs, H);
+                }
+
+                if (use_film) {
+                  math::gemm_f32_raw(true, false, d_ctx, 2 * H, Bs,
+                                     shuf_data.C_ctx_shuf.data() + row0, n_tr,
+                                     ts.dCtx_sub.data(), sub_ld,
+                                     kpar_bw.grad_ctx_k[k].data(), d_ctx, inv_sqrt_dctx, beta_acc);
+                }
+
+                // --- Backward L3 (when n_layers >= 3) ---
+                if (n_layers >= 3) {
+                  math::gemm_f32_raw(true, false, H, H, Bs,
+                                     ts.H2_r3_drop.data(), sub_ld, ts.delta_b.data(), sub_ld,
+                                     kpar_bw.grad_W3_k[k].data(), H, w2_scale, beta_acc);
+                  // Overwrite now-dead H2_r3_drop with dH2_norm
+                  math::gemm_f32_raw(false, true, Bs, H, H,
+                                     ts.delta_b.data(), sub_ld, W3.val.data(), H,
+                                     ts.H2_r3_drop.data(), sub_ld, w2_scale, 0.0f);
+
+                  trunk_detail::train_fused_rmsnorm_r_drop_skip_silu_bwd(
+                      ts.H2_r3_drop.data(), sub_ld, ts.H2.data(), sub_ld, ts.H1.data(), sub_ld,
+                      ts.sig2.data(), sub_ld, ts.delta_a.data(), sub_ld,
+                      ts.rms_inv2.data(), R3.val.col(k).data(),
+                      (hid_thresh_u24 > 0u) ? ts.mask2.data() : nullptr, mask_bytes,
+                      hid_thresh_u24 > 0u, inv_keep_hid,
+                      ts.delta_a.data(), sub_ld, ts.delta_b.data(), sub_ld,
+                      ts.gr3_acc.data(), ts.gb2_acc.data(), Bs, H, inv_H_f);
+                }
+
+                // --- Backward L2 ---
+                math::gemm_f32_raw(true, false, H, H, Bs,
+                                   ts.H1_drop.data(), sub_ld, ts.delta_b.data(), sub_ld,
+                                   kpar_bw.grad_W2_k[k].data(), H, w2_scale, beta_acc);
+                // Overwrite now-dead H1_drop with dH1_norm
+                math::gemm_f32_raw(false, true, Bs, H, H,
+                                   ts.delta_b.data(), sub_ld, W2.val.data(), H,
+                                   ts.H1_drop.data(), sub_ld, w2_scale, 0.0f);
+
+                trunk_detail::train_fused_rmsnorm_r_drop_skip_silu_bwd(
+                    ts.H1_drop.data(), sub_ld, ts.H1.data(), sub_ld, nullptr, 0,
+                    ts.sig1.data(), sub_ld, ts.delta_a.data(), sub_ld,
+                    ts.rms_inv1.data(), R2.val.col(k).data(),
+                    (hid_thresh_u24 > 0u) ? ts.mask1.data() : nullptr, mask_bytes,
+                    hid_thresh_u24 > 0u, inv_keep_hid,
+                    nullptr, 0, ts.delta_b.data(), sub_ld,
+                    ts.gr2_acc.data(), ts.gb1_acc.data(), Bs, H, inv_H_f);
+
+                // --- Backward L1 ---
+                math::gemm_f32_raw(true, false, d_in, H, Bs,
+                                   kpar_bw.X_in.data() + s_off, B_ld,
+                                   ts.delta_b.data(), sub_ld,
+                                   ts.grad_W1_eff_tmp.data(), d_in, w1_scale, beta_acc);
+
+                if (d_train > 0) {
+                  math::gemm_f32_raw(false, true, Bs, d_train, H,
+                                     ts.delta_b.data(), sub_ld,
+                                     ts.W1_eff_tmp.data() + d_static, d_in,
+                                     kpar_bw.dX_tr_k[k].data() + s_off, B_ld, w1_scale, 0.0f);
+                }
+              } // end sub-batch s loop
+
+              // Unpack L1 grad_W1_eff_tmp into grad_W1_k[k] and grad_R_in[:, k]
+              float* __restrict__ grk = gtot.grad_R_in.col(k).data();
+              std::memset(grk, 0, static_cast<size_t>(d_in) * sizeof(float));
+              for (int h = 0; h < H; ++h) {
+                const float* __restrict__ ge = ts.grad_W1_eff_tmp.data() + static_cast<size_t>(h) * d_in;
+                float* __restrict__ gw1 = kpar_bw.grad_W1_k[k].col(h).data();
+                const float* __restrict__ w1h = W1.val.col(h).data();
+                for (int d = 0; d < d_in; ++d) {
+                  const float gv = ge[d];
+                  gw1[d] = gv * rk[d];
+                  grk[d] += gv * w1h[d];
+                }
+              }
+              std::memcpy(gtot.grad_B1.col(k).data(), ts.gb1_acc.data(), static_cast<size_t>(H) * sizeof(float));
+              std::memcpy(gtot.grad_B2.col(k).data(), ts.gb2_acc.data(), static_cast<size_t>(H) * sizeof(float));
+              std::memcpy(gtot.grad_R2.col(k).data(), ts.gr2_acc.data(), static_cast<size_t>(H) * sizeof(float));
+              if (n_layers >= 3) {
+                std::memcpy(gtot.grad_B3.col(k).data(), ts.gb3_acc.data(), static_cast<size_t>(H) * sizeof(float));
+                std::memcpy(gtot.grad_R3.col(k).data(), ts.gr3_acc.data(), static_cast<size_t>(H) * sizeof(float));
+              }
+            } // end K-parallel for (implicit barrier)
+
+            // Stage 3a: Deterministic fixed-order k=0..K-1 reduction of W1, W2, W3, FiLM
+#ifdef _OPENMP
+#pragma omp for schedule(static) nowait
+#endif
+            for (int h = 0; h < H; ++h) {
+              {
+                float* __restrict__ dst = gtot.grad_W1.col(h).data();
+                std::memcpy(dst, kpar_bw.grad_W1_k[0].col(h).data(), static_cast<size_t>(d_in) * sizeof(float));
+                for (int k = 1; k < K; ++k) {
+                  const float* __restrict__ src = kpar_bw.grad_W1_k[k].col(h).data();
+                  for (int d = 0; d < d_in; ++d) dst[d] += src[d];
+                }
+                double cn2 = 0.0;
+                for (int d = 0; d < d_in; ++d) cn2 += static_cast<double>(dst[d]) * static_cast<double>(dst[d]);
+                kpar_bw.w1_col_n2[h] = cn2;
+              }
+              {
+                float* __restrict__ dst = gtot.grad_W2.col(h).data();
+                std::memcpy(dst, kpar_bw.grad_W2_k[0].col(h).data(), static_cast<size_t>(H) * sizeof(float));
+                for (int k = 1; k < K; ++k) {
+                  const float* __restrict__ src = kpar_bw.grad_W2_k[k].col(h).data();
+                  for (int d = 0; d < H; ++d) dst[d] += src[d];
+                }
+                double cn2 = 0.0;
+                for (int d = 0; d < H; ++d) cn2 += static_cast<double>(dst[d]) * static_cast<double>(dst[d]);
+                kpar_bw.w2_col_n2[h] = cn2;
+              }
+              if (n_layers >= 3) {
+                float* __restrict__ dst = gtot.grad_W3.col(h).data();
+                std::memcpy(dst, kpar_bw.grad_W3_k[0].col(h).data(), static_cast<size_t>(H) * sizeof(float));
+                for (int k = 1; k < K; ++k) {
+                  const float* __restrict__ src = kpar_bw.grad_W3_k[k].col(h).data();
+                  for (int d = 0; d < H; ++d) dst[d] += src[d];
+                }
+                double cn2 = 0.0;
+                for (int d = 0; d < H; ++d) cn2 += static_cast<double>(dst[d]) * static_cast<double>(dst[d]);
+                kpar_bw.w3_col_n2[h] = cn2;
+              }
+              if (use_film) {
+                float* __restrict__ dg = gtot.grad_Gamma.col(h).data();
+                float* __restrict__ db = gtot.grad_Beta.col(h).data();
+                std::memcpy(dg, kpar_bw.grad_ctx_k[0].col(h).data(), static_cast<size_t>(d_ctx) * sizeof(float));
+                std::memcpy(db, kpar_bw.grad_ctx_k[0].col(H + h).data(), static_cast<size_t>(d_ctx) * sizeof(float));
+                for (int k = 1; k < K; ++k) {
+                  const float* __restrict__ sg = kpar_bw.grad_ctx_k[k].col(h).data();
+                  const float* __restrict__ sb = kpar_bw.grad_ctx_k[k].col(H + h).data();
+                  for (int d = 0; d < d_ctx; ++d) { dg[d] += sg[d]; db[d] += sb[d]; }
+                }
+                double gn2 = 0.0, bn2 = 0.0;
+                for (int d = 0; d < d_ctx; ++d) {
+                  gn2 += static_cast<double>(dg[d]) * static_cast<double>(dg[d]);
+                  bn2 += static_cast<double>(db[d]) * static_cast<double>(db[d]);
+                }
+                gamma_col_n2[h] = gn2;
+                beta_col_n2[h] = bn2;
+              }
+            }
+
+            // Stage 3b: Parallel embedding backward (fused deterministic dX_tr_k reduction + PLE/Per/Cat bwd)
+            if (n_emb_tasks > 0) {
+              auto reduce_tr_col = [&](int tr_col, float* __restrict__ dst_dx) noexcept {
+                const size_t col_off = static_cast<size_t>(tr_col) * B_ld;
+                std::memcpy(dst_dx, kpar_bw.dX_tr_k[0].data() + col_off, static_cast<size_t>(B) * sizeof(float));
+                for (int k = 1; k < K; ++k) {
+                  const float* __restrict__ src = kpar_bw.dX_tr_k[k].data() + col_off;
+                  for (int bi = 0; bi < B; ++bi) dst_dx[bi] += src[bi];
+                }
+                if (in_thresh_u24 > 0u) {
+                  const uint8_t* mcol = kpar_bw.in_mask_tr.data() + static_cast<size_t>(tr_col) * in_mask_bytes;
+                  for (int bi = 0; bi < B; ++bi) {
+                    dst_dx[bi] = (((mcol[bi >> 3] >> (bi & 7)) & 1u) != 0u) ? (dst_dx[bi] * inv_keep_in) : 0.0f;
+                  }
+                }
+              };
+
+#ifdef _OPENMP
+#pragma omp for schedule(static) nowait
+#endif
+              for (int et = 0; et < n_emb_tasks; ++et) {
+                if (et < n_ple) {
+                  const int p = et;
+                  std::memset(ts.ple_acc_pref.data(), 0, static_cast<size_t>(ple_bins * kPleEmb) * sizeof(float));
+                  std::memset(ts.ple_acc_frac.data(), 0, static_cast<size_t>(ple_bins * kPleEmb) * sizeof(float));
+                  const uint8_t* m_col = shuf_data.ple_m_shuf.col(p).data() + st;
+                  const float* f_col = shuf_data.ple_f_shuf.col(p).data() + st;
+                  const float* pm_c = ple_mult.data() + p * ple_bins;
+                  const float* mu_c = ple_mean.data() + p * ple_bins;
+                  double pb_n2 = 0.0;
+                  for (int c = 0; c < kPleEmb; ++c) {
+                    const int tr_col = p * kPleEmb + c;
+                    reduce_tr_col(tr_col, ts.col_dx.data());
+                    const float* out_col = kpar_bw.X_in.data() + static_cast<size_t>(d_static + tr_col) * B_ld;
+                    const float* sig_col = kpar_bw.X_ple_sig.data() + static_cast<size_t>(tr_col) * B_ld;
+                    float gb = 0.0f;
+                    for (int bi = 0; bi < B; ++bi) {
+                      const float clean_y = (in_thresh_u24 > 0u) ? (out_col[bi] * keep_prob_in) : out_col[bi];
+                      const float sg = sig_col[bi];
+                      const float dz = ts.col_dx[bi] * (sg + clean_y * (1.0f - sg));
+                      gb += dz;
+                      const uint8_t ms = m_col[bi];
+                      if (ms < ple_bins) {
+                        ts.ple_acc_pref[static_cast<size_t>(ms) * kPleEmb + c] += dz;
+                        ts.ple_acc_frac[static_cast<size_t>(ms) * kPleEmb + c] += dz * f_col[bi];
+                      }
+                    }
+                    gtot.grad_ple_bias(p, c) = gb;
+                    pb_n2 += static_cast<double>(gb) * static_cast<double>(gb);
+                    float suf = 0.0f;
+                    float* gw = gtot.grad_ple_W[p].col(c).data();
+                    for (int mb = ple_bins - 1; mb >= 0; --mb) {
+                      float g_m = suf + ts.ple_acc_frac[static_cast<size_t>(mb) * kPleEmb + c] - mu_c[mb] * gb;
+                      gw[mb] = g_m * pm_c[mb];
+                      suf += ts.ple_acc_pref[static_cast<size_t>(mb) * kPleEmb + c];
+                    }
+                  }
+                  kpar_bw.ple_bias_n2[p] = pb_n2;
+                  slots[slot_ple_W0 + p].norm2 = gtot.grad_ple_W[p].squaredNorm();
+                } else if (et < n_ple + n_per) {
+                  const int u = et - n_ple;
+                  const int tr_col0 = per_col0_tr + u * d_proj;
+                  double pb_n2 = 0.0;
+                  for (int c = 0; c < d_proj; ++c) {
+                    const int tr_col = tr_col0 + c;
+                    reduce_tr_col(tr_col, ts.col_dx.data());
+                    const float* out_col = kpar_bw.X_in.data() + static_cast<size_t>(d_static + tr_col) * B_ld;
+                    const float* sig_col = kpar_bw.cache_Ps[u].data() + static_cast<size_t>(c) * B_ld;
+                    float* __restrict__ dpre_c = ts.per_dpre.data() + static_cast<size_t>(c) * B_ld;
+                    float gb = 0.0f;
+                    for (int bi = 0; bi < B; ++bi) {
+                      const float clean_y = (in_thresh_u24 > 0u) ? (out_col[bi] * keep_prob_in) : out_col[bi];
+                      const float sg = sig_col[bi];
+                      const float d = ts.col_dx[bi] * (sg + clean_y * (1.0f - sg));
+                      dpre_c[bi] = d;
+                      gb += d;
+                    }
+                    gtot.grad_per_bias(u, c) = gb;
+                    pb_n2 += static_cast<double>(gb) * static_cast<double>(gb);
+                  }
+                  kpar_bw.per_bias_n2[u] = pb_n2;
+                  trunk_detail::periodic_feature_bwd(
+                      shuf_data.X_per_shuf.col(u).data() + st, B, k_freq, d_proj,
+                      kpar_bw.cache_CS[u].data(), per_W[u].val.data(),
+                      ts.per_dpre.data(), B_ld,
+                      gtot.grad_per_W[u].data(),
+                      &gtot.grad_per_om(u, 0), static_cast<int>(gtot.grad_per_om.outerStride()),
+                      ts.per_grad_cs.empty() ? nullptr : ts.per_grad_cs.data());
+                  double om_n2 = 0.0;
+                  for (int f = 0; f < k_freq; ++f) {
+                    double v = static_cast<double>(gtot.grad_per_om(u, f));
+                    om_n2 += v * v;
+                  }
+                  kpar_bw.per_om_n2[u] = om_n2;
+                  slots[slot_per_W0 + u].norm2 = gtot.grad_per_W[u].squaredNorm();
+                } else {
+                  const int c = et - n_ple - n_per;
+                  const int dm = cat_dims[c];
+                  const int crd = cat_card[c];
+                  const int tr_col0 = cat_tr_off[c];
+                  const uint8_t* cb_col = shuf_data.cat_b_shuf.col(c).data() + st;
+                  gtot.grad_cat_E[c].setZero();
+                  for (int u = 0; u < dm; ++u) {
+                    reduce_tr_col(tr_col0 + u, ts.col_dx.data());
+                    float* __restrict__ ge_col = gtot.grad_cat_E[c].col(u).data();
+                    for (int bi = 0; bi < B; ++bi) {
+                      int slot = std::min(static_cast<int>(cb_col[bi]), crd - 1);
+                      ge_col[slot] += ts.col_dx[bi];
+                    }
+                  }
+                  slots[slot_cat0 + c].norm2 = gtot.grad_cat_E[c].squaredNorm();
+                }
+              }
+            }
+
+            // Stage 3c: Norm2 for direct slots (B1..B3, R2..R3, R_in, b_out, W_out[k])
+#ifdef _OPENMP
+#pragma omp for schedule(static) nowait
+#endif
+            for (int di = 0; di < n_direct_norm; ++di) {
+              const int ti = direct_norm_slots[di];
+              slots[ti].norm2 = slots[ti].s_grad[0]->squaredNorm();
+            }
+
+#ifdef _OPENMP
+#pragma omp barrier
+#endif
+
+            // Stage 3d: Global grad norm + clip + LR schedule (fixed deterministic order!)
+#ifdef _OPENMP
+#pragma omp single
+#endif
+            {
+              double n2_w1 = 0.0, n2_w2 = 0.0, n2_w3 = 0.0, n2_g = 0.0, n2_b = 0.0;
+              for (int h = 0; h < H; ++h) {
+                n2_w1 += kpar_bw.w1_col_n2[h];
+                n2_w2 += kpar_bw.w2_col_n2[h];
+                if (n_layers >= 3) n2_w3 += kpar_bw.w3_col_n2[h];
+                if (use_film) { n2_g += gamma_col_n2[h]; n2_b += beta_col_n2[h]; }
+              }
+              slots[slot_W1].norm2 = n2_w1;
+              slots[slot_W2].norm2 = n2_w2;
+              if (slot_W3 >= 0) slots[slot_W3].norm2 = n2_w3;
+              if (slot_Gamma >= 0) slots[slot_Gamma].norm2 = n2_g;
+              if (slot_Beta >= 0) slots[slot_Beta].norm2 = n2_b;
+              if (slot_ple_bias >= 0) {
+                double s_pb = 0.0;
+                for (int p = 0; p < n_ple; ++p) s_pb += kpar_bw.ple_bias_n2[p];
+                slots[slot_ple_bias].norm2 = s_pb;
+              }
+              if (slot_per_bias >= 0) {
+                double s_pb = 0.0, s_om = 0.0;
+                for (int u = 0; u < n_per; ++u) {
+                  s_pb += kpar_bw.per_bias_n2[u];
+                  s_om += kpar_bw.per_om_n2[u];
+                }
+                slots[slot_per_bias].norm2 = s_pb;
+                slots[slot_per_om].norm2 = s_om;
+              }
+
+              double tot_n2 = 0.0;
+              for (int ti = 0; ti < n_slots; ++ti) tot_n2 += slots[ti].norm2;
+              double tot_n = std::sqrt(tot_n2);
+              shared_clip_sc = (tot_n > 2.0 && std::isfinite(tot_n)) ? static_cast<float>(2.0 / tot_n) : 1.0f;
+              int g_s = base_step + b_idx + 1;
+              int a_s = base_adam + b_idx + 1;
+              shared_cur_lr = cfg.lr * compute_lr_mult(ep, g_s);
+              shared_b1c = 1.0 - std::pow(beta1, a_s);
+              shared_b2c = 1.0 - std::pow(beta2, g_s);
+              shared_ema_decay = use_film ? kEmaDecay
+                                          : std::min(kDirEmaMax, static_cast<float>(g_s) /
+                                                                     static_cast<float>(g_s + 10));
+            }
+
+            // Stage 4: Single-pass fused Clip + AdamW + EMA update across all parameters
+#ifdef _OPENMP
+#pragma omp for schedule(static) nowait
+#endif
+            for (int h = 0; h < H; ++h) {
+              {
+                ParamSlot& sw1 = slots[slot_W1];
+                const size_t off = static_cast<size_t>(h) * d_in;
+                trunk_detail::adamw_ema_fused_update(
+                    sw1.param->val.data() + off, sw1.param->m.data() + off, sw1.param->v.data() + off,
+                    sw1.ema.data() + off, gtot.grad_W1.data() + off, d_in, shared_clip_sc,
+                    shared_cur_lr * sw1.lr_mult, beta1, beta2, eps, shared_b1c, shared_b2c,
+                    eff_wd * sw1.wd_mult, shared_ema_decay);
+              }
+              {
+                ParamSlot& sw2 = slots[slot_W2];
+                const size_t off = static_cast<size_t>(h) * H;
+                trunk_detail::adamw_ema_fused_update(
+                    sw2.param->val.data() + off, sw2.param->m.data() + off, sw2.param->v.data() + off,
+                    sw2.ema.data() + off, gtot.grad_W2.data() + off, H, shared_clip_sc,
+                    shared_cur_lr * sw2.lr_mult, beta1, beta2, eps, shared_b1c, shared_b2c,
+                    eff_wd * sw2.wd_mult, shared_ema_decay);
+              }
+              if (slot_W3 >= 0) {
+                ParamSlot& sw3 = slots[slot_W3];
+                const size_t off = static_cast<size_t>(h) * H;
+                trunk_detail::adamw_ema_fused_update(
+                    sw3.param->val.data() + off, sw3.param->m.data() + off, sw3.param->v.data() + off,
+                    sw3.ema.data() + off, gtot.grad_W3.data() + off, H, shared_clip_sc,
+                    shared_cur_lr * sw3.lr_mult, beta1, beta2, eps, shared_b1c, shared_b2c,
+                    eff_wd * sw3.wd_mult, shared_ema_decay);
+              }
+            }
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+            for (int oi = 0; oi < n_other_update; ++oi) {
+              ParamSlot& sl = slots[other_update_slots[oi]];
+              const int sz = static_cast<int>(sl.param->val.size());
+              trunk_detail::adamw_ema_fused_update(
+                  sl.param->val.data(), sl.param->m.data(), sl.param->v.data(),
+                  sl.ema.data(), sl.s_grad[0]->data(), sz, shared_clip_sc,
+                  shared_cur_lr * sl.lr_mult, beta1, beta2, eps, shared_b1c, shared_b2c,
+                  eff_wd * sl.wd_mult, shared_ema_decay);
+            }
+          } // end batch loop
+        } // end single epoch-wide omp parallel region
+        global_step += n_batches;
+        adam_step += n_batches;
       } else {
-        const int n_batches = (n_tr + eff_batch - 1) / eff_batch;
+        // Graceful batch-slice parallel fallback ONLY when K < 4 (bitwise identical 1T == 8T)
         const int base_step = global_step;
         const int base_adam = adam_step;
         float shared_clip_sc = 1.0f;
@@ -2725,17 +5199,13 @@ struct SubTrunk {
         float shared_ema_decay = kEmaDecay;
 
 #ifdef _OPENMP
-#pragma omp parallel
+#pragma omp parallel num_threads(n_thr_cpu) if (n_thr_cpu > 1)
 #endif
         {
+          trunk_detail::ScopedSingleThreadBlas blas_guard;
           int tid = 0;
 #ifdef _OPENMP
-          tid = std::min(n_thr_pool - 1, omp_get_thread_num());
-#  if defined(TABWEAVE_HAS_ACCELERATE_THREAD_API)
-          if (__builtin_available(macOS 15.0, *)) {
-            BLASSetThreading(BLAS_THREADING_SINGLE_THREADED);
-          }
-#  endif
+          tid = (n_thr_cpu > 1) ? std::min(n_thr_cpu - 1, omp_get_thread_num()) : 0;
 #endif
           SliceWork& sw_local = sw_pool[tid];
           for (int b_idx = 0; b_idx < n_batches; ++b_idx) {
@@ -2795,11 +5265,13 @@ struct SubTrunk {
 #pragma omp for schedule(dynamic, 1)
 #endif
             for (int ti = 0; ti < n_slots; ++ti) {
-              Eigen::MatrixXf& g0 = *slots[ti].s_grad[0];
-              if (shared_clip_sc < 1.0f) g0 *= shared_clip_sc;
-              slots[ti].param->update(g0, shared_cur_lr * slots[ti].lr_mult, beta1, beta2, eps,
-                                      shared_b1c, shared_b2c, eff_wd * slots[ti].wd_mult);
-              slots[ti].ema.noalias() = shared_ema_decay * slots[ti].ema + (1.0f - shared_ema_decay) * slots[ti].param->val;
+              ParamSlot& sl = slots[ti];
+              const int sz = static_cast<int>(sl.param->val.size());
+              trunk_detail::adamw_ema_fused_update(
+                  sl.param->val.data(), sl.param->m.data(), sl.param->v.data(),
+                  sl.ema.data(), sl.s_grad[0]->data(), sz, shared_clip_sc,
+                  shared_cur_lr * sl.lr_mult, beta1, beta2, eps, shared_b1c, shared_b2c,
+                  eff_wd * sl.wd_mult, shared_ema_decay);
             }
           }
         }
@@ -4068,22 +6540,30 @@ public:
     std::vector<Eigen::MatrixXd> fh_va(k_folds);
     if (n_active * 2 >= K_act) {
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 1) if (!parallel_within_fold && k_folds >= 2 && N >= 200)
+      const int n_thr_fin = std::min(K_act, trunk_detail::trunk_omp_threads());
+      const bool par_fin = (!parallel_within_fold && k_folds >= 2 && N >= 200 && n_thr_fin > 1 && omp_in_parallel() == 0);
+#pragma omp parallel num_threads(n_thr_fin) if (par_fin)
 #endif
-      for (int f = 0; f < K_act; ++f) {
-        if (!fold_trunks[f].active) continue;
-        int nv = static_cast<int>(st.va_rows[f].size());
-        if (nv > 0) {
-          Eigen::MatrixXd fd(nv, out_dim);
-          Eigen::VectorXd fs(nv);
-          fh_va[f].resize(nv, H);
-          fold_trunks[f].eval_rows(bundle.X_st_rm, bundle.ple_m_rm, bundle.ple_f_rm, bundle.X_per_rm, bundle.cat_b_rm,
-                                   st.C_ctx_rm, ple_mean, ple_mult, st.va_rows[f], fd,
-                                   nullptr, nullptr, nullptr, &fh_va[f], &fs);
-          for (int vi = 0; vi < nv; ++vi) {
-            int r = st.va_rows[f][vi];
-            final_sigma_nn(r) = fs(vi) * ((task == TaskType::Regression) ? y_std : 1.0);
-            for (int oc = 0; oc < out_dim; ++oc) final_delta_oob(r, oc) = fd(vi, oc);
+      {
+        trunk_detail::ScopedSingleThreadBlas blas_guard;
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 1)
+#endif
+        for (int f = 0; f < K_act; ++f) {
+          if (!fold_trunks[f].active) continue;
+          int nv = static_cast<int>(st.va_rows[f].size());
+          if (nv > 0) {
+            Eigen::MatrixXd fd(nv, out_dim);
+            Eigen::VectorXd fs(nv);
+            fh_va[f].resize(nv, H);
+            fold_trunks[f].eval_rows(bundle.X_st_rm, bundle.ple_m_rm, bundle.ple_f_rm, bundle.X_per_rm, bundle.cat_b_rm,
+                                     st.C_ctx_rm, ple_mean, ple_mult, st.va_rows[f], fd,
+                                     nullptr, nullptr, nullptr, &fh_va[f], &fs);
+            for (int vi = 0; vi < nv; ++vi) {
+              int r = st.va_rows[f][vi];
+              final_sigma_nn(r) = fs(vi) * ((task == TaskType::Regression) ? y_std : 1.0);
+              for (int oc = 0; oc < out_dim; ++oc) final_delta_oob(r, oc) = fd(vi, oc);
+            }
           }
         }
       }
@@ -4540,19 +7020,12 @@ public:
         const int n_tasks = static_cast<int>(tasks.size());
         if (n_tasks == 0) return;
 #ifdef _OPENMP
-        const bool par = (omp_in_parallel() == 0) && (n_tasks >= 2) && (N >= 200);
-#pragma omp parallel if (par)
+        const int n_thr_t = std::min(n_tasks, trunk_detail::trunk_omp_threads());
+        const bool par = (omp_in_parallel() == 0) && (n_tasks >= 2) && (N >= 200) && (n_thr_t > 1);
+#pragma omp parallel num_threads(n_thr_t) if (par)
 #endif
         {
-#ifdef _OPENMP
-          if (par) {
-#  if defined(TABWEAVE_HAS_ACCELERATE_THREAD_API)
-            if (__builtin_available(macOS 15.0, *)) {
-              BLASSetThreading(BLAS_THREADING_SINGLE_THREADED);
-            }
-#  endif
-          }
-#endif
+          trunk_detail::ScopedSingleThreadBlas blas_guard;
 #ifdef _OPENMP
 #pragma omp for schedule(dynamic, 1)
 #endif
@@ -4689,17 +7162,25 @@ public:
 
     const bool parallel_within_fold = (N >= 12000);
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 1) if (!parallel_within_fold && k_folds >= 2 && N >= 200)
+    const int n_thr_pd = std::min(k_folds, trunk_detail::trunk_omp_threads());
+    const bool par_pd = (!parallel_within_fold && k_folds >= 2 && N >= 200 && n_thr_pd > 1 && omp_in_parallel() == 0);
+#pragma omp parallel num_threads(n_thr_pd) if (par_pd)
 #endif
-    for (int f = 0; f < k_folds; ++f) {
-      if (fold_trunks[f].active) {
-        fold_trunks[f].eval_rows(X_st_rm, ple_m_rm, ple_f_rm, X_per_rm, cat_b_rm, C_ctx_rm,
-                                 ple_mean, ple_mult, empty_rows, fd_folds[f],
-                                 need_z ? &fold_P_nn[f] : nullptr,
-                                 need_z ? &fold_h_mean[f] : nullptr,
-                                 need_z ? &z_folds[f] : nullptr,
-                                 nullptr,
-                                 need_s ? &s_folds[f] : nullptr);
+    {
+      trunk_detail::ScopedSingleThreadBlas blas_guard;
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 1)
+#endif
+      for (int f = 0; f < k_folds; ++f) {
+        if (fold_trunks[f].active) {
+          fold_trunks[f].eval_rows(X_st_rm, ple_m_rm, ple_f_rm, X_per_rm, cat_b_rm, C_ctx_rm,
+                                   ple_mean, ple_mult, empty_rows, fd_folds[f],
+                                   need_z ? &fold_P_nn[f] : nullptr,
+                                   need_z ? &fold_h_mean[f] : nullptr,
+                                   need_z ? &z_folds[f] : nullptr,
+                                   nullptr,
+                                   need_s ? &s_folds[f] : nullptr);
+        }
       }
     }
 
@@ -4770,13 +7251,21 @@ private:
     }
 
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 1) if (!parallel_within_fold && k_folds >= 2 && N_s >= 200)
+    const int n_thr_al = std::min(k_folds, trunk_detail::trunk_omp_threads());
+    const bool par_al = (!parallel_within_fold && k_folds >= 2 && N_s >= 200 && n_thr_al > 1 && omp_in_parallel() == 0);
+#pragma omp parallel num_threads(n_thr_al) if (par_al)
 #endif
-    for (int f = 0; f < k_folds; ++f) {
-      if (!fold_trunks[f].active) continue;
-      fold_trunks[f].eval_rows(X_st_rm, ple_m_rm, ple_f_rm, X_per_rm, cat_b_rm, C_ctx_rm,
-                               ple_mean, ple_mult, align_rows, fd_align[f],
-                               nullptr, nullptr, nullptr, &fh_align[f]);
+    {
+      trunk_detail::ScopedSingleThreadBlas blas_guard;
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 1)
+#endif
+      for (int f = 0; f < k_folds; ++f) {
+        if (!fold_trunks[f].active) continue;
+        fold_trunks[f].eval_rows(X_st_rm, ple_m_rm, ple_f_rm, X_per_rm, cat_b_rm, C_ctx_rm,
+                                 ple_mean, ple_mult, align_rows, fd_align[f],
+                                 nullptr, nullptr, nullptr, &fh_align[f]);
+      }
     }
 
     std::vector<Eigen::MatrixXd> Hc_align(k_folds);
