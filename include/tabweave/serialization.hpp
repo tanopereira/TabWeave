@@ -21,7 +21,7 @@ class TabWeaveModel;
 
 namespace detail {
 
-constexpr uint32_t kSerializationVersion = 6u;
+constexpr uint32_t kSerializationVersion = 7u;
 constexpr uint8_t kSerializationMagic[4] = {'T', 'W', 'V', '1'};
 
 inline uint64_t fnv1a_64(const uint8_t* data, size_t len) noexcept {
@@ -1142,12 +1142,14 @@ inline std::vector<uint8_t> serialize_model(const ModelT& m) {
   detail::write_uncertainty_head(w, m.uncertainty_head);
 
   w.write_bool(m.glt_specialist_active);
+  w.write_bool(m.glt_res_active);
   w.write_bool(m.refine_uses_glt);
   w.write_f64(m.cons_w_glt);
+  w.write_f64(m.cons_w_glt_res);
   w.write_f64(m.cons_w_neff_gate);
   w.write_f64(m.glt_neff_mean);
   w.write_f64(m.glt_neff_inv_sd);
-  if (m.glt_specialist_active) {
+  if (m.glt_specialist_active || m.glt_res_active) {
     std::vector<uint8_t> glt_blob = m.glt_specialist.serialize();
     w.write_pod_vec(glt_blob);
   }
@@ -1276,12 +1278,14 @@ inline ModelT deserialize_model(const uint8_t* data, size_t len) {
   }
   if (ver >= 6u) {
     m.glt_specialist_active = r.read_bool();
+    m.glt_res_active = (ver >= 7u) ? r.read_bool() : false;
     m.refine_uses_glt = r.read_bool();
     m.cons_w_glt = r.read_f64();
+    m.cons_w_glt_res = (ver >= 7u) ? r.read_f64() : 0.0;
     m.cons_w_neff_gate = r.read_f64();
     m.glt_neff_mean = r.read_f64();
     m.glt_neff_inv_sd = r.read_f64();
-    if (m.glt_specialist_active) {
+    if (m.glt_specialist_active || m.glt_res_active) {
       std::vector<uint8_t> glt_blob;
       r.read_pod_vec(glt_blob);
       m.glt_specialist = GeodesicTransport::deserialize(glt_blob.data(), glt_blob.size());
@@ -1291,8 +1295,10 @@ inline ModelT deserialize_model(const uint8_t* data, size_t len) {
   } else {
     m.glt_specialist.reset();
     m.glt_specialist_active = false;
+    m.glt_res_active = false;
     m.refine_uses_glt = false;
     m.cons_w_glt = 0.0;
+    m.cons_w_glt_res = 0.0;
     m.cons_w_neff_gate = 0.0;
     m.glt_neff_mean = 0.0;
     m.glt_neff_inv_sd = 1.0;

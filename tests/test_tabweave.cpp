@@ -3116,6 +3116,124 @@ void run_test19_multifidelity_and_master_weaver_v3() {
     check_cond(has_grp_log && acc > 0.82 && diff_1v8 == 0.0,
                "Test19c cluster-aware grouped CV triggers cleanly with >82% acc and 1T==8T parity");
   }
+
+  // Test 19d: med_Neff bandwidth floor + GLTV1 v5 + Decoupled Residual-Transport GLT + TWV1 v7 + 1T==8T
+  {
+    // Part A: Multi-cliff + 5-nominal dataset for med_Neff floor & GLTV1 v5 round-trip
+    std::mt19937 rng_d(19401);
+    std::normal_distribution<double> nd_d(0.0, 1.0);
+    const int N_tr = 1000, N_te = 200, D_cont = 20, D_nom = 5, D_tot = D_cont + D_nom;
+    auto gen_multi_cliff = [&](int N, std::vector<double>& X, std::vector<double>& y) {
+      X.resize(static_cast<size_t>(N) * D_tot);
+      y.resize(N);
+      for (int i = 0; i < N; ++i) {
+        for (int j = 0; j < D_cont; ++j) X[static_cast<size_t>(j) * N + i] = nd_d(rng_d);
+        int nom_sum = 0;
+        for (int c = 0; c < D_nom; ++c) {
+          int v = static_cast<int>(rng_d() % 6);
+          X[static_cast<size_t>(D_cont + c) * N + i] = static_cast<double>(v);
+          if (v == 0 || v == 1) nom_sum += 1;
+        }
+        double score = 0.7 * X[0 * N + i] - 0.5 * X[1 * N + i] +
+                       (X[2 * N + i] > 0.3 ? 1.4 : -1.4) +
+                       (X[3 * N + i] > -0.2 ? 0.9 : -0.9) +
+                       (X[4 * N + i] > 0.0 ? 0.8 : -0.8) +
+                       (nom_sum >= 3 ? 1.0 : -0.6) + 0.25 * nd_d(rng_d);
+        y[i] = (score > 0.0) ? 1.0 : 0.0;
+      }
+    };
+    std::vector<double> X_tr, y_tr, X_te, y_te;
+    gen_multi_cliff(N_tr, X_tr, y_tr);
+    gen_multi_cliff(N_te, X_te, y_te);
+
+    tabweave::GLTConfig gc1;
+    gc1.task = tabweave::TaskType::Binary;
+    gc1.n_threads = 1;
+    gc1.seed = 19401;
+    for (int c = 0; c < D_nom; ++c) gc1.cat_cols.push_back(D_cont + c);
+    tabweave::GeodesicTransport g1;
+    g1.fit(X_tr.data(), y_tr.data(), N_tr, D_tot, gc1);
+    Eigen::MatrixXd gp1 = g1.predict(X_te.data(), N_te, D_tot);
+
+    tabweave::GLTConfig gc8 = gc1;
+    gc8.n_threads = 8;
+    tabweave::GeodesicTransport g8;
+    g8.fit(X_tr.data(), y_tr.data(), N_tr, D_tot, gc8);
+    Eigen::MatrixXd gp8 = g8.predict(X_te.data(), N_te, D_tot);
+
+    std::vector<uint8_t> gblob = g8.serialize();
+    tabweave::GeodesicTransport gdes = tabweave::GeodesicTransport::deserialize(gblob.data(), gblob.size());
+    Eigen::MatrixXd gp_des = gdes.predict(X_te.data(), N_te, D_tot);
+
+    std::vector<double> neffs(g1.train_oof_neff.data(), g1.train_oof_neff.data() + g1.train_oof_neff.size());
+    std::nth_element(neffs.begin(), neffs.begin() + neffs.size() / 2, neffs.end());
+    double med_neff_a = neffs[neffs.size() / 2];
+    double g_diff_1v8 = (gp1 - gp8).cwiseAbs().maxCoeff();
+    double g_diff_ser = (gp8 - gp_des).cwiseAbs().maxCoeff();
+    bool g_fin = gp1.allFinite() && gp8.allFinite();
+
+    std::printf("  Test19d Part A (MultiCliff+5Nom GLT) -> med_Neff=%.2f, |1T-8T|=%.2e, |ser|=%.2e\n",
+                med_neff_a, g_diff_1v8, g_diff_ser);
+    check_cond(g_fin && med_neff_a > 2.5 && g_diff_1v8 < 1e-10 && g_diff_ser == 0.0,
+               "Test19d Part A healthy med_Neff > 2.5, 1T/8T parity < 1e-10, and GLTV1 v5 round-trip == 0.0");
+
+    // Part B: Smooth global + sharp manifold pocket residual for TabWeave Option 3 & TWV1 v7
+    std::mt19937 rng_b(19402);
+    std::normal_distribution<double> nd_b(0.0, 1.0);
+    const int Nb_tr = 600, Nb_te = 200, Db = 8;
+    auto gen_pocket = [&](int N, std::vector<double>& X, std::vector<double>& y_reg, std::vector<double>& y_bin) {
+      X.resize(static_cast<size_t>(N) * Db);
+      y_reg.resize(N);
+      y_bin.resize(N);
+      for (int i = 0; i < N; ++i) {
+        double u[8];
+        for (int j = 0; j < Db; ++j) {
+          u[j] = nd_b(rng_b);
+          X[static_cast<size_t>(j) * N + i] = u[j];
+        }
+        double g0 = 1.2 * u[0] - 0.8 * u[1] + 0.5 * std::sin(u[2]);
+        double rad = std::sqrt((u[0] - 0.5) * (u[0] - 0.5) + (u[1] + 0.4) * (u[1] + 0.4) + u[3] * u[3]);
+        double local_pocket = 2.0 * std::exp(-2.5 * rad * rad) * std::cos(4.0 * u[3]);
+        double yv = g0 + local_pocket + 0.1 * nd_b(rng_b);
+        y_reg[i] = yv;
+        y_bin[i] = (yv > 0.0) ? 1.0 : 0.0;
+      }
+    };
+    std::vector<double> Xb_tr, yr_tr, yb_tr, Xb_te, yr_te, yb_te;
+    gen_pocket(Nb_tr, Xb_tr, yr_tr, yb_tr);
+    gen_pocket(Nb_te, Xb_te, yr_te, yb_te);
+
+    for (auto task_t : {tabweave::TaskType::Regression, tabweave::TaskType::Binary}) {
+      const double* y_use = (task_t == tabweave::TaskType::Regression) ? yr_tr.data() : yb_tr.data();
+      tabweave::ModelConfig mc1;
+      mc1.task = task_t;
+      mc1.n_threads = 1;
+      mc1.seed = 19402;
+      tabweave::TabWeaveModel tw1;
+      tw1.fit(Xb_tr.data(), y_use, Nb_tr, Db, mc1);
+      Eigen::MatrixXd tp1 = tw1.predict(Xb_te.data(), Nb_te, Db);
+
+      tabweave::ModelConfig mc8 = mc1;
+      mc8.n_threads = 8;
+      tabweave::TabWeaveModel tw8;
+      tw8.fit(Xb_tr.data(), y_use, Nb_tr, Db, mc8);
+      Eigen::MatrixXd tp8 = tw8.predict(Xb_te.data(), Nb_te, Db);
+
+      std::vector<uint8_t> tblob = tw8.serialize();
+      tabweave::TabWeaveModel tdes = tabweave::TabWeaveModel::deserialize(tblob.data(), tblob.size());
+      Eigen::MatrixXd tp_des = tdes.predict(Xb_te.data(), Nb_te, Db);
+
+      double d_1v8 = (tp1 - tp8).cwiseAbs().maxCoeff();
+      double d_ser = (tp8 - tp_des).cwiseAbs().maxCoeff();
+      std::printf("  Test19d Part B (%s) -> glt_ind=%d (w=%.2f), glt_res=%d (w=%.2f, rt=%d), |1T-8T|=%.2e, |ser|=%.2e\n",
+                  (task_t == tabweave::TaskType::Regression) ? "Reg" : "Bin",
+                  tw1.glt_specialist_active ? 1 : 0, tw1.cons_w_glt,
+                  tw1.glt_res_active ? 1 : 0, tw1.cons_w_glt_res, tw1.glt_specialist.res_tang_dim,
+                  d_1v8, d_ser);
+      check_cond(tp1.allFinite() && tp8.allFinite() && d_1v8 == 0.0 && d_ser == 0.0,
+                 "Test19d Part B Option-3 TabWeave finite predictions, 1T==8T (0.0), and TWV1 v7 round-trip (0.0)");
+    }
+  }
 }
 
 } // namespace
