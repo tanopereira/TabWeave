@@ -4553,24 +4553,55 @@ private:
       }
     }
 
-    auto solve_macro_basis = [&](const Eigen::MatrixXd& Phi, const std::vector<double>& pen_mult,
-                                 const std::vector<int>& tr_rows, double lam) -> Eigen::MatrixXd {
-      const int nr = static_cast<int>(tr_rows.size());
-      const int M_c = static_cast<int>(Phi.cols());
+    auto solve_macro_blocks = [&](const std::vector<Eigen::MatrixXd>& Phi_blks,
+                                  const std::vector<std::vector<double>>& y_blks,
+                                  const std::vector<std::vector<double>>& sw_blks,
+                                  int skip_blk,
+                                  const std::vector<double>& pen_mult,
+                                  double lam) -> Eigen::MatrixXd {
+      const int n_blks = static_cast<int>(Phi_blks.size());
+      const int M_c = (n_blks > 0) ? static_cast<int>(Phi_blks[0].cols()) : (D_in + 1);
+      const bool has_sw = !sw_blks.empty();
       Eigen::MatrixXd W = Eigen::MatrixXd::Zero(M_c, out_dim);
+      constexpr int kChunk = 4096;
+
       if (cfg.task == TaskType::Regression) {
         Eigen::MatrixXd A = Eigen::MatrixXd::Zero(M_c, M_c);
         Eigen::VectorXd b = Eigen::VectorXd::Zero(M_c);
-        Eigen::MatrixXd Xtr(nr, M_c);
-        Eigen::VectorXd ytr(nr);
-        for (int li = 0; li < nr; ++li) {
-          int r = tr_rows[li];
-          double sqw = sw ? std::sqrt(sw[r]) : 1.0;
-          Xtr.row(li) = sqw * Phi.row(r);
-          ytr(li) = sqw * y_norm[r];
+        Eigen::MatrixXd Xw_ch(kChunk, M_c);
+        Eigen::VectorXd yw_ch(kChunk);
+        bool first_ch = true;
+        for (int bi = 0; bi < n_blks; ++bi) {
+          if (bi == skip_blk) continue;
+          const Eigen::MatrixXd& Pb = Phi_blks[bi];
+          const int nb_tot = static_cast<int>(Pb.rows());
+          if (nb_tot <= 0) continue;
+          const double* yb = y_blks[bi].data();
+          const double* swb = has_sw ? sw_blks[bi].data() : nullptr;
+          for (int r0 = 0; r0 < nb_tot; r0 += kChunk) {
+            const int nc = std::min(kChunk, nb_tot - r0);
+            if (swb) {
+              double sqw_buf[kChunk];
+              for (int r = 0; r < nc; ++r) {
+                double sqw = std::sqrt(swb[r0 + r]);
+                sqw_buf[r] = sqw;
+                yw_ch(r) = sqw * yb[r0 + r];
+              }
+              for (int m = 0; m < M_c; ++m) {
+                const double* src = Pb.col(m).data() + r0;
+                double* dst = Xw_ch.data() + static_cast<size_t>(m) * nc;
+                for (int r = 0; r < nc; ++r) dst[r] = sqw_buf[r] * src[r];
+              }
+              math::syrk_f64_lower(true, M_c, nc, Xw_ch.data(), nc, A.data(), M_c, 1.0, first_ch ? 0.0 : 1.0);
+              math::gemv_f64_raw(true, nc, M_c, Xw_ch.data(), nc, yw_ch.data(), b.data(), 1.0, first_ch ? 0.0 : 1.0);
+            } else {
+              math::syrk_f64_lower(true, M_c, nc, Pb.data() + r0, nb_tot, A.data(), M_c, 1.0, first_ch ? 0.0 : 1.0);
+              math::gemv_f64_raw(true, nc, M_c, Pb.data() + r0, nb_tot, yb + r0, b.data(), 1.0, first_ch ? 0.0 : 1.0);
+            }
+            first_ch = false;
+          }
         }
-        A.noalias() = Xtr.transpose() * Xtr;
-        b.noalias() = Xtr.transpose() * ytr;
+        math::mirror_lower_to_upper(M_c, A.data(), M_c);
         for (int m = 0; m < M_c - 1; ++m) A(m, m) += lam * pen_mult[m];
         A(M_c - 1, M_c - 1) += 1e-4;
         W.col(0) = A.llt().solve(b);
@@ -4578,125 +4609,222 @@ private:
       }
 
       for (int c = 0; c < out_dim; ++c) W(M_c - 1, c) = prior_logits[c];
-      Eigen::MatrixXd eta(nr, out_dim);
-      Eigen::MatrixXd Xtr(nr, M_c);
-      for (int li = 0; li < nr; ++li) Xtr.row(li) = Phi.row(tr_rows[li]);
-
-      double probs_stack[32];
-      std::vector<double> probs_heap;
-      double* probs = probs_stack;
-      if (cfg.task == TaskType::Multiclass && out_dim > 32) {
-        probs_heap.resize(out_dim);
-        probs = probs_heap.data();
-      }
-      Eigen::MatrixXd probs_tr;
-      if (cfg.task == TaskType::Multiclass) probs_tr.resize(nr, out_dim);
-
-      for (int it = 0; it < 4; ++it) {
-        eta.noalias() = Xtr * W;
-        if (cfg.task == TaskType::Binary) {
-          Eigen::MatrixXd Xw(nr, M_c);
-          Eigen::VectorXd rhs = Eigen::VectorXd::Zero(M_c);
-          Eigen::MatrixXd A = Eigen::MatrixXd::Zero(M_c, M_c);
-          Eigen::VectorXd z(nr);
-          for (int li = 0; li < nr; ++li) {
-            int r = tr_rows[li];
-            double wi = sw ? sw[r] : 1.0;
-            double e = std::clamp(eta(li, 0), -25.0, 25.0);
-            double p = 1.0 / (1.0 + std::exp(-e));
-            double h = wi * std::max(1e-4, p * (1.0 - p));
-            double sqh = std::sqrt(h);
-            Xw.row(li) = sqh * Xtr.row(li);
-            z(li) = (wi * (y_clean[r] - p) + h * eta(li, 0)) / sqh;
+      if (cfg.task == TaskType::Binary) {
+        Eigen::MatrixXd A(M_c, M_c);
+        Eigen::VectorXd rhs(M_c);
+        Eigen::MatrixXd Xw_ch(kChunk, M_c);
+        double eta_ch[kChunk], arg_buf[kChunk], exp_buf[kChunk], sqh_buf[kChunk], z_ch[kChunk];
+        for (int it = 0; it < 4; ++it) {
+          A.setZero();
+          rhs.setZero();
+          bool first_ch = true;
+          for (int bi = 0; bi < n_blks; ++bi) {
+            if (bi == skip_blk) continue;
+            const Eigen::MatrixXd& Pb = Phi_blks[bi];
+            const int nb_tot = static_cast<int>(Pb.rows());
+            if (nb_tot <= 0) continue;
+            const double* yb = y_blks[bi].data();
+            const double* swb = has_sw ? sw_blks[bi].data() : nullptr;
+            for (int r0 = 0; r0 < nb_tot; r0 += kChunk) {
+              const int nc = std::min(kChunk, nb_tot - r0);
+              math::gemv_f64_raw(false, nc, M_c, Pb.data() + r0, nb_tot, W.col(0).data(), eta_ch, 1.0, 0.0);
+              for (int r = 0; r < nc; ++r) arg_buf[r] = -std::clamp(eta_ch[r], -25.0, 25.0);
+              math::vexp_f64(nc, arg_buf, exp_buf);
+              for (int r = 0; r < nc; ++r) {
+                double wi = swb ? swb[r0 + r] : 1.0;
+                double p = 1.0 / (1.0 + exp_buf[r]);
+                double h = wi * std::max(1e-4, p * (1.0 - p));
+                double sqh = std::sqrt(h);
+                sqh_buf[r] = sqh;
+                z_ch[r] = (wi * (yb[r0 + r] - p) + h * eta_ch[r]) / sqh;
+              }
+              for (int m = 0; m < M_c; ++m) {
+                const double* src = Pb.col(m).data() + r0;
+                double* dst = Xw_ch.data() + static_cast<size_t>(m) * nc;
+                for (int r = 0; r < nc; ++r) dst[r] = sqh_buf[r] * src[r];
+              }
+              math::syrk_f64_lower(true, M_c, nc, Xw_ch.data(), nc, A.data(), M_c, 1.0, first_ch ? 0.0 : 1.0);
+              math::gemv_f64_raw(true, nc, M_c, Xw_ch.data(), nc, z_ch, rhs.data(), 1.0, first_ch ? 0.0 : 1.0);
+              first_ch = false;
+            }
           }
-          A.noalias() = Xw.transpose() * Xw;
-          rhs.noalias() = Xw.transpose() * z;
+          math::mirror_lower_to_upper(M_c, A.data(), M_c);
           for (int m = 0; m < M_c - 1; ++m) A(m, m) += lam * pen_mult[m];
           A(M_c - 1, M_c - 1) += 1e-4;
           W.col(0) = A.llt().solve(rhs);
-        } else {
-          auto mc_pen_obj = [&](const Eigen::MatrixXd& W_cand, const std::vector<double>& lam_c_vec) -> double {
-            Eigen::MatrixXd eta_c = Xtr * W_cand;
-            double obj = 0.0;
-            for (int li = 0; li < nr; ++li) {
-              int r = tr_rows[li];
-              double wi = sw ? sw[r] : 1.0;
-              double mx = eta_c(li, 0);
-              for (int c = 1; c < out_dim; ++c) mx = std::max(mx, eta_c(li, c));
-              double se = 0.0;
-              for (int c = 0; c < out_dim; ++c) se += std::exp(std::clamp(eta_c(li, c) - mx, -60.0, 0.0));
-              int cls = std::clamp(static_cast<int>(std::llround(y_clean[r])), 0, out_dim - 1);
-              obj += wi * (std::log(std::max(1e-30, se)) - (eta_c(li, cls) - mx));
+        }
+        return W;
+      }
+
+      // Multiclass IRLS with cblas_dsyrk + chunked vectorized softmax
+      const int C = out_dim;
+      std::vector<Eigen::MatrixXd> eta_blks(n_blks), probs_blks(n_blks);
+      std::vector<std::vector<int>> cls_blks(n_blks);
+      for (int bi = 0; bi < n_blks; ++bi) {
+        if (bi == skip_blk) continue;
+        const int nb_tot = static_cast<int>(Phi_blks[bi].rows());
+        eta_blks[bi].resize(nb_tot, C);
+        probs_blks[bi].resize(nb_tot, C);
+        cls_blks[bi].resize(nb_tot);
+        const double* yb = y_blks[bi].data();
+        for (int r = 0; r < nb_tot; ++r) {
+          cls_blks[bi][r] = std::clamp(static_cast<int>(std::llround(yb[r])), 0, C - 1);
+        }
+      }
+      auto mc_pen_obj = [&](const Eigen::MatrixXd& W_cand, const std::vector<double>& lam_c_vec) -> double {
+        double obj = 0.0;
+        constexpr int kVec = 512;
+        double max_e[kVec], se_b[kVec], arg_b[kVec], exp_b[kVec], lse_b[kVec];
+        Eigen::MatrixXd eta_ch(kVec, C);
+        for (int bi = 0; bi < n_blks; ++bi) {
+          if (bi == skip_blk) continue;
+          const Eigen::MatrixXd& Pb = Phi_blks[bi];
+          const int nb_tot = static_cast<int>(Pb.rows());
+          if (nb_tot <= 0) continue;
+          const double* swb = has_sw ? sw_blks[bi].data() : nullptr;
+          const int* cb = cls_blks[bi].data();
+          for (int r0 = 0; r0 < nb_tot; r0 += kVec) {
+            const int cn = std::min(kVec, nb_tot - r0);
+            math::gemm_f64_raw(false, false, cn, C, M_c, Pb.data() + r0, nb_tot,
+                               W_cand.data(), M_c, eta_ch.data(), kVec, 1.0, 0.0);
+            for (int r = 0; r < cn; ++r) max_e[r] = eta_ch(r, 0);
+            for (int c = 1; c < C; ++c) {
+              const double* ec = eta_ch.col(c).data();
+              for (int r = 0; r < cn; ++r) if (ec[r] > max_e[r]) max_e[r] = ec[r];
             }
-            for (int c = 0; c < out_dim; ++c) {
-              double lc = lam_c_vec[c];
-              for (int m = 0; m < M_c - 1; ++m) obj += 0.5 * lc * pen_mult[m] * W_cand(m, c) * W_cand(m, c);
+            for (int r = 0; r < cn; ++r) se_b[r] = 0.0;
+            for (int c = 0; c < C; ++c) {
+              const double* ec = eta_ch.col(c).data();
+              for (int r = 0; r < cn; ++r) arg_b[r] = std::clamp(ec[r] - max_e[r], -60.0, 0.0);
+              math::vexp_f64(cn, arg_b, exp_b);
+              for (int r = 0; r < cn; ++r) se_b[r] += exp_b[r];
             }
-            return obj;
-          };
-          for (int li = 0; li < nr; ++li) {
-            double mx = eta(li, 0);
-            for (int c = 1; c < out_dim; ++c) mx = std::max(mx, eta(li, c));
-            double se = 0.0;
-            for (int c = 0; c < out_dim; ++c) {
-              probs[c] = std::exp(std::clamp(eta(li, c) - mx, -60.0, 0.0));
-              se += probs[c];
+            for (int r = 0; r < cn; ++r) arg_b[r] = std::max(1e-30, se_b[r]);
+            math::vlog_f64(cn, arg_b, lse_b);
+            for (int r = 0; r < cn; ++r) {
+              double wi = swb ? swb[r0 + r] : 1.0;
+              int cls = cb[r0 + r];
+              obj += wi * (lse_b[r] - (eta_ch(r, cls) - max_e[r]));
             }
-            double inv_s = (se > 0.0) ? (1.0 / se) : (1.0 / static_cast<double>(out_dim));
-            for (int c = 0; c < out_dim; ++c) probs_tr(li, c) = probs[c] * inv_s;
           }
-          Eigen::MatrixXd W_prev = W;
-          Eigen::MatrixXd W_new(M_c, out_dim);
-          Eigen::MatrixXd Xw_c(nr, M_c);
-          Eigen::VectorXd z_c(nr);
-          std::vector<double> lam_c_vec(out_dim, lam);
-          const double h_floor_c = std::max(0.025, 0.45 / static_cast<double>(out_dim));
-          for (int c = 0; c < out_dim; ++c) {
-            double sum_hc = 0.0, sum_w = 0.0;
-            for (int li = 0; li < nr; ++li) {
-              int r = tr_rows[li];
-              double wi = sw ? sw[r] : 1.0;
-              double p = probs_tr(li, c);
-              double c_ic = std::max(h_floor_c, p * (1.0 - p));
-              double h_ic = wi * c_ic;
-              double sqh = std::sqrt(h_ic);
-              int cls = std::clamp(static_cast<int>(std::llround(y_clean[r])), 0, out_dim - 1);
-              double g_ic = ((c == cls) ? 1.0 : 0.0) - p;
-              double step = std::clamp(g_ic / c_ic, -4.0, 4.0);
-              Xw_c.row(li) = sqh * Xtr.row(li);
-              z_c(li) = sqh * (eta(li, c) + step);
-              sum_hc += h_ic;
-              sum_w += wi;
+        }
+        for (int c = 0; c < C; ++c) {
+          double lc = lam_c_vec[c];
+          for (int m = 0; m < M_c - 1; ++m) obj += 0.5 * lc * pen_mult[m] * W_cand(m, c) * W_cand(m, c);
+        }
+        return obj;
+      };
+
+      Eigen::MatrixXd Xw_ch(kChunk, M_c);
+      Eigen::MatrixXd A_c(M_c, M_c);
+      Eigen::VectorXd rhs_c(M_c);
+      double sqh_buf[kChunk], z_ch[kChunk];
+      const double h_floor_c = std::max(0.025, 0.45 / static_cast<double>(C));
+      for (int it = 0; it < 4; ++it) {
+        for (int bi = 0; bi < n_blks; ++bi) {
+          if (bi == skip_blk) continue;
+          const Eigen::MatrixXd& Pb = Phi_blks[bi];
+          const int nb_tot = static_cast<int>(Pb.rows());
+          if (nb_tot <= 0) continue;
+          math::gemm_f64_raw(false, false, nb_tot, C, M_c, Pb.data(), nb_tot,
+                             W.data(), M_c, eta_blks[bi].data(), nb_tot, 1.0, 0.0);
+          constexpr int kVec = 512;
+          double max_e[kVec], se_b[kVec], arg_b[kVec];
+          for (int r0 = 0; r0 < nb_tot; r0 += kVec) {
+            const int cn = std::min(kVec, nb_tot - r0);
+            const double* e0 = eta_blks[bi].col(0).data() + r0;
+            for (int r = 0; r < cn; ++r) max_e[r] = e0[r];
+            for (int c = 1; c < C; ++c) {
+              const double* ec = eta_blks[bi].col(c).data() + r0;
+              for (int r = 0; r < cn; ++r) if (ec[r] > max_e[r]) max_e[r] = ec[r];
             }
-            double mean_hc = (sum_w > 1e-12) ? (sum_hc / sum_w) : 0.25;
-            double lam_c = lam * std::clamp(4.0 * mean_hc, 0.05, 1.0);
-            lam_c_vec[c] = lam_c;
-            Eigen::MatrixXd A_c = Xw_c.transpose() * Xw_c;
-            for (int m = 0; m < M_c - 1; ++m) A_c(m, m) += lam_c * pen_mult[m];
-            A_c(M_c - 1, M_c - 1) += 1e-4;
-            W_new.col(c) = A_c.llt().solve(Xw_c.transpose() * z_c);
+            for (int r = 0; r < cn; ++r) se_b[r] = 0.0;
+            for (int c = 0; c < C; ++c) {
+              const double* ec = eta_blks[bi].col(c).data() + r0;
+              double* pc = probs_blks[bi].col(c).data() + r0;
+              for (int r = 0; r < cn; ++r) arg_b[r] = std::clamp(ec[r] - max_e[r], -60.0, 0.0);
+              math::vexp_f64(cn, arg_b, pc);
+              for (int r = 0; r < cn; ++r) se_b[r] += pc[r];
+            }
+            for (int r = 0; r < cn; ++r) se_b[r] = (se_b[r] > 0.0) ? (1.0 / se_b[r]) : (1.0 / static_cast<double>(C));
+            for (int c = 0; c < C; ++c) {
+              double* pc = probs_blks[bi].col(c).data() + r0;
+              for (int r = 0; r < cn; ++r) pc[r] *= se_b[r];
+            }
           }
-          for (int m = 0; m < M_c; ++m) W_new.row(m).array() -= W_new.row(m).mean();
-          double obj_prev = mc_pen_obj(W_prev, lam_c_vec);
-          double obj_new = mc_pen_obj(W_new, lam_c_vec);
-          if (std::isfinite(obj_new) && obj_new <= obj_prev + 1e-9) {
-            W = std::move(W_new);
-          } else {
-            bool accepted_bt = false;
-            Eigen::MatrixXd W_bt = W_new;
-            for (int bt = 0; bt < 2; ++bt) {
-              W_bt = 0.5 * W_prev + 0.5 * W_bt;
-              double obj_bt = mc_pen_obj(W_bt, lam_c_vec);
-              if (std::isfinite(obj_bt) && obj_bt <= obj_prev + 1e-9) {
-                W = std::move(W_bt);
-                accepted_bt = true;
-                break;
+        }
+
+        Eigen::MatrixXd W_prev = W;
+        Eigen::MatrixXd W_new(M_c, C);
+        std::vector<double> lam_c_vec(C, lam);
+        for (int c = 0; c < C; ++c) {
+          A_c.setZero();
+          rhs_c.setZero();
+          double sum_hc = 0.0, sum_w = 0.0;
+          bool first_ch = true;
+          for (int bi = 0; bi < n_blks; ++bi) {
+            if (bi == skip_blk) continue;
+            const Eigen::MatrixXd& Pb = Phi_blks[bi];
+            const int nb_tot = static_cast<int>(Pb.rows());
+            if (nb_tot <= 0) continue;
+            const double* swb = has_sw ? sw_blks[bi].data() : nullptr;
+            const double* pc = probs_blks[bi].col(c).data();
+            const double* ec = eta_blks[bi].col(c).data();
+            const int* cb = cls_blks[bi].data();
+            for (int r0 = 0; r0 < nb_tot; r0 += kChunk) {
+              const int nc = std::min(kChunk, nb_tot - r0);
+              for (int r = 0; r < nc; ++r) {
+                int idx = r0 + r;
+                double wi = swb ? swb[idx] : 1.0;
+                double p = pc[idx];
+                double c_ic = std::max(h_floor_c, p * (1.0 - p));
+                double h_ic = wi * c_ic;
+                double sqh = std::sqrt(h_ic);
+                double g_ic = ((c == cb[idx]) ? 1.0 : 0.0) - p;
+                double step = std::clamp(g_ic / c_ic, -4.0, 4.0);
+                sqh_buf[r] = sqh;
+                z_ch[r] = sqh * (ec[idx] + step);
+                sum_hc += h_ic;
+                sum_w += wi;
               }
+              for (int m = 0; m < M_c; ++m) {
+                const double* src = Pb.col(m).data() + r0;
+                double* dst = Xw_ch.data() + static_cast<size_t>(m) * nc;
+                for (int r = 0; r < nc; ++r) dst[r] = sqh_buf[r] * src[r];
+              }
+              math::syrk_f64_lower(true, M_c, nc, Xw_ch.data(), nc, A_c.data(), M_c, 1.0, first_ch ? 0.0 : 1.0);
+              math::gemv_f64_raw(true, nc, M_c, Xw_ch.data(), nc, z_ch, rhs_c.data(), 1.0, first_ch ? 0.0 : 1.0);
+              first_ch = false;
             }
-            if (!accepted_bt) {
-              W = W_prev;
+          }
+          math::mirror_lower_to_upper(M_c, A_c.data(), M_c);
+          double mean_hc = (sum_w > 1e-12) ? (sum_hc / sum_w) : 0.25;
+          double lam_c = lam * std::clamp(4.0 * mean_hc, 0.05, 1.0);
+          lam_c_vec[c] = lam_c;
+          for (int m = 0; m < M_c - 1; ++m) A_c(m, m) += lam_c * pen_mult[m];
+          A_c(M_c - 1, M_c - 1) += 1e-4;
+          W_new.col(c) = A_c.llt().solve(rhs_c);
+        }
+        for (int m = 0; m < M_c; ++m) W_new.row(m).array() -= W_new.row(m).mean();
+        double obj_prev = mc_pen_obj(W_prev, lam_c_vec);
+        double obj_new = mc_pen_obj(W_new, lam_c_vec);
+        if (std::isfinite(obj_new) && obj_new <= obj_prev + 1e-9) {
+          W = std::move(W_new);
+        } else {
+          bool accepted_bt = false;
+          Eigen::MatrixXd W_bt = W_new;
+          for (int bt = 0; bt < 2; ++bt) {
+            W_bt = 0.5 * W_prev + 0.5 * W_bt;
+            double obj_bt = mc_pen_obj(W_bt, lam_c_vec);
+            if (std::isfinite(obj_bt) && obj_bt <= obj_prev + 1e-9) {
+              W = std::move(W_bt);
+              accepted_bt = true;
               break;
             }
+          }
+          if (!accepted_bt) {
+            W = W_prev;
+            break;
           }
         }
       }
@@ -4713,6 +4841,24 @@ private:
       if (sw) sw_ev[k] = sw[r];
     }
     const double* sw_ev_ptr = sw ? sw_ev.data() : nullptr;
+
+    const int n_blks_cv = rest_rows.empty() ? K_act : (K_act + 1);
+    std::vector<const std::vector<int>*> blk_row_ptrs(n_blks_cv);
+    for (int f = 0; f < K_act; ++f) blk_row_ptrs[f] = &va_r[f];
+    if (!rest_rows.empty()) blk_row_ptrs[K_act] = &rest_rows;
+    std::vector<std::vector<double>> y_blks_cv(n_blks_cv);
+    std::vector<std::vector<double>> sw_blks_cv;
+    if (sw) sw_blks_cv.resize(n_blks_cv);
+    for (int bi = 0; bi < n_blks_cv; ++bi) {
+      const auto& br = *blk_row_ptrs[bi];
+      const int nb = static_cast<int>(br.size());
+      y_blks_cv[bi].resize(nb);
+      if (sw) sw_blks_cv[bi].resize(nb);
+      for (int k = 0; k < nb; ++k) {
+        y_blks_cv[bi][k] = y_eval_ptr[br[k]];
+        if (sw) sw_blks_cv[bi][k] = sw[br[k]];
+      }
+    }
 
     auto gather_ev_eta = [&](const Eigen::MatrixXd& full_eta) -> Eigen::MatrixXd {
       if (K_act == K_cv) return full_eta;
@@ -4739,21 +4885,182 @@ private:
       for (int m = sp_end; m < M_c - 1; ++m) pen_mult[m] = 6.0;
       pen_mult[M_c - 1] = 0.0;
 
-      for (double lam : lams) {
-        Eigen::MatrixXd cand_oof(N, out_dim);
-        Eigen::MatrixXd W_sum = Eigen::MatrixXd::Zero(M_c, out_dim);
+      // Partition Phi once per basis into fold-contiguous blocks (stride-1 column gather)
+      std::vector<Eigen::MatrixXd> Phi_blks(n_blks_cv);
+      for (int bi = 0; bi < n_blks_cv; ++bi) {
+        Phi_blks[bi].resize(static_cast<int>(blk_row_ptrs[bi]->size()), M_c);
+      }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (M_c >= 8 && N >= 256)
+#endif
+      for (int m = 0; m < M_c; ++m) {
+        const double* src = Phi.col(m).data();
+        for (int bi = 0; bi < n_blks_cv; ++bi) {
+          const auto& br = *blk_row_ptrs[bi];
+          const int nb = static_cast<int>(br.size());
+          double* dst = Phi_blks[bi].col(m).data();
+          for (int k = 0; k < nb; ++k) dst[k] = src[br[k]];
+        }
+      }
+
+      const int n_lams = static_cast<int>(lams.size());
+      std::vector<Eigen::MatrixXd> cand_oofs(n_lams, Eigen::MatrixXd(N, out_dim));
+
+      if (cfg.task == TaskType::Regression) {
+        // Precompute G_va[bi] and b_va[bi] ONCE per basis via parallel cblas_dsyrk, then reuse G_all - G_va[f] across all lambdas!
+        std::vector<Eigen::MatrixXd> G_blk(n_blks_cv, Eigen::MatrixXd::Zero(M_c, M_c));
+        std::vector<Eigen::VectorXd> b_blk(n_blks_cv, Eigen::VectorXd::Zero(M_c));
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (n_blks_cv >= 2 && N >= 256)
+#endif
+        for (int bi = 0; bi < n_blks_cv; ++bi) {
+          const Eigen::MatrixXd& Pb = Phi_blks[bi];
+          const int nb = static_cast<int>(Pb.rows());
+          if (nb <= 0) continue;
+          const double* yb = y_blks_cv[bi].data();
+          if (sw) {
+            constexpr int kChunk = 4096;
+            Eigen::MatrixXd Xw_ch(std::min(kChunk, nb), M_c);
+            Eigen::VectorXd yw_ch(std::min(kChunk, nb));
+            const double* swb = sw_blks_cv[bi].data();
+            bool first_ch = true;
+            for (int r0 = 0; r0 < nb; r0 += kChunk) {
+              const int nc = std::min(kChunk, nb - r0);
+              double sqw_buf[kChunk];
+              for (int r = 0; r < nc; ++r) {
+                double sqw = std::sqrt(swb[r0 + r]);
+                sqw_buf[r] = sqw;
+                yw_ch(r) = sqw * yb[r0 + r];
+              }
+              for (int m = 0; m < M_c; ++m) {
+                const double* src = Pb.col(m).data() + r0;
+                double* dst = Xw_ch.data() + static_cast<size_t>(m) * nc;
+                for (int r = 0; r < nc; ++r) dst[r] = sqw_buf[r] * src[r];
+              }
+              math::syrk_f64_lower(true, M_c, nc, Xw_ch.data(), nc, G_blk[bi].data(), M_c, 1.0, first_ch ? 0.0 : 1.0);
+              math::gemv_f64_raw(true, nc, M_c, Xw_ch.data(), nc, yw_ch.data(), b_blk[bi].data(), 1.0, first_ch ? 0.0 : 1.0);
+              first_ch = false;
+            }
+          } else {
+            math::syrk_f64_lower(true, M_c, nb, Pb.data(), nb, G_blk[bi].data(), M_c, 1.0, 0.0);
+            math::gemv_f64_raw(true, nb, M_c, Pb.data(), nb, yb, b_blk[bi].data(), 1.0, 0.0);
+          }
+          math::mirror_lower_to_upper(M_c, G_blk[bi].data(), M_c);
+        }
+        Eigen::MatrixXd G_all = Eigen::MatrixXd::Zero(M_c, M_c);
+        Eigen::VectorXd b_all = Eigen::VectorXd::Zero(M_c);
+        for (int bi = 0; bi < n_blks_cv; ++bi) {
+          G_all.noalias() += G_blk[bi];
+          b_all.noalias() += b_blk[bi];
+        }
+        std::vector<Eigen::MatrixXd> G_tr(K_act);
+        std::vector<Eigen::VectorXd> b_tr(K_act);
         for (int f = 0; f < K_act; ++f) {
-          Eigen::MatrixXd Wf = solve_macro_basis(Phi, pen_mult, tr_r[f], lam);
-          W_sum.noalias() += Wf;
-          for (int r : va_r[f]) {
-            cand_oof.row(r) = Phi.row(r) * Wf;
+          G_tr[f] = G_all - G_blk[f];
+          b_tr[f] = b_all - b_blk[f];
+        }
+
+        // Solve all (lambda, fold) Cholesky systems in parallel and batch-predict OOF via GEMM
+        std::vector<Eigen::MatrixXd> W_fold_all(K_act, Eigen::MatrixXd::Zero(M_c, n_lams));
+        const int n_jobs = n_lams * K_act;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (n_jobs >= 2 && M_c >= 16)
+#endif
+        for (int job = 0; job < n_jobs; ++job) {
+          int li = job / K_act;
+          int f = job % K_act;
+          double lam = lams[li];
+          Eigen::MatrixXd A = G_tr[f];
+          for (int m = 0; m < M_c - 1; ++m) A(m, m) += lam * pen_mult[m];
+          A(M_c - 1, M_c - 1) += 1e-4;
+          W_fold_all[f].col(li) = A.llt().solve(b_tr[f]);
+        }
+
+        std::vector<Eigen::MatrixXd> pred_va(K_act);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (K_act >= 2 && N >= 256)
+#endif
+        for (int f = 0; f < K_act; ++f) {
+          int nf = static_cast<int>(Phi_blks[f].rows());
+          pred_va[f].resize(nf, n_lams);
+          if (nf > 0) {
+            math::gemm_f64_raw(false, false, nf, n_lams, M_c, Phi_blks[f].data(), nf,
+                               W_fold_all[f].data(), M_c, pred_va[f].data(), nf, 1.0, 0.0);
           }
         }
+        Eigen::MatrixXd pred_rest;
         if (!rest_rows.empty()) {
-          Eigen::MatrixXd W_mean = W_sum / static_cast<double>(K_act);
-          for (int r : rest_rows) cand_oof.row(r) = Phi.row(r) * W_mean;
+          Eigen::MatrixXd W_mean_all = Eigen::MatrixXd::Zero(M_c, n_lams);
+          for (int f = 0; f < K_act; ++f) W_mean_all.noalias() += W_fold_all[f];
+          W_mean_all /= static_cast<double>(K_act);
+          int nr = static_cast<int>(Phi_blks[K_act].rows());
+          pred_rest.resize(nr, n_lams);
+          math::gemm_f64_raw(false, false, nr, n_lams, M_c, Phi_blks[K_act].data(), nr,
+                             W_mean_all.data(), M_c, pred_rest.data(), nr, 1.0, 0.0);
         }
-        Eigen::MatrixXd cand_ev = gather_ev_eta(cand_oof);
+        for (int li = 0; li < n_lams; ++li) {
+          double* dst = cand_oofs[li].col(0).data();
+          for (int f = 0; f < K_act; ++f) {
+            const auto& vr = va_r[f];
+            const double* src = pred_va[f].col(li).data();
+            for (size_t k = 0; k < vr.size(); ++k) dst[vr[k]] = src[k];
+          }
+          if (!rest_rows.empty()) {
+            const double* src = pred_rest.col(li).data();
+            for (size_t k = 0; k < rest_rows.size(); ++k) dst[rest_rows[k]] = src[k];
+          }
+        }
+      } else {
+        // Binary / Multiclass: parallelize across all (lambda, fold) solves with OpenMP
+        const int n_jobs = n_lams * K_act;
+        std::vector<Eigen::MatrixXd> W_jobs(n_jobs);
+        std::vector<Eigen::MatrixXd> pred_jobs(n_jobs);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1) if (n_jobs >= 2 && N >= 128)
+#endif
+        for (int job = 0; job < n_jobs; ++job) {
+          int li = job / K_act;
+          int f = job % K_act;
+          Eigen::MatrixXd Wf = solve_macro_blocks(Phi_blks, y_blks_cv, sw_blks_cv, f, pen_mult, lams[li]);
+          int nf = static_cast<int>(Phi_blks[f].rows());
+          pred_jobs[job].resize(nf, out_dim);
+          if (nf > 0) {
+            math::gemm_f64_raw(false, false, nf, out_dim, M_c, Phi_blks[f].data(), nf,
+                               Wf.data(), M_c, pred_jobs[job].data(), nf, 1.0, 0.0);
+          }
+          W_jobs[job] = std::move(Wf);
+        }
+        for (int li = 0; li < n_lams; ++li) {
+          Eigen::MatrixXd W_sum = Eigen::MatrixXd::Zero(M_c, out_dim);
+          for (int f = 0; f < K_act; ++f) {
+            int job = li * K_act + f;
+            W_sum.noalias() += W_jobs[job];
+            const auto& vr = va_r[f];
+            const Eigen::MatrixXd& pj = pred_jobs[job];
+            for (int c = 0; c < out_dim; ++c) {
+              double* dst = cand_oofs[li].col(c).data();
+              const double* src = pj.col(c).data();
+              for (size_t k = 0; k < vr.size(); ++k) dst[vr[k]] = src[k];
+            }
+          }
+          if (!rest_rows.empty()) {
+            Eigen::MatrixXd W_mean = W_sum / static_cast<double>(K_act);
+            int nr = static_cast<int>(Phi_blks[K_act].rows());
+            Eigen::MatrixXd pr(nr, out_dim);
+            math::gemm_f64_raw(false, false, nr, out_dim, M_c, Phi_blks[K_act].data(), nr,
+                               W_mean.data(), M_c, pr.data(), nr, 1.0, 0.0);
+            for (int c = 0; c < out_dim; ++c) {
+              double* dst = cand_oofs[li].col(c).data();
+              const double* src = pr.col(c).data();
+              for (size_t k = 0; k < rest_rows.size(); ++k) dst[rest_rows[k]] = src[k];
+            }
+          }
+        }
+      }
+
+      // Strictly preserve original sequential lambda selection order
+      for (int li = 0; li < n_lams; ++li) {
+        Eigen::MatrixXd cand_ev = gather_ev_eta(cand_oofs[li]);
         double lc = math::compute_task_loss_from_eta(cfg.task, N_ev, out_dim, cand_ev.data(), y_ev.data(), sw_ev_ptr);
         if (std::isfinite(lc) && lc < best_loss) {
           math::PairedOOFResult pr = math::eval_paired_oof_improvement(
@@ -4761,9 +5068,9 @@ private:
           double req_t = found_any ? 1.00 : 0.80;
           if (pr.mean_d > 0.0 && pr.t_stat > req_t) {
             best_loss = lc;
-            best_oof = std::move(cand_oof);
+            best_oof = std::move(cand_oofs[li]);
             best_oof_ev = std::move(cand_ev);
-            best_lam = lam;
+            best_lam = lams[li];
             best_sp = sp;
             best_pa = pa;
             best_pb = pb;
@@ -4816,9 +5123,12 @@ private:
       for (int m = sp_end; m < M_c - 1; ++m) pen_mult[m] = 6.0;
       pen_mult[M_c - 1] = 0.0;
 
-      std::vector<int> all_rows(N);
-      std::iota(all_rows.begin(), all_rows.end(), 0);
-      W_macro = solve_macro_basis(Phi_all, pen_mult, all_rows, best_lam);
+      std::vector<Eigen::MatrixXd> all_phi_blk(1);
+      all_phi_blk[0] = std::move(Phi_all);
+      std::vector<std::vector<double>> all_y_blk(1, std::vector<double>(y_eval_ptr, y_eval_ptr + N));
+      std::vector<std::vector<double>> all_sw_blk;
+      if (sw) all_sw_blk.emplace_back(sw, sw + N);
+      W_macro = solve_macro_blocks(all_phi_blk, all_y_blk, all_sw_blk, -1, pen_mult, best_lam);
     }
 
     compute_working_targets(macro_oof_eta, y_clean, y_norm, sw, row_curv, row_grad, h_bar_out);
@@ -5489,24 +5799,42 @@ private:
     const int M_cliff = static_cast<int>(cliffs.size());
     const int C_nom = static_cast<int>(nom_chans.size());
     const float inv_tau = 1.0f / static_cast<float>(std::max(1e-3, H.tau_gate));
+#ifdef _OPENMP
+    const bool allow_par = (omp_in_parallel() == 0);
+#else
+    const bool allow_par = false;
+#endif
 
     Psi_out.resize(N, H.d_tot);
     int off = 0;
     if (M_cliff > 0) {
+      constexpr int kVec = 1024;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (allow_par && M_cliff >= 2 && static_cast<int64_t>(M_cliff) * N >= 16384)
+#endif
       for (int m = 0; m < M_cliff; ++m) {
-        float swm = std::exp(0.5f * H.log_omega_cliff(m));
+        const float swm = std::exp(0.5f * H.log_omega_cliff(m));
         const float* cm = cliff_rows.col(m).data();
         const uint8_t* ms = cliff_miss.data() + static_cast<size_t>(m) * N;
         float* dst = Psi_out.col(off + m).data();
-        for (int i = 0; i < N; ++i) {
-          dst[i] = ms[i] ? (swm * cm[i]) : (swm * std::tanh(cm[i] * inv_tau));
+        float arg_buf[kVec], tanh_buf[kVec];
+        for (int i0 = 0; i0 < N; i0 += kVec) {
+          const int cn = std::min(kVec, N - i0);
+          for (int k = 0; k < cn; ++k) arg_buf[k] = cm[i0 + k] * inv_tau;
+          math::vtanh_f32(cn, arg_buf, tanh_buf);
+          for (int k = 0; k < cn; ++k) {
+            dst[i0 + k] = ms[i0 + k] ? (swm * cm[i0 + k]) : (swm * tanh_buf[k]);
+          }
         }
       }
       off += M_cliff;
     }
     if (P_cont > 0) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (allow_par && P_cont >= 2 && static_cast<int64_t>(P_cont) * N >= 32768)
+#endif
       for (int p = 0; p < P_cont; ++p) {
-        float sp = std::exp(H.log_s_cont(p));
+        const float sp = std::exp(H.log_s_cont(p));
         const float* up = U_rows.col(p).data();
         float* dst = Psi_out.col(off + p).data();
         for (int i = 0; i < N; ++i) dst[i] = sp * up[i];
@@ -5514,38 +5842,79 @@ private:
       off += P_cont;
     }
     if (H.emb_dim > 0) {
-      Eigen::Map<Eigen::MatrixXf, 0, Eigen::OuterStride<>> Phi_view(
-          Psi_out.col(off).data(), N, H.emb_dim, Eigen::OuterStride<>(N));
+      float* phi_base = Psi_out.col(off).data();
       if (D_in > 0 && H.hid_dim > 0) {
-        Eigen::MatrixXf H_act(N, H.hid_dim);
-        math::gemm_f32(false, true, N, H.hid_dim, D_in, U_rows, H.W1, H_act, 1.0f, 0.0f);
-        for (int j = 0; j < H.hid_dim; ++j) {
-          float bj = H.b1(j);
-          float* col = H_act.col(j).data();
-          for (int i = 0; i < N; ++i) {
-            float z = col[i] + bj;
-            float sig = 1.0f / (1.0f + std::exp(-std::clamp(z, -40.0f, 40.0f)));
-            col[i] = z * sig;
+        constexpr int kBlk = 2048;
+        const int n_blks = (N + kBlk - 1) / kBlk;
+        const bool par_emb = allow_par && (n_blks >= 2) && (N >= 4096);
+#ifdef _OPENMP
+#pragma omp parallel if (par_emb)
+#endif
+        {
+          const int max_nb = std::min(kBlk, std::max(1, N));
+          Eigen::MatrixXf H_blk(max_nb, H.hid_dim);
+          std::vector<float> arg_buf(max_nb), exp_buf(max_nb);
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+          for (int bi = 0; bi < n_blks; ++bi) {
+            const int r0 = bi * kBlk;
+            const int nb = std::min(kBlk, N - r0);
+            math::gemm_f32_raw(false, true, nb, H.hid_dim, D_in,
+                               U_rows.data() + r0, N,
+                               H.W1.data(), H.hid_dim,
+                               H_blk.data(), nb, 1.0f, 0.0f);
+            for (int j = 0; j < H.hid_dim; ++j) {
+              const float bj = H.b1(j);
+              float* col = H_blk.data() + static_cast<size_t>(j) * nb;
+              for (int i = 0; i < nb; ++i) {
+                float z = col[i] + bj;
+                col[i] = z;
+                arg_buf[i] = -std::clamp(z, -40.0f, 40.0f);
+              }
+              math::vexp_f32(nb, arg_buf.data(), exp_buf.data());
+              for (int i = 0; i < nb; ++i) {
+                col[i] = col[i] / (1.0f + exp_buf[i]);
+              }
+            }
+            math::gemm_f32_raw(false, true, nb, H.emb_dim, H.hid_dim,
+                               H_blk.data(), nb,
+                               H.W2.data(), H.emb_dim,
+                               phi_base + r0, N, 1.0f, 0.0f);
+            math::gemm_f32_raw(false, true, nb, H.emb_dim, D_in,
+                               U_rows.data() + r0, N,
+                               H.V_lin.data(), H.emb_dim,
+                               phi_base + r0, N, 1.0f, 1.0f);
           }
         }
-        math::gemm_f32_raw(false, true, N, H.emb_dim, H.hid_dim,
-                           H_act.data(), N, H.W2.data(), H.emb_dim,
-                           Phi_view.data(), N, 1.0f, 0.0f);
-        math::gemm_f32_raw(false, true, N, H.emb_dim, D_in,
-                           U_rows.data(), N, H.V_lin.data(), H.emb_dim,
-                           Phi_view.data(), N, 1.0f, 1.0f);
       } else if (D_in > 0) {
-        math::gemm_f32_raw(false, true, N, H.emb_dim, D_in,
-                           U_rows.data(), N, H.V_lin.data(), H.emb_dim,
-                           Phi_view.data(), N, 1.0f, 0.0f);
+        constexpr int kBlk = 4096;
+        const int n_blks = (N + kBlk - 1) / kBlk;
+        const bool par_lin = allow_par && (n_blks >= 2) && (N >= 8192);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (par_lin)
+#endif
+        for (int bi = 0; bi < n_blks; ++bi) {
+          const int r0 = bi * kBlk;
+          const int nb = std::min(kBlk, N - r0);
+          math::gemm_f32_raw(false, true, nb, H.emb_dim, D_in,
+                             U_rows.data() + r0, N,
+                             H.V_lin.data(), H.emb_dim,
+                             phi_base + r0, N, 1.0f, 0.0f);
+        }
       } else {
+        Eigen::Map<Eigen::MatrixXf, 0, Eigen::OuterStride<>> Phi_view(
+            phi_base, N, H.emb_dim, Eigen::OuterStride<>(N));
         Phi_view.setZero();
       }
       off += H.emb_dim;
     }
     if (D_te > 0) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (allow_par && D_te >= 2 && static_cast<int64_t>(D_te) * N >= 32768)
+#endif
       for (int t = 0; t < D_te; ++t) {
-        float gt = std::exp(H.log_gamma_te(t));
+        const float gt = std::exp(H.log_gamma_te(t));
         const float* ut = U_rows.col(P_cont + t).data();
         float* dst = Psi_out.col(off + t).data();
         for (int i = 0; i < N; ++i) dst[i] = gt * ut[i];
@@ -5553,10 +5922,21 @@ private:
       off += D_te;
     }
 
-    psi_sq_out = Eigen::VectorXf::Zero(N);
-    for (int d = 0; d < H.d_tot; ++d) {
-      const float* pp = Psi_out.col(d).data();
-      for (int i = 0; i < N; ++i) psi_sq_out(i) += pp[i] * pp[i];
+    psi_sq_out.resize(N);
+    constexpr int kSqBlk = 4096;
+    const int n_sq_blks = (N + kSqBlk - 1) / kSqBlk;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (allow_par && n_sq_blks >= 2 && static_cast<int64_t>(H.d_tot) * N >= 32768)
+#endif
+    for (int bi = 0; bi < n_sq_blks; ++bi) {
+      const int r0 = bi * kSqBlk;
+      const int nb = std::min(kSqBlk, N - r0);
+      float* sq_dst = psi_sq_out.data() + r0;
+      std::fill(sq_dst, sq_dst + nb, 0.0f);
+      for (int d = 0; d < H.d_tot; ++d) {
+        const float* pp = Psi_out.col(d).data() + r0;
+        for (int i = 0; i < nb; ++i) sq_dst[i] += pp[i] * pp[i];
+      }
     }
     (void)C_nom;
   }
@@ -5930,12 +6310,15 @@ private:
       return (a.first != b.first) ? (a.first < b.first) : (a.second < b.second);
     };
 
-    ScopedSingleThreadBLAS blas_guard(N >= 16 && cfg.n_threads != 1);
-
 #ifdef _OPENMP
 #pragma omp parallel if (N >= 16)
 #endif
     {
+#ifdef _OPENMP
+      ScopedSingleThreadBLAS blas_guard(omp_in_parallel() != 0);
+#else
+      ScopedSingleThreadBLAS blas_guard(false);
+#endif
       Eigen::MatrixXf D_T;
       if (N > 0 && R > 0) D_T.resize(R, blk_cap);
       Eigen::MatrixXf Oh_q, Nom_T;
@@ -6566,12 +6949,15 @@ private:
       return (a.first != b.first) ? (a.first < b.first) : (a.second < b.second);
     };
 
-    ScopedSingleThreadBLAS blas_guard(N >= 16 && cfg.n_threads != 1);
-
 #ifdef _OPENMP
 #pragma omp parallel if (N >= 16)
 #endif
     {
+#ifdef _OPENMP
+      ScopedSingleThreadBLAS blas_guard(omp_in_parallel() != 0);
+#else
+      ScopedSingleThreadBLAS blas_guard(false);
+#endif
       Eigen::MatrixXf D_T(R, blk_cap);
       Eigen::MatrixXf Oh_q, Nom_T;
       if (has_blas_nom) {
