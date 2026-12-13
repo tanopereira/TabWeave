@@ -4,6 +4,7 @@
 #include "math_primitives.hpp"
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #if defined(_WIN32)
@@ -53,6 +54,8 @@ struct MetalTrunkSpec {
   int n_rows_total = 0;
   int max_batch = 128;
   int max_eval_chunk = 512;
+  bool eval_only = false;
+  bool dedicated_queue = false;
   std::vector<MetalCatColSpec> cat_cols;
 };
 
@@ -183,6 +186,27 @@ struct MetalDatasetHostView {
   const double* sample_weight = nullptr; // nullptr or n_rows
 };
 
+class TABWEAVE_METAL_API MetalDatasetHandle {
+public:
+  struct Impl;
+
+  MetalDatasetHandle() = default;
+  MetalDatasetHandle(const MetalTrunkSpec& spec, const MetalDatasetHostView& data);
+  ~MetalDatasetHandle();
+
+  MetalDatasetHandle(const MetalDatasetHandle&) = delete;
+  MetalDatasetHandle& operator=(const MetalDatasetHandle&) = delete;
+  MetalDatasetHandle(MetalDatasetHandle&& other) noexcept;
+  MetalDatasetHandle& operator=(MetalDatasetHandle&& other) noexcept;
+
+  bool is_valid() const noexcept;
+  int n_rows_total() const noexcept;
+
+private:
+  friend class MetalTrunkRunner;
+  std::shared_ptr<Impl> impl_;
+};
+
 class TABWEAVE_METAL_API MetalTrunkRunner {
 public:
   struct Impl;
@@ -190,6 +214,9 @@ public:
   MetalTrunkRunner(const MetalTrunkSpec& spec,
                    const MetalParamLayout& layout,
                    const MetalDatasetHostView& data);
+  MetalTrunkRunner(const MetalTrunkSpec& spec,
+                   const MetalParamLayout& layout,
+                   const MetalDatasetHandle& shared_data);
   ~MetalTrunkRunner();
 
   MetalTrunkRunner(const MetalTrunkRunner&) = delete;
@@ -214,6 +241,16 @@ public:
   // Writes out_delta_cm in column-major order with leading dimension out_delta_ld.
   void eval_rows(const int* rows, int n_eval, bool use_ema,
                  double* out_delta_cm, int out_delta_ld) const;
+
+  // Extended evaluation supporting contiguous rows (rows == nullptr -> [0..n_eval)),
+  // ensemble spread out_sigma_nn, mean hidden state out_h_raw_cm, and chunk-wise
+  // latent projection out_z_nn_cm = (H_mean - h_mean) * P_nn without allocating N x H.
+  void eval_rows_ext(const int* rows, int n_eval, bool use_ema,
+                     double* out_delta_cm, int out_delta_ld,
+                     double* out_sigma_nn = nullptr,
+                     double* out_h_raw_cm = nullptr, int out_h_raw_ld = 0,
+                     const double* P_nn_cm = nullptr, const double* h_mean = nullptr,
+                     double* out_z_nn_cm = nullptr, int out_z_nn_ld = 0, int q_nn = 0) const;
 
 private:
   Impl* impl_ = nullptr;
