@@ -3537,6 +3537,115 @@ void run_test20_manifold_genie_mst() {
     std::printf("  Test20d -> 1.5%% minority pocket: ROC-AUC=%.4f, |1T-8T|=%.1e\n", auc, d1v8);
     check_cond(auc >= 0.95 && d1v8 == 0.0, "Test20d 1.5% minority class preserved (AUC>=0.95) & 1T==8T");
   }
+
+  // Test 20e: Unbounded-N Stratified Subsampled Manifold Context (GLT ResManifold + TabWeave manifold_index)
+  {
+    // Part 1: Verify make_stratified_support_indices preserves fold balance & 1.5% minority class
+    const int N_s = 5000, M_s = 500;
+    std::vector<double> y_imb(N_s, 0.0);
+    for (int i = 0; i < 75; ++i) y_imb[i] = 1.0; // 1.5% positive
+    std::vector<int> folds_s = tabweave::math::make_stratified_folds(y_imb.data(), tabweave::TaskType::Binary, N_s, 5, 20265ULL);
+    std::vector<int> sub_a = tabweave::manifold::make_stratified_support_indices(
+        N_s, M_s, folds_s, 5, y_imb.data(), tabweave::TaskType::Binary, 1, 20265ULL);
+    std::vector<int> sub_b = tabweave::manifold::make_stratified_support_indices(
+        N_s, M_s, folds_s, 5, y_imb.data(), tabweave::TaskType::Binary, 1, 20265ULL);
+    int f_cnt[5] = {0, 0, 0, 0, 0};
+    int pos_cnt = 0;
+    for (int r : sub_a) {
+      f_cnt[folds_s[r]]++;
+      if (y_imb[r] > 0.5) pos_cnt++;
+    }
+    bool folds_bal = true;
+    for (int f = 0; f < 5; ++f) {
+      if (f_cnt[f] < 95 || f_cnt[f] > 105) folds_bal = false;
+    }
+    check_cond(sub_a == sub_b && static_cast<int>(sub_a.size()) == M_s && folds_bal && pos_cnt >= 5 && pos_cnt <= 10,
+               "Test20e make_stratified_support_indices is deterministic, fold-balanced, and preserves 1.5% minority class");
+
+    // Part 2: Subsampled GLT ResManifold & TabWeave manifold_index (N=2000 -> M=600) on 6-spiral + noise
+    std::mt19937 rng(20265);
+    std::normal_distribution<double> nd(0.0, 1.0);
+    std::uniform_real_distribution<double> ud(0.0, 1.0);
+    const int N_tr = 2000, N_te = 400, D_sig = 4, D = 16, n_cls = 6, M_cap = 600;
+    auto gen_spiral2 = [&](int N, std::vector<double>& X, std::vector<double>& y) {
+      X.resize(static_cast<size_t>(N) * D);
+      y.resize(N);
+      for (int i = 0; i < N; ++i) {
+        int c = i % n_cls;
+        y[i] = static_cast<double>(c);
+        double t = 0.25 + 1.35 * ud(rng);
+        double theta = t * 2.4 + (2.0 * 3.141592653589793 * c) / n_cls;
+        X[0 * N + i] = t * std::cos(theta) + 0.08 * nd(rng);
+        X[1 * N + i] = t * std::sin(theta) + 0.08 * nd(rng);
+        X[2 * N + i] = std::sin(2.0 * theta) + 0.10 * nd(rng);
+        X[3 * N + i] = std::cos(theta - t) + 0.10 * nd(rng);
+        for (int j = D_sig; j < D; ++j) X[static_cast<size_t>(j) * N + i] = nd(rng);
+      }
+    };
+    std::vector<double> X_tr, y_tr, X_te, y_te;
+    gen_spiral2(N_tr, X_tr, y_tr);
+    gen_spiral2(N_te, X_te, y_te);
+
+    tabweave::GLTConfig gc;
+    gc.task = tabweave::TaskType::Multiclass;
+    gc.num_classes = n_cls;
+    gc.n_threads = 1;
+    gc.seed = 20265;
+    gc.manifold_max_support = M_cap;
+    tabweave::GeodesicTransport g1;
+    g1.fit(X_tr.data(), y_tr.data(), N_tr, D, gc);
+    Eigen::MatrixXd gp1 = g1.predict(X_te.data(), N_te, D);
+
+    gc.n_threads = 8;
+    tabweave::GeodesicTransport g8;
+    g8.fit(X_tr.data(), y_tr.data(), N_tr, D, gc);
+    Eigen::MatrixXd gp8 = g8.predict(X_te.data(), N_te, D);
+    std::vector<uint8_t> gblob = g8.serialize();
+    tabweave::GeodesicTransport gdes = tabweave::GeodesicTransport::deserialize(gblob.data(), gblob.size());
+    Eigen::MatrixXd gp_des = gdes.predict(X_te.data(), N_te, D);
+
+    tabweave::ModelConfig mc;
+    mc.task = tabweave::TaskType::Multiclass;
+    mc.num_classes = n_cls;
+    mc.n_threads = 1;
+    mc.seed = 20265;
+    mc.manifold_max_support = M_cap;
+    tabweave::TabWeaveModel m1;
+    m1.fit(X_tr.data(), y_tr.data(), N_tr, D, mc);
+    Eigen::MatrixXd mp1 = m1.predict(X_te.data(), N_te, D);
+
+    mc.n_threads = 8;
+    tabweave::TabWeaveModel m8;
+    m8.fit(X_tr.data(), y_tr.data(), N_tr, D, mc);
+    Eigen::MatrixXd mp8 = m8.predict(X_te.data(), N_te, D);
+    std::vector<uint8_t> mblob = m8.serialize();
+    tabweave::TabWeaveModel mdes = tabweave::TabWeaveModel::deserialize(mblob.data(), mblob.size());
+    Eigen::MatrixXd mp_des = mdes.predict(X_te.data(), N_te, D);
+
+    int corr_g = 0, corr_m = 0;
+    for (int i = 0; i < N_te; ++i) {
+      Eigen::Index cg = 0, cm = 0;
+      gp8.row(i).maxCoeff(&cg);
+      mp8.row(i).maxCoeff(&cm);
+      if (static_cast<int>(cg) == static_cast<int>(y_te[i])) ++corr_g;
+      if (static_cast<int>(cm) == static_cast<int>(y_te[i])) ++corr_m;
+    }
+    double acc_g = static_cast<double>(corr_g) / N_te;
+    double acc_m = static_cast<double>(corr_m) / N_te;
+    double gd_1v8 = (gp1 - gp8).cwiseAbs().maxCoeff();
+    double gd_ser = (gp8 - gp_des).cwiseAbs().maxCoeff();
+    double md_1v8 = (mp1 - mp8).cwiseAbs().maxCoeff();
+    double md_ser = (mp8 - mp_des).cwiseAbs().maxCoeff();
+    std::printf("  Test20e (N=2000 -> M=600 subsampled) -> GLT acc=%.3f (mf_res=%d, idx=%d, |1v8|=%.1e, |ser|=%.1e) | TW acc=%.3f (idx=%d, |1v8|=%.1e, |ser|=%.1e)\n",
+                acc_g, g8.has_manifold_res ? 1 : 0, g8.manifold_res_index.n_rows, gd_1v8, gd_ser,
+                acc_m, m8.manifold_index.n_rows, md_1v8, md_ser);
+    check_cond(acc_g >= 0.88 && g8.has_manifold_res && g8.manifold_res_index.n_rows == M_cap &&
+                   gd_1v8 == 0.0 && gd_ser == 0.0,
+               "Test20e subsampled GLT ResManifold activates with exact M=600 index, 1T==8T (0.0), GLT1 v6 ser (0.0)");
+    check_cond(acc_m >= 0.90 && (!m8.manifold_index.active || m8.manifold_index.n_rows == M_cap) &&
+                   md_1v8 == 0.0 && md_ser == 0.0,
+               "Test20e subsampled TabWeave manifold context preserves accuracy, M<=600 index, 1T==8T (0.0), TWV1 v10 ser (0.0)");
+  }
 }
 
 void run_test21_realtabm_phase1() {

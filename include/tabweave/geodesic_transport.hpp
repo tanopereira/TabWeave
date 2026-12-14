@@ -52,6 +52,7 @@ struct GLTConfig {
   int max_cliffs = -1;
   int n_heads = -1;
   bool use_manifold_index = true;
+  int manifold_max_support = 16384; // Max indexed support rows for ResManifold (subsampled above this)
   std::vector<int> cat_cols;
 };
 
@@ -1952,8 +1953,8 @@ public:
         time_expired, cur_oof_eta, combined_neff, combined_lev, w_h_sum, accepted_head_weights, R_eval,
         nullptr, nullptr, nullptr, nullptr, &stage0_fallback_sa);
 
-    // Optional Stage 3.5: Full-N / Genie-MST Barrier Manifold Residual Refinement (standalone GLT)
-    if (cfg.use_manifold_index && !non_iid_shift && !time_expired() && n_train >= 300 && n_train <= 16384 &&
+    // Optional Stage 3.5: Subsampled/Full-N Genie-MST Barrier Manifold Residual Refinement (standalone GLT)
+    if (cfg.use_manifold_index && !non_iid_shift && !time_expired() && n_train >= 300 &&
         (static_cast<int>(heads.size()) >= K_act || static_cast<int>(stage0_fallback_sa.size()) >= K_act)) {
       const std::vector<GLTHead>& mf_heads = (static_cast<int>(heads.size()) >= K_act) ? heads : stage0_fallback_sa;
       Eigen::MatrixXd m_oof_delta;
@@ -2544,8 +2545,8 @@ public:
             }
           }
 
-          // Compete Full-N / Genie-MST Barrier Manifold Residual Transport against landmark ResTransport
-          if (cfg.use_manifold_index && n_train >= 300 && n_train <= 16384 && !time_expired()) {
+          // Compete Subsampled/Full-N Genie-MST Barrier Manifold Residual Transport against landmark ResTransport
+          if (cfg.use_manifold_index && n_train >= 300 && !time_expired()) {
             const std::vector<GLTHead>& mf_heads = use_existing_s0 ? heads : stage0_fallback_rc;
             manifold::ConsensusGenieManifold built_mf;
             Eigen::MatrixXd m_oof_delta;
@@ -3390,7 +3391,7 @@ private:
                               TimeFn&& time_expired) {
     const int n_train = static_cast<int>(U_all.rows());
     const int C_nom = static_cast<int>(nom_chans.size());
-    if (n_train < 200 || n_train > 16384 || K_act < 2 ||
+    if (n_train < 200 || K_act < 2 ||
         static_cast<int>(fold_heads.size()) < K_act || fold_heads[0].d_tot <= 0 || time_expired()) {
       return false;
     }
@@ -3426,10 +3427,61 @@ private:
       valid_mask[j] = (mx > 1e-12) ? 1u : 0u;
     }
 
+    // Deterministic fold- & target-stratified support subsampling when n_train > max_sup
+    const int max_sup = (cfg.manifold_max_support > 0) ? std::max(64, cfg.manifold_max_support) : 16384;
+    const bool subsampled = (n_train > max_sup);
+    std::vector<int> sub_idx;
+    std::vector<int> sub_folds;
+    std::vector<uint8_t> sub_valid_mask;
+    Eigen::MatrixXd m_curv_sub, m_grad_sub;
+    std::vector<uint16_t> sub_nom_slots;
+    std::vector<float> sub_nom_rho;
+    int n_sup = n_train;
+    if (subsampled) {
+      sub_idx = manifold::make_stratified_support_indices(
+          n_train, max_sup, fold_of, K_cv, y_clean_ptr, cfg.task, out_dim,
+          static_cast<uint64_t>(cfg.seed + 6131));
+      n_sup = static_cast<int>(sub_idx.size());
+      sub_folds.resize(n_sup);
+      sub_valid_mask.resize(n_sup);
+      m_curv_sub.resize(n_sup, curv_cols);
+      m_grad_sub.resize(n_sup, out_dim);
+      for (int si = 0; si < n_sup; ++si) {
+        int r = sub_idx[si];
+        sub_folds[si] = fold_of[r];
+        sub_valid_mask[si] = valid_mask[r];
+        m_curv_sub.row(si) = m_curv.row(r);
+        m_grad_sub.row(si) = m_grad.row(r);
+      }
+      if (C_nom > 0 && !all_nom_slots.empty() && !all_nom_rho.empty()) {
+        sub_nom_slots.resize(static_cast<size_t>(n_sup) * C_nom);
+        sub_nom_rho.resize(static_cast<size_t>(n_sup) * C_nom);
+        for (int si = 0; si < n_sup; ++si) {
+          int r = sub_idx[si];
+          std::memcpy(sub_nom_slots.data() + static_cast<size_t>(si) * C_nom,
+                      all_nom_slots.data() + static_cast<size_t>(r) * C_nom,
+                      static_cast<size_t>(C_nom) * sizeof(uint16_t));
+          std::memcpy(sub_nom_rho.data() + static_cast<size_t>(si) * C_nom,
+                      all_nom_rho.data() + static_cast<size_t>(r) * C_nom,
+                      static_cast<size_t>(C_nom) * sizeof(float));
+        }
+      }
+    }
+    const std::vector<int>* sup_folds_ptr = subsampled ? &sub_folds : &fold_of;
+    const std::vector<uint8_t>* sup_valid_ptr = subsampled ? &sub_valid_mask : &valid_mask;
+    const Eigen::MatrixXd& sup_curv = subsampled ? m_curv_sub : m_curv;
+    const Eigen::MatrixXd& sup_grad = subsampled ? m_grad_sub : m_grad;
+    const uint16_t* sup_nom_s_ptr = (C_nom > 0 && !all_nom_slots.empty())
+                                        ? (subsampled ? sub_nom_slots.data() : all_nom_slots.data())
+                                        : nullptr;
+    const float* sup_nom_r_ptr = (C_nom > 0 && !all_nom_rho.empty())
+                                     ? (subsampled ? sub_nom_rho.data() : all_nom_rho.data())
+                                     : nullptr;
+
     const GLTHead& H_ref0 = fold_heads[0];
-    const int k_top = std::clamp(H_ref0.top_k, 16, std::min(48, std::max(16, n_train / 4)));
+    const int k_top = std::clamp(H_ref0.top_k, 16, std::min(48, std::max(16, n_sup / 4)));
     const int ef = std::max(48, k_top * 2);
-    const int k_graph = (n_train >= 4000) ? 16 : 14;
+    const int k_graph = (n_sup >= 4000) ? 16 : 14;
 
     const double hbar_mean = m_h_bar.mean();
     Eigen::VectorXd p0_vec(out_dim);
@@ -3483,22 +3535,35 @@ private:
       Eigen::VectorXf psi_f_sq;
       compute_psi_for_head(H_f, U_all, all_cliff_vals, all_cliff_miss, Psi_f, psi_f_sq);
 
+      Eigen::MatrixXf Psi_f_sub;
+      const Eigen::MatrixXf* Psi_idx_ptr = &Psi_f;
+      if (subsampled) {
+        const int d_psi = static_cast<int>(Psi_f.cols());
+        Psi_f_sub.resize(n_sup, d_psi);
+        for (int j = 0; j < d_psi; ++j) {
+          const float* src_col = Psi_f.col(j).data();
+          float* dst_col = Psi_f_sub.col(j).data();
+          for (int si = 0; si < n_sup; ++si) dst_col[si] = src_col[sub_idx[si]];
+        }
+        Psi_idx_ptr = &Psi_f_sub;
+      }
+
       std::vector<float> nu_nom_v(C_nom, 0.0f);
       for (int c = 0; c < C_nom; ++c) {
         nu_nom_v[c] = (c < H_f.log_nu_nom.size()) ? std::exp(H_f.log_nu_nom(c)) : 0.0f;
       }
 
       manifold::ConsensusGenieManifold mf_f;
-      mf_f.build(Psi_f, k_graph, static_cast<uint64_t>(cfg.seed + 6131 + f * 97),
-                 &fold_of, std::min(5, K_cv), 0.45f,
+      mf_f.build(*Psi_idx_ptr, k_graph, static_cast<uint64_t>(cfg.seed + 6131 + f * 97),
+                 sup_folds_ptr, std::min(5, K_cv), 0.45f,
                  C_nom,
-                 (C_nom > 0 && !all_nom_slots.empty()) ? all_nom_slots.data() : nullptr,
-                 (C_nom > 0 && !all_nom_rho.empty()) ? all_nom_rho.data() : nullptr,
+                 sup_nom_s_ptr,
+                 sup_nom_r_ptr,
                  (C_nom > 0) ? nu_nom_v.data() : nullptr,
                  true);
       if (!mf_f.active || time_expired()) return false;
 
-      Eigen::MatrixXf T_f;
+      Eigen::MatrixXf T_f, T_f_sub;
       if (rt_use > 0) {
         T_f.resize(n_train, rt_use);
         for (int t = 0; t < rt_use; ++t) {
@@ -3506,9 +3571,19 @@ private:
           float* dp = T_f.col(t).data();
           for (int i = 0; i < n_train; ++i) dp[i] = H_f.tang_scale * math::soft_clip_f(sp[i], 4.5f);
         }
+        if (subsampled) {
+          T_f_sub.resize(n_sup, rt_use);
+          for (int t = 0; t < rt_use; ++t) {
+            const float* sp = T_f.col(t).data();
+            float* dp = T_f_sub.col(t).data();
+            for (int si = 0; si < n_sup; ++si) dp[si] = sp[sub_idx[si]];
+          }
+        }
       }
+      const Eigen::MatrixXf* T_sup_ptr = (rt_use > 0) ? (subsampled ? &T_f_sub : &T_f) : nullptr;
 
       const int nf_ev = static_cast<int>(f_ev_rows.size());
+      const int d_psi_f = mf_f.space.d_cont;
       const double lam0 = std::exp(static_cast<double>(H_f.log_lambda0));
       const double d_ref_val = std::max(0.0, static_cast<double>(H_f.d_ref));
       const manifold::GenieMST* mst_ptr = (mf_f.consensus_mst.lca_log > 0) ? &mf_f.consensus_mst : nullptr;
@@ -3518,6 +3593,7 @@ private:
 #endif
       {
         manifold::DeterministicNNDescent::QueryScratch sc;
+        std::vector<float> qrow(subsampled ? d_psi_f : 0, 0.0f);
         std::vector<manifold::DistId> nbrs;
         std::vector<std::pair<float, int>> heap;
         std::vector<double> wk_buf(k_top, 0.0);
@@ -3528,11 +3604,24 @@ private:
         for (int fi = 0; fi < nf_ev; ++fi) {
           const int r = f_ev_rows[fi];
           const int qi = row_to_ev[r];
-          const float* qx = mf_f.space.row_ptr(r);
-          const uint16_t* qs = mf_f.space.nom_slot_ptr(r);
-          const float* qr = mf_f.space.nom_rho_ptr(r);
+          const float* qx = nullptr;
+          const uint16_t* qs = nullptr;
+          const float* qr = nullptr;
+          if (!subsampled) {
+            qx = mf_f.space.row_ptr(r);
+            qs = mf_f.space.nom_slot_ptr(r);
+            qr = mf_f.space.nom_rho_ptr(r);
+          } else {
+            for (int j = 0; j < d_psi_f; ++j) {
+              float v = (j < Psi_f.cols()) ? Psi_f(r, j) : 0.0f;
+              qrow[j] = std::isfinite(v) ? v : 0.0f;
+            }
+            qx = qrow.data();
+            qs = (C_nom > 0 && !all_nom_slots.empty()) ? (all_nom_slots.data() + static_cast<size_t>(r) * C_nom) : nullptr;
+            qr = (C_nom > 0 && !all_nom_rho.empty()) ? (all_nom_rho.data() + static_cast<size_t>(r) * C_nom) : nullptr;
+          }
           mf_f.nn.query_knn(mf_f.space, qx, qs, qr, k_top, ef, sc, nbrs,
-                            f, fold_of.data(), valid_mask.data(), r);
+                            f, sup_folds_ptr->data(), sup_valid_ptr->data(), subsampled ? -1 : r);
           const int K = static_cast<int>(nbrs.size());
           if (K <= 0) continue;
           heap.resize(K);
@@ -3541,9 +3630,9 @@ private:
             const auto& cs = cands[ci];
             compute_res_delta_from_top_heap(
                 cfg.task, out_dim, lam0, d_ref_val,
-                heap, K, m_curv, m_grad,
+                heap, K, sup_curv, sup_grad,
                 cs.bw, cs.reg, &p0_vec, H_f,
-                (cs.rt > 0) ? &T_f : nullptr, (cs.rt > 0) ? &T_f : nullptr, r, cs.rt,
+                (cs.rt > 0) ? T_sup_ptr : nullptr, (cs.rt > 0) ? &T_f : nullptr, r, cs.rt,
                 wk_buf.data(), d_row.data(),
                 cs.bar_g, (cs.bar_g > 1e-9) ? mst_ptr : nullptr, mf_f.median_barrier);
             for (int co = 0; co < out_dim; ++co) cand_deltas[ci](qi, co) = d_row[co];
@@ -3551,7 +3640,48 @@ private:
         }
       }
 
-      if (f == 0) mf_fold0 = std::move(mf_f);
+      if (f == 0) {
+        mf_fold0 = std::move(mf_f);
+        // Fast Fold-0 UCB short-circuit on subsampled large tables to skip folds 1..4 when unpromising
+        if (subsampled && nf_ev >= 64 && K_act > 1) {
+          Eigen::MatrixXd base_f0(nf_ev, out_dim);
+          std::vector<double> y_f0(nf_ev), sw_f0;
+          if (sw) sw_f0.resize(nf_ev);
+          for (int fi = 0; fi < nf_ev; ++fi) {
+            int r = f_ev_rows[fi];
+            base_f0.row(fi) = base_eta_work.row(r);
+            y_f0[fi] = (cfg.task == TaskType::Regression) ? y_norm_ptr[r] : y_clean_ptr[r];
+            if (sw) sw_f0[fi] = sw[r];
+          }
+          const double* sw_f0p = sw ? sw_f0.data() : nullptr;
+          double best_ucb_f0 = -std::numeric_limits<double>::infinity();
+          Eigen::MatrixXd cand_f0(nf_ev, out_dim);
+          constexpr double f0_alphas[2] = {0.60, 1.00};
+          for (int ci = 0; ci < n_cands; ++ci) {
+            for (double a : f0_alphas) {
+              for (int fi = 0; fi < nf_ev; ++fi) {
+                int qi = row_to_ev[f_ev_rows[fi]];
+                cand_f0.row(fi) = base_f0.row(fi) + a * cand_deltas[ci].row(qi);
+              }
+              math::PairedOOFResult pr0 = math::eval_paired_oof_improvement(
+                  cfg.task, nf_ev, out_dim, base_f0.data(), cand_f0.data(), y_f0.data(),
+                  1.0, 1.0, sw_f0p);
+              if (std::isfinite(pr0.mean_d) && std::isfinite(pr0.se)) {
+                best_ucb_f0 = std::max(best_ucb_f0, pr0.mean_d + 1.50 * pr0.se);
+              }
+            }
+          }
+          if (std::isfinite(best_ucb_f0) && best_ucb_f0 <= 0.0) {
+            if (out_built_manifold && mf_fold0.active) *out_built_manifold = std::move(mf_fold0);
+            if (cfg.verbose >= 2) {
+              math::log_line(cfg.log_fn,
+                             "      [GLT ManifoldRes] Fold-0 UCB=%.2e <= 0 (N=%d, idx=%d) -> skipping remaining folds\n",
+                             best_ucb_f0, n_train, n_sup);
+            }
+            return false;
+          }
+        }
+      }
     }
 
     const bool use_ts_m = (cfg.use_ts_refinement && cfg.task != TaskType::Regression);
@@ -3616,14 +3746,18 @@ private:
     manifold_res_tang_dim = cands[best_ci].rt;
     manifold_res_top_k = k_top;
     manifold_res_p0_c = p0_vec;
-    manifold_res_h = std::move(m_curv);
-    manifold_res_g = std::move(m_grad);
+    manifold_res_h = subsampled ? std::move(m_curv_sub) : std::move(m_curv);
+    manifold_res_g = subsampled ? std::move(m_grad_sub) : std::move(m_grad);
     if (manifold_res_tang_dim > 0) {
-      manifold_res_tang.resize(n_train, manifold_res_tang_dim);
+      manifold_res_tang.resize(n_sup, manifold_res_tang_dim);
       for (int t = 0; t < manifold_res_tang_dim; ++t) {
         const float* sp = U_all.col(H_ref0.tang_chan_idx[t]).data();
         float* dp = manifold_res_tang.col(t).data();
-        for (int i = 0; i < n_train; ++i) dp[i] = H_ref0.tang_scale * math::soft_clip_f(sp[i], 4.5f);
+        if (subsampled) {
+          for (int si = 0; si < n_sup; ++si) dp[si] = H_ref0.tang_scale * math::soft_clip_f(sp[sub_idx[si]], 4.5f);
+        } else {
+          for (int i = 0; i < n_train; ++i) dp[i] = H_ref0.tang_scale * math::soft_clip_f(sp[i], 4.5f);
+        }
       }
     } else {
       manifold_res_tang.resize(0, 0);
@@ -3642,8 +3776,8 @@ private:
     }
     if (cfg.verbose >= 1) {
       math::log_line(cfg.log_fn,
-                     "      [GLT ManifoldRes] Accepted N=%d (k=%d, bw=%.2f, reg=%.1f, bar=%.2f, rt=%d, alpha=%.2f)\n",
-                     n_train, k_top, manifold_res_bw_scale, manifold_res_reg_mult,
+                     "      [GLT ManifoldRes] Accepted N=%d (idx=%d, k=%d, bw=%.2f, reg=%.1f, bar=%.2f, rt=%d, alpha=%.2f)\n",
+                     n_train, n_sup, k_top, manifold_res_bw_scale, manifold_res_reg_mult,
                      manifold_res_barrier_gamma, manifold_res_tang_dim, best_alpha);
     }
     return true;

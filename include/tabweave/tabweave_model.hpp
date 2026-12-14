@@ -68,6 +68,7 @@ struct ModelConfig {
   int active_folds = -1;     // <= 0 evaluates all k_folds; 1..k_folds evaluates prefix folds (multi-fidelity)
   double time_limit_sec = 0.0; // <= 0 = unlimited
   bool surrogate_mode = false;
+  int manifold_max_support = 65536; // Max indexed rows for shared ConsensusGenieManifold (subsampled above this)
 };
 
 class TabWeaveModel {
@@ -1232,7 +1233,7 @@ public:
     Eigen::MatrixXd d_glt_res_oob = Eigen::MatrixXd::Zero(n_train, out_dim);
     Eigen::MatrixXd d_glt_res_val = has_ext_val ? Eigen::MatrixXd::Zero(n_val, out_dim) : Eigen::MatrixXd(0, out_dim);
 
-    const bool large_fast_glt = (n_train > 25000 && n_train <= 65536 && d_cols <= 64 &&
+    const bool large_fast_glt = (n_train > 25000 && d_cols <= 64 &&
                                  (cfg.task != TaskType::Multiclass || out_dim <= 8) && eff_preset != 1);
     const bool try_glt = (!s2_saturated) && (!time_expired()) && (n_train >= 40) &&
                          ((n_train <= 25000 && !(eff_preset == 1 && n_train > 8000)) || large_fast_glt);
@@ -1502,7 +1503,7 @@ public:
         Eigen::VectorXd mf_log_core_tr, mf_bridge_tr, mf_bres_tr;
         std::vector<uint8_t> mf_reg_c_tr, mf_reg_f_tr;
         const int eff_n_mf = dup_clustered ? dup_n_groups : n_train;
-        const bool try_manifold = (!dup_clustered) && (eff_n_mf >= 300) && (n_train <= 65536) &&
+        const bool try_manifold = (!dup_clustered) && (eff_n_mf >= 300) &&
                                    !(eff_preset == 1 && n_train > 12000) && !time_expired();
         if (try_manifold) {
           manifold_raw_cols.clear();
@@ -1526,13 +1527,36 @@ public:
 
           Eigen::MatrixXf X_mf_tr = build_manifold_coords(train_grid, n_train, refine_psi_nn_tr);
           if (X_mf_tr.rows() == n_train && X_mf_tr.cols() >= 2) {
-            const int k_mf_g = (n_train >= 4000) ? 16 : 14;
-            manifold_index.build(X_mf_tr, k_mf_g, static_cast<uint64_t>(cfg.seed + 8209),
-                                 &shared_fold_of, std::min(5, k_cv_shared), 0.45f,
+            const int mf_max_sup = (cfg.manifold_max_support > 0) ? std::max(64, cfg.manifold_max_support) : 65536;
+            const bool mf_subsampled = (n_train > mf_max_sup);
+            Eigen::MatrixXf X_mf_sub;
+            std::vector<int> mf_sub_folds;
+            const Eigen::MatrixXf* X_mf_idx_ptr = &X_mf_tr;
+            const std::vector<int>* mf_idx_folds_ptr = &shared_fold_of;
+            if (mf_subsampled) {
+              std::vector<int> sub_idx = manifold::make_stratified_support_indices(
+                  n_train, mf_max_sup, shared_fold_of, k_cv_shared,
+                  y_train, cfg.task, out_dim, static_cast<uint64_t>(cfg.seed + 8209));
+              const int n_sup = static_cast<int>(sub_idx.size());
+              const int d_mf = static_cast<int>(X_mf_tr.cols());
+              X_mf_sub.resize(n_sup, d_mf);
+              mf_sub_folds.resize(n_sup);
+              for (int j = 0; j < d_mf; ++j) {
+                const float* src_col = X_mf_tr.col(j).data();
+                float* dst_col = X_mf_sub.col(j).data();
+                for (int si = 0; si < n_sup; ++si) dst_col[si] = src_col[sub_idx[si]];
+              }
+              for (int si = 0; si < n_sup; ++si) mf_sub_folds[si] = shared_fold_of[sub_idx[si]];
+              X_mf_idx_ptr = &X_mf_sub;
+              mf_idx_folds_ptr = &mf_sub_folds;
+            }
+            const int k_mf_g = (static_cast<int>(X_mf_idx_ptr->rows()) >= 4000) ? 16 : 14;
+            manifold_index.build(*X_mf_idx_ptr, k_mf_g, static_cast<uint64_t>(cfg.seed + 8209),
+                                 mf_idx_folds_ptr, std::min(5, k_cv_shared), 0.45f,
                                  0, nullptr, nullptr, nullptr, false);
             if (manifold_index.active && manifold_index.k_coarse >= 2 && manifold_index.k_fine >= 2) {
               std::vector<manifold::ConsensusGenieManifold::QueryTopology> topo_tr;
-              manifold_index.query_topology_batch(X_mf_tr, 10, topo_tr, &shared_fold_of, &shared_fold_of);
+              manifold_index.query_topology_batch(X_mf_tr, 10, topo_tr, &shared_fold_of, mf_idx_folds_ptr);
 
               // Strictly fold-masked Step-3 residual per fine Genie basin (zero OOF leakage)
               const int kf = manifold_index.k_fine;
@@ -1543,7 +1567,7 @@ public:
               for (int i = 0; i < n_train; ++i) {
                 int f = shared_fold_of[i];
                 if (f < 0 || f >= k_cv_shared || f >= K_act) continue;
-                int b = static_cast<int>(manifold_index.regime_fine[i]);
+                int b = static_cast<int>(topo_tr[i].reg_fine);
                 if (b < 0 || b >= kf) continue;
                 double ri = 0.0;
                 if (cfg.task == TaskType::Regression) {
@@ -1658,7 +1682,8 @@ public:
               }
               if (cfg.verbose >= 2) {
                 math::log_line(cfg.log_fn,
-                               "      [TabWeave Manifold] Built ConsensusGenieManifold (d=%d, K_coarse=%d, K_fine=%d, basin_t=%.2f -> refine=%d)\n",
+                               "      [TabWeave Manifold] Built ConsensusGenieManifold (idx=%d/%d, d=%d, K_coarse=%d, K_fine=%d, basin_t=%.2f -> refine=%d)\n",
+                               manifold_index.n_rows, n_train,
                                static_cast<int>(X_mf_tr.cols()), manifold_index.k_coarse, manifold_index.k_fine,
                                mf_t_stat, refine_uses_manifold ? 1 : 0);
               }

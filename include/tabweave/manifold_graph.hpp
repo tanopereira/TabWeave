@@ -1965,6 +1965,160 @@ inline ClusterFoldDetectionResult detect_entity_cluster_folds_scalable(
   return res;
 }
 
+// Deterministic fold- & target-stratified support subsampler for unbounded-N manifold indexing.
+// Guarantees proportional coverage across (fold, class/quantile) buckets, preserves rare minority
+// strata, and is bitwise identical across any thread count.
+inline std::vector<int> make_stratified_support_indices(
+    int N,
+    int max_support,
+    const std::vector<int>& fold_of,
+    int K_cv,
+    const double* y,
+    TaskType task,
+    int out_dim,
+    uint64_t seed) {
+  std::vector<int> out;
+  if (N <= 0 || max_support <= 0) return out;
+  if (N <= max_support) {
+    out.resize(N);
+    std::iota(out.begin(), out.end(), 0);
+    return out;
+  }
+
+  const int K_eff = std::max(1, K_cv);
+  const bool has_folds = (static_cast<int>(fold_of.size()) == N);
+
+  int n_strata = 1;
+  std::vector<int> stratum(N, 0);
+  if (y != nullptr) {
+    if (task == TaskType::Binary) {
+      n_strata = 2;
+      for (int i = 0; i < N; ++i) stratum[i] = (y[i] > 0.5) ? 1 : 0;
+    } else if (task == TaskType::Multiclass) {
+      n_strata = std::clamp(out_dim, 2, 64);
+      for (int i = 0; i < N; ++i) {
+        int c = std::max(0, static_cast<int>(std::llround(y[i])));
+        stratum[i] = (out_dim <= 64) ? std::min(c, n_strata - 1) : (c % n_strata);
+      }
+    } else {
+      n_strata = 16;
+      std::vector<int> ord(N);
+      std::iota(ord.begin(), ord.end(), 0);
+      std::sort(ord.begin(), ord.end(), [&](int a, int b) {
+        double ya = std::isfinite(y[a]) ? y[a] : 0.0;
+        double yb = std::isfinite(y[b]) ? y[b] : 0.0;
+        return (ya != yb) ? (ya < yb) : (a < b);
+      });
+      for (int r = 0; r < N; ++r) {
+        stratum[ord[r]] = static_cast<int>((static_cast<int64_t>(r) * n_strata) / N);
+      }
+    }
+  }
+
+  const int n_bkt = K_eff * n_strata;
+  std::vector<std::vector<int>> buckets(n_bkt);
+  for (int i = 0; i < N; ++i) {
+    int f = (has_folds && fold_of[i] >= 0 && fold_of[i] < K_eff) ? fold_of[i] : 0;
+    buckets[f * n_strata + stratum[i]].push_back(i);
+  }
+
+  int n_nonempty = 0;
+  for (int b = 0; b < n_bkt; ++b) {
+    if (!buckets[b].empty()) ++n_nonempty;
+  }
+
+  const double scale = static_cast<double>(max_support) / static_cast<double>(N);
+  std::vector<int> quota(n_bkt, 0);
+  std::vector<double> exact_q(n_bkt, 0.0);
+  int q_sum = 0;
+  const bool ensure_one = (max_support >= n_nonempty);
+  for (int b = 0; b < n_bkt; ++b) {
+    const int sz = static_cast<int>(buckets[b].size());
+    if (sz == 0) continue;
+    exact_q[b] = static_cast<double>(sz) * scale;
+    int q = static_cast<int>(std::floor(exact_q[b]));
+    if (ensure_one && q == 0) q = 1;
+    q = std::min(sz, q);
+    quota[b] = q;
+    q_sum += q;
+  }
+
+  if (q_sum < max_support) {
+    std::vector<int> order;
+    order.reserve(n_bkt);
+    for (int b = 0; b < n_bkt; ++b) {
+      if (quota[b] < static_cast<int>(buckets[b].size())) order.push_back(b);
+    }
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+      double fa = exact_q[a] - static_cast<double>(quota[a]);
+      double fb = exact_q[b] - static_cast<double>(quota[b]);
+      return (fa != fb) ? (fa > fb) : (a < b);
+    });
+    for (int b : order) {
+      if (q_sum >= max_support) break;
+      ++quota[b];
+      ++q_sum;
+    }
+    // Second pass if rounding left any remainder
+    for (int b = 0; b < n_bkt && q_sum < max_support; ++b) {
+      int avail = static_cast<int>(buckets[b].size()) - quota[b];
+      if (avail > 0) {
+        int add = std::min(avail, max_support - q_sum);
+        quota[b] += add;
+        q_sum += add;
+      }
+    }
+  } else if (q_sum > max_support) {
+    std::vector<int> order;
+    order.reserve(n_bkt);
+    for (int b = 0; b < n_bkt; ++b) {
+      if (quota[b] > 1) order.push_back(b);
+    }
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+      double fa = exact_q[a] - static_cast<double>(quota[a]);
+      double fb = exact_q[b] - static_cast<double>(quota[b]);
+      return (fa != fb) ? (fa < fb) : (a < b);
+    });
+    for (int b : order) {
+      if (q_sum <= max_support) break;
+      --quota[b];
+      --q_sum;
+    }
+    for (int b = 0; b < n_bkt && q_sum > max_support; ++b) {
+      if (quota[b] > 1) {
+        int sub = std::min(quota[b] - 1, q_sum - max_support);
+        quota[b] -= sub;
+        q_sum -= sub;
+      }
+    }
+  }
+
+  out.reserve(max_support);
+  for (int b = 0; b < n_bkt; ++b) {
+    const int q = quota[b];
+    if (q <= 0) continue;
+    auto& rows = buckets[b];
+    const int sz = static_cast<int>(rows.size());
+    if (q >= sz) {
+      out.insert(out.end(), rows.begin(), rows.end());
+    } else {
+      std::vector<std::pair<uint64_t, int>> keyed(sz);
+      for (int j = 0; j < sz; ++j) {
+        int r = rows[j];
+        keyed[j] = {math::splitmix64(seed ^ (static_cast<uint64_t>(r + 1) * 0x9e3779b97f4a7c15ULL)), r};
+      }
+      std::nth_element(keyed.begin(), keyed.begin() + q, keyed.end(),
+                       [](const auto& a, const auto& b) {
+                         return (a.first != b.first) ? (a.first < b.first) : (a.second < b.second);
+                       });
+      for (int j = 0; j < q; ++j) out.push_back(keyed[j].second);
+    }
+  }
+
+  std::sort(out.begin(), out.end());
+  return out;
+}
+
 } // namespace manifold
 
 } // namespace tabweave
