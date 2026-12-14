@@ -24,7 +24,7 @@ class TabWeaveModel;
 
 namespace detail {
 
-constexpr uint32_t kSerializationVersion = 9u;
+constexpr uint32_t kSerializationVersion = 10u;
 constexpr uint8_t kSerializationMagic[4] = {'T', 'W', 'V', '1'};
 
 inline uint64_t fnv1a_64(const uint8_t* data, size_t len) noexcept {
@@ -874,6 +874,12 @@ inline void write_sub_trunk(BinWriter& w, const SubTrunk& st) {
   w.write_mat_xf(st.b_out.val);
   w.write_bool(st.use_input_scaling);
   w.write_mat_xf(st.s_in.val);
+  w.write_bool(st.use_param_act);
+  w.write_mat_xf(st.act_alpha1.val);
+  w.write_mat_xf(st.act_alpha2.val);
+  if (st.n_layers >= 3) {
+    w.write_mat_xf(st.act_alpha3.val);
+  }
 }
 
 inline void read_adam_val_only(BinReader& r, math::AdamParam& p) {
@@ -964,6 +970,29 @@ inline void read_sub_trunk(BinReader& r, SubTrunk& st, uint32_t ver) {
     st.s_in.val = Eigen::MatrixXf::Ones(std::max(1, st.d_in), 1);
     st.s_in.m.resize(0, 0);
     st.s_in.v.resize(0, 0);
+  }
+  if (ver >= 10u) {
+    st.use_param_act = r.read_bool();
+    read_adam_val_only(r, st.act_alpha1);
+    read_adam_val_only(r, st.act_alpha2);
+    if (st.n_layers >= 3) {
+      read_adam_val_only(r, st.act_alpha3);
+    } else {
+      st.act_alpha3.val = Eigen::MatrixXf::Ones(std::max(1, st.H), 1);
+      st.act_alpha3.m.resize(0, 0);
+      st.act_alpha3.v.resize(0, 0);
+    }
+  } else {
+    st.use_param_act = false;
+    st.act_alpha1.val = Eigen::MatrixXf::Ones(std::max(1, st.H), 1);
+    st.act_alpha1.m.resize(0, 0);
+    st.act_alpha1.v.resize(0, 0);
+    st.act_alpha2.val = Eigen::MatrixXf::Ones(std::max(1, st.H), 1);
+    st.act_alpha2.m.resize(0, 0);
+    st.act_alpha2.v.resize(0, 0);
+    st.act_alpha3.val = Eigen::MatrixXf::Ones(std::max(1, st.H), 1);
+    st.act_alpha3.m.resize(0, 0);
+    st.act_alpha3.v.resize(0, 0);
   }
 }
 

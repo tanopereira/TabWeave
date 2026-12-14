@@ -51,6 +51,7 @@ struct MetalTrunkSpec {
   int d_cat_emb = 0;
   bool use_film = true;
   bool use_input_scaling = true;
+  bool use_param_act = true;
   TaskType task = TaskType::Regression;
   int n_rows_total = 0;
   int max_batch = 128;
@@ -81,6 +82,10 @@ struct MetalParamLayout {
   size_t off_per_omega = 0;  // n_per x k_freq
   size_t off_per_W = 0;      // n_per x (2*k_freq) x d_proj
   size_t off_cat_E = 0;      // sum_c cat_card[c] * cat_dims[c]
+  size_t off_alpha1 = 0;     // use_param_act ? H : 0
+  size_t off_alpha2 = 0;     // use_param_act ? H : 0
+  size_t off_alpha3 = 0;     // (use_param_act && n_layers >= 3) ? H : 0
+  size_t off_alpha_end = 0;  // end of contiguous act_alpha block
   size_t total_params = 0;
 
   std::vector<float> lr_mult_per_param;
@@ -159,6 +164,16 @@ struct MetalParamLayout {
       push_block(cat_tot, 1.0f, 0.5f);
     }
     l.off_s_in = spec.use_input_scaling ? push_block(d_in, spec.use_film ? 3.0f : 6.0f, 0.0f) : pos;
+    l.off_alpha1 = pos;
+    if (spec.use_param_act) {
+      l.off_alpha1 = push_block(H, 2.0f, 0.0f);
+      l.off_alpha2 = push_block(H, 2.0f, 0.0f);
+      l.off_alpha3 = (spec.n_layers >= 3) ? push_block(H, 2.0f, 0.0f) : pos;
+    } else {
+      l.off_alpha2 = pos;
+      l.off_alpha3 = pos;
+    }
+    l.off_alpha_end = pos;
     l.total_params = pos;
     return l;
   }
