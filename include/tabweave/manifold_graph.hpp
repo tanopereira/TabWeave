@@ -1802,22 +1802,27 @@ inline ClusterFoldDetectionResult detect_entity_cluster_folds_scalable(
     return std::llround(y_tr[i]) == std::llround(y_tr[j]);
   };
 
-  const float thr_close = 0.32f * med_pair;
-  const float thr_diam = 0.45f * med_pair;
+  const float thr_close = 0.05f * med_pair;
+  const float thr_diam = 0.09f * med_pair;
 
-  int n_close = 0, n_close_agree = 0;
+  int n_close = 0, n_close_agree = 0, n_gap = 0;
   for (int i = 0; i < N; ++i) {
     const size_t base = static_cast<size_t>(i) * static_cast<size_t>(k_nn);
     int32_t j = nn.knn_ids[base];
     float d2 = nn.knn_d2[base];
+    float d2_far = nn.knn_d2[base + static_cast<size_t>(k_nn - 1)];
     if (j >= 0 && d2 < thr_close) {
       ++n_close;
       if (same_y(i, j)) ++n_close_agree;
+      // Require either ultra-tight near-duplicate distance or a sharp replicate gap vs k_nn-th neighbor
+      // (rejects smooth dense IID manifolds like satellite/spam/shuttle where d_1 / d_16 ~ (1/16)^(2/d))
+      if (d2 < 0.005f * med_pair || (d2_far > 1e-6f && d2 < 0.20f * d2_far)) ++n_gap;
     }
   }
   const double frac_close = static_cast<double>(n_close) / static_cast<double>(N);
   const double agree_close = (n_close > 0) ? (static_cast<double>(n_close_agree) / static_cast<double>(n_close)) : 0.0;
-  if (frac_close < 0.25 || agree_close < std::max(0.80, base_agree + 0.12)) {
+  const double gap_frac = (n_close > 0) ? (static_cast<double>(n_gap) / static_cast<double>(n_close)) : 0.0;
+  if (frac_close < 0.25 || agree_close < std::max(0.90, base_agree + 0.15) || gap_frac < 0.40) {
     res.fold_of = math::make_stratified_folds(y_tr, task, N, K_cv, seed);
     return res;
   }

@@ -110,6 +110,11 @@ struct alignas(16) MetalBatchArgs {
   float omb2;
   float wd_eff;
   float ema_decay;
+
+  uint32_t use_input_scaling;
+  uint32_t off_s_in;
+  float label_smooth;
+  uint32_t _pad_realtabm;
 };
 
 struct CatDimLookup {
@@ -210,6 +215,11 @@ struct MetalBatchArgs {
   float omb2;
   float wd_eff;
   float ema_decay;
+
+  uint use_input_scaling;
+  uint off_s_in;
+  float label_smooth;
+  uint _pad_realtabm;
 };
 
 struct CatDimLookup {
@@ -264,7 +274,8 @@ kernel void k_build_w1_eff(
   uint k = kh / a.H_pad;
   uint h = kh % a.H_pad;
   if (c < a.d_in && h < a.H) {
-    W1_eff[tid] = params[a.off_W1 + c * a.H + h] * params[a.off_R_in + c * a.K + k];
+    float sv = (a.use_input_scaling > 0u) ? params[a.off_s_in + c] : 1.0f;
+    W1_eff[tid] = sv * params[a.off_W1 + c * a.H + h] * params[a.off_R_in + c * a.K + k];
   } else {
     W1_eff[tid] = 0.0f;
   }
@@ -936,7 +947,8 @@ kernel void k_silu_last_fused_head_loss(
       } else {
         float e = clamp(base_work_rm[r] + eta, -30.0f, 30.0f);
         float p = 1.0f / (1.0f + exp(-e));
-        dEta[kb_tg] = (p - y_work[r]) * sc;
+        float y_eff = (a.label_smooth > 0.0f) ? (y_work[r] * (1.0f - a.label_smooth) + 0.5f * a.label_smooth) : y_work[r];
+        dEta[kb_tg] = (p - y_eff) * sc;
       }
     }
   }
@@ -1009,7 +1021,8 @@ kernel void k_head_fwd_loss_bwd(
   } else if (a.task_type == 1u) {
     float eta = clamp(base_work_rm[r] + (Eta[tid] + params[a.off_b_out + k]), -30.0f, 30.0f);
     float p = 1.0f / (1.0f + exp(-eta));
-    dEta[tid] = (p - y_work[r]) * sc;
+    float y_eff = (a.label_smooth > 0.0f) ? (y_work[r] * (1.0f - a.label_smooth) + 0.5f * a.label_smooth) : y_work[r];
+    dEta[tid] = (p - y_eff) * sc;
   } else {
     uint O = a.out_dim;
     uint e_off = tid * O;
@@ -1027,10 +1040,12 @@ kernel void k_head_fwd_loss_bwd(
       se += exp(clamp(ev - max_e, -60.0f, 0.0f));
     }
     float inv_se = (se > 0.0f) ? (1.0f / se) : (1.0f / float(O));
+    float ls_base = a.label_smooth / float(O);
+    float ls_hi = 1.0f - a.label_smooth;
     for (uint oc = 0; oc < O; ++oc) {
       float ev = base_work_rm[r_off + oc] + (Eta[e_off + oc] + params[b_off + oc]);
       float ep = exp(clamp(ev - max_e, -60.0f, 0.0f)) * inv_se;
-      float target = (int(oc) == cls) ? 1.0f : 0.0f;
+      float target = ((int(oc) == cls) ? ls_hi : 0.0f) + ls_base;
       dEta[e_off + oc] = (ep - target) * sc;
     }
   }
@@ -2107,11 +2122,12 @@ kernel void k_reduce_w1(
   uint KH_pad = a.K * a.H_pad;
   uint ge_base = c * KH_pad + h;
   uint r_base = a.off_R_in + c * a.K;
+  float sv = (a.use_input_scaling > 0u) ? params[a.off_s_in + c] : 1.0f;
   float acc = 0.0f;
   for (uint k = 0; k < a.K; ++k) {
     acc = fma(grad_W1_eff[ge_base + k * a.H_pad], params[r_base + k], acc);
   }
-  grad[a.off_W1 + tid] = acc;
+  grad[a.off_W1 + tid] = acc * sv;
 }
 
 kernel void k_reduce_rin(
@@ -2128,12 +2144,37 @@ kernel void k_reduce_rin(
   uint KH_pad = a.K * a.H_pad;
   uint ge_base = c * KH_pad + k * a.H_pad;
   uint w1_base = a.off_W1 + c * a.H;
+  float sv = (a.use_input_scaling > 0u) ? params[a.off_s_in + c] : 1.0f;
   float acc = 0.0f;
   for (uint h = simd_lane; h < a.H; h += 32u) {
     acc = fma(grad_W1_eff[ge_base + h], params[w1_base + h], acc);
   }
   acc = simd_sum(acc);
-  if (simd_lane == 0u) grad[a.off_R_in + ck] = acc;
+  if (simd_lane == 0u) grad[a.off_R_in + ck] = acc * sv;
+}
+
+kernel void k_reduce_sin(
+    constant MetalBatchArgs& a [[buffer(0)]],
+    const device float* params [[buffer(1)]],
+    const device float* grad_W1_eff [[buffer(2)]],
+    device float* grad [[buffer(3)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]]) {
+  uint c = tg_id;
+  if (c >= a.d_in) return;
+  uint KH_pad = a.K * a.H_pad;
+  uint ge_row = c * KH_pad;
+  uint w1_base = a.off_W1 + c * a.H;
+  uint r_base = a.off_R_in + c * a.K;
+  uint tot_kh = a.K * a.H;
+  float acc = 0.0f;
+  for (uint kh = simd_lane; kh < tot_kh; kh += 32u) {
+    uint k = kh / a.H;
+    uint h = kh % a.H;
+    acc = fma(grad_W1_eff[ge_row + k * a.H_pad + h], params[w1_base + h] * params[r_base + k], acc);
+  }
+  acc = simd_sum(acc);
+  if (simd_lane == 0u) grad[a.off_s_in + c] = acc;
 }
 
 // ---------- Trainable Input Embeddings Backward (M4.4 + M5.2) ----------
@@ -2521,6 +2562,7 @@ struct MetalSingleton {
   id<MTLComputePipelineState> p_film_bwd_custom = nil;
   id<MTLComputePipelineState> p_reduce_w1 = nil;
   id<MTLComputePipelineState> p_reduce_rin = nil;
+  id<MTLComputePipelineState> p_reduce_sin = nil;
   id<MTLComputePipelineState> p_input_drop_bwd = nil;
   id<MTLComputePipelineState> p_ple_bwd_fused = nil;
   id<MTLComputePipelineState> p_per_bwd_all_fused = nil;
@@ -2611,6 +2653,7 @@ struct MetalSingleton {
         p_film_bwd_custom = make_pso("k_film_bwd_custom");
         p_reduce_w1 = make_pso("k_reduce_w1");
         p_reduce_rin = make_pso("k_reduce_rin");
+        p_reduce_sin = make_pso("k_reduce_sin");
         p_input_drop_bwd = make_pso("k_input_drop_bwd");
         p_ple_bwd_fused = make_pso("k_ple_bwd_fused");
         p_per_bwd_all_fused = make_pso("k_periodic_bwd_all_fused");
@@ -2631,7 +2674,7 @@ struct MetalSingleton {
                     p_rmsnorm_r3_bwd_p1 && p_rmsnorm_r3_bwd_p1_large &&
                     p_rmsnorm_r2_bwd_p1 && p_rmsnorm_r2_bwd_p1_large &&
                     p_reduce_pair_p2 && p_film_bwd_custom &&
-                    p_reduce_w1 && p_reduce_rin && p_input_drop_bwd &&
+                    p_reduce_w1 && p_reduce_rin && p_reduce_sin && p_input_drop_bwd &&
                     p_ple_bwd_fused && p_per_bwd_all_fused && p_cat_bwd &&
                     p_grad_norm_part && p_grad_norm_final && p_adamw_ema;
       }
@@ -3207,6 +3250,10 @@ struct MetalTrunkRunner::Impl {
 
     a.off_W1 = static_cast<uint32_t>(layout.off_W1);
     a.off_R_in = static_cast<uint32_t>(layout.off_R_in);
+    a.use_input_scaling = spec.use_input_scaling ? 1u : 0u;
+    a.off_s_in = static_cast<uint32_t>(layout.off_s_in);
+    a.label_smooth = 0.0f;
+    a._pad_realtabm = 0u;
     a.off_B1 = static_cast<uint32_t>(layout.off_B1);
     a.off_R2 = static_cast<uint32_t>(layout.off_R2);
     a.off_W2 = static_cast<uint32_t>(layout.off_W2);
@@ -3835,6 +3882,9 @@ struct MetalTrunkRunner::Impl {
       [enc setBuffer:buf_grad offset:0 atIndex:3];
       dispatch_1d(enc, ms.p_reduce_w1, static_cast<size_t>(args.d_in) * args.H);
       dispatch_tgs(enc, ms.p_reduce_rin, static_cast<size_t>(args.d_in) * args.K, 32u);
+      if (args.use_input_scaling > 0u) {
+        dispatch_tgs(enc, ms.p_reduce_sin, static_cast<size_t>(args.d_in), 32u);
+      }
 
       if (args.d_train > 0u) {
         if (args.in_thresh_u24 > 0u) {
@@ -4025,7 +4075,8 @@ void MetalTrunkRunner::run_epoch(const int* perm_rows, int n_tr,
                                  double eff_wd, double huber_delta,
                                  uint32_t in_thresh_u24, float inv_keep_in,
                                  uint32_t hid_thresh_u24, float inv_keep_hid,
-                                 double beta1, double beta2, double eps) {
+                                 double beta1, double beta2, double eps,
+                                 double label_smooth) {
   if (!is_valid() || impl_->eval_only || !perm_rows || n_tr <= 0 || batches.empty()) return;
   std::lock_guard<std::mutex> lk(impl_->run_mu);
   @autoreleasepool {
@@ -4047,6 +4098,7 @@ void MetalTrunkRunner::run_epoch(const int* perm_rows, int n_tr,
     base.beta2 = static_cast<float>(beta2);
     base.omb2 = static_cast<float>(1.0 - beta2);
     base.wd_eff = static_cast<float>(eff_wd);
+    base.label_smooth = static_cast<float>(std::clamp(label_smooth, 0.0, 0.25));
 
     // Encode up to 16 batches per command buffer to balance GPU utilization & watchdog safety
     constexpr size_t kBatchesPerCmdBuf = 16;

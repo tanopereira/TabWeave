@@ -2064,8 +2064,7 @@ private:
     if (N < 40 || K_cv < 2 || !y_tr || grid.n_rows != N) {
       return math::make_stratified_folds(y_tr, cfg.task, N, K_cv, seed);
     }
-    const bool use_scalable_nn = (N > 3000);
-    if (use_scalable_nn && (N > 65536 || (cfg.preset == 1 && N > 12000))) {
+    if (N > 65536 || (cfg.preset == 1 && N > 12000)) {
       return math::make_stratified_folds(y_tr, cfg.task, N, K_cv, seed);
     }
 
@@ -2077,21 +2076,27 @@ private:
     };
     std::vector<ColStat> sel_cols;
     sel_cols.reserve(std::min(32, D));
+    int bin_hist[256];
     for (int j = 0; j < D && static_cast<int>(sel_cols.size()) < 32; ++j) {
       if (j >= static_cast<int>(grid_spec.cols.size())) break;
       if (grid_spec.cols[j].is_categorical || grid_spec.cols[j].is_constant || grid_spec.cols[j].n_bins < 8) continue;
       const uint8_t* bcol = grid.bin_col(j);
+      std::memset(bin_hist, 0, sizeof(bin_hist));
       double sum = 0.0, ss = 0.0;
-      int cnt = 0;
+      int cnt = 0, max_bc = 0;
       for (int i = 0; i < N; ++i) {
-        if (bcol[i] != kMissingBin) {
+        uint8_t b = bcol[i];
+        if (b != kMissingBin) {
+          int c = ++bin_hist[b];
+          if (c > max_bc) max_bc = c;
           double v = static_cast<double>(grid.z_soft(i, j));
           sum += v;
           ss += v * v;
           ++cnt;
         }
       }
-      if (cnt < 10) continue;
+      // Skip sparse/zero-inflated columns (>50% of rows tied in a single bin, e.g. word counts)
+      if (cnt < 10 || max_bc * 2 > cnt) continue;
       double mean = sum / static_cast<double>(cnt);
       double var = (ss / static_cast<double>(cnt)) - mean * mean;
       if (!std::isfinite(var) || var <= 1e-10) continue;
@@ -2104,269 +2109,24 @@ private:
     }
 
     Eigen::MatrixXf Z(N, D_chk);
-    Eigen::VectorXf z_sq = Eigen::VectorXf::Zero(N);
     for (int cj = 0; cj < D_chk; ++cj) {
       const int j = sel_cols[cj].col;
       const float mu = sel_cols[cj].mean;
       const float isd = sel_cols[cj].inv_sd;
       const uint8_t* bcol = grid.bin_col(j);
       for (int i = 0; i < N; ++i) {
-        float val = (bcol[i] == kMissingBin)
-                        ? 0.0f
-                        : math::soft_clip_f((grid.z_soft(i, j) - mu) * isd, 4.5f);
-        Z(i, cj) = val;
-        z_sq(i) += val * val;
+        Z(i, cj) = (bcol[i] == kMissingBin)
+                       ? 0.0f
+                       : math::soft_clip_f((grid.z_soft(i, j) - mu) * isd, 4.5f);
       }
     }
 
-    if (use_scalable_nn) {
-      auto c_res = manifold::detect_entity_cluster_folds_scalable(
-          Z, y_tr, cfg.task, out_dim, K_cv, seed);
-      out_clustered = c_res.clustered;
-      if (out_clustered_rows) *out_clustered_rows = c_res.clustered_rows;
-      if (out_n_groups) *out_n_groups = c_res.n_groups;
-      return std::move(c_res.fold_of);
-    }
-
-    Eigen::MatrixXf D2(N, N);
-    math::gemm_f32(false, true, N, N, D_chk, Z, Z, D2, -2.0f, 0.0f);
-    const float inv_d = 1.0f / static_cast<float>(D_chk);
-    for (int j = 0; j < N; ++j) {
-      float* col = D2.col(j).data();
-      float sj = z_sq(j);
-      for (int i = 0; i < N; ++i) {
-        float d = (z_sq(i) + sj + col[i]) * inv_d;
-        col[i] = (d > 0.0f) ? d : 0.0f;
-      }
-    }
-
-    std::vector<float> bg_d2;
-    const int step_bg = (N > 256) ? (N / 256) : 1;
-    bg_d2.reserve(32768);
-    for (int i = 0; i < N; i += step_bg) {
-      for (int j = i + step_bg; j < N; j += step_bg) {
-        bg_d2.push_back(D2(i, j));
-      }
-    }
-    if (bg_d2.empty()) {
-      return math::make_stratified_folds(y_tr, cfg.task, N, K_cv, seed);
-    }
-    std::nth_element(bg_d2.begin(), bg_d2.begin() + bg_d2.size() / 2, bg_d2.end());
-    float med_pair = bg_d2[bg_d2.size() / 2];
-    if (!std::isfinite(med_pair) || med_pair <= 1e-5f) {
-      return math::make_stratified_folds(y_tr, cfg.task, N, K_cv, seed);
-    }
-
-    double y_sd = 1.0;
-    double base_agree = 0.28;
-    if (cfg.task == TaskType::Regression) {
-      double ys = 0.0, yss = 0.0;
-      for (int i = 0; i < N; ++i) {
-        ys += y_tr[i];
-        yss += y_tr[i] * y_tr[i];
-      }
-      double ym = ys / static_cast<double>(N);
-      double yv = std::max(0.0, (yss / static_cast<double>(N)) - ym * ym);
-      y_sd = (yv > 1e-12) ? std::sqrt(yv) : 1.0;
-    } else if (cfg.task == TaskType::Binary) {
-      int pos = 0;
-      for (int i = 0; i < N; ++i) {
-        if (y_tr[i] > 0.5) ++pos;
-      }
-      double p = static_cast<double>(pos) / static_cast<double>(N);
-      base_agree = p * p + (1.0 - p) * (1.0 - p);
-    } else {
-      const int nc = std::max(2, out_dim);
-      std::vector<int> cnt(nc, 0);
-      for (int i = 0; i < N; ++i) {
-        int c = std::clamp(static_cast<int>(std::llround(y_tr[i])), 0, nc - 1);
-        cnt[c]++;
-      }
-      base_agree = 0.0;
-      for (int c = 0; c < nc; ++c) {
-        double pc = static_cast<double>(cnt[c]) / static_cast<double>(N);
-        base_agree += pc * pc;
-      }
-    }
-    auto same_y = [&](int i, int j) -> bool {
-      if (cfg.task == TaskType::Regression) {
-        return std::abs(y_tr[i] - y_tr[j]) < 0.35 * y_sd;
-      }
-      if (cfg.task == TaskType::Binary) {
-        return (y_tr[i] > 0.5) == (y_tr[j] > 0.5);
-      }
-      return std::llround(y_tr[i]) == std::llround(y_tr[j]);
-    };
-
-    const float thr_close = 0.32f * med_pair;
-    const float thr_diam = 0.45f * med_pair;
-    int n_close = 0, n_close_agree = 0;
-    for (int i = 0; i < N; ++i) {
-      float best_d = std::numeric_limits<float>::infinity();
-      int best_j = -1;
-      for (int j = 0; j < N; ++j) {
-        if (j == i) continue;
-        float d = D2(i, j);
-        if (d < best_d) { best_d = d; best_j = j; }
-      }
-      if (best_j >= 0 && best_d < thr_close) {
-        ++n_close;
-        if (same_y(i, best_j)) ++n_close_agree;
-      }
-    }
-    double frac_close = static_cast<double>(n_close) / static_cast<double>(N);
-    double agree_close = (n_close > 0) ? (static_cast<double>(n_close_agree) / static_cast<double>(n_close)) : 0.0;
-    if (frac_close < 0.25 || agree_close < std::max(0.80, base_agree + 0.12)) {
-      return math::make_stratified_folds(y_tr, cfg.task, N, K_cv, seed);
-    }
-
-    struct PairDist { float d; int u; int v; };
-    std::vector<PairDist> edges;
-    for (int i = 0; i < N; ++i) {
-      for (int j = i + 1; j < N; ++j) {
-        float d = D2(i, j);
-        if (d < thr_close && same_y(i, j)) edges.push_back({d, i, j});
-      }
-    }
-    std::sort(edges.begin(), edges.end(), [](const PairDist& a, const PairDist& b) {
-      if (a.d != b.d) return a.d < b.d;
-      if (a.u != b.u) return a.u < b.u;
-      return a.v < b.v;
-    });
-
-    const int max_gsz = std::max(8, N / (3 * K_cv));
-    std::vector<int> uf(N);
-    std::iota(uf.begin(), uf.end(), 0);
-    std::vector<std::vector<int>> members(N);
-    for (int i = 0; i < N; ++i) members[i].push_back(i);
-    auto find_root = [&](int x) {
-      while (uf[x] != x) {
-        uf[x] = uf[uf[x]];
-        x = uf[x];
-      }
-      return x;
-    };
-    for (const auto& e : edges) {
-      int ru = find_root(e.u), rv = find_root(e.v);
-      if (ru == rv) continue;
-      if (static_cast<int>(members[ru].size() + members[rv].size()) > max_gsz) continue;
-      bool ok = true;
-      for (int a : members[ru]) {
-        for (int b : members[rv]) {
-          if (D2(a, b) >= thr_diam) { ok = false; break; }
-        }
-        if (!ok) break;
-      }
-      if (!ok) continue;
-      if (members[ru].size() < members[rv].size()) std::swap(ru, rv);
-      uf[rv] = ru;
-      members[ru].insert(members[ru].end(), members[rv].begin(), members[rv].end());
-      members[rv].clear();
-    }
-
-    std::vector<std::vector<int>> comp_rows;
-    comp_rows.reserve(N);
-    int n_in_dup = 0;
-    for (int i = 0; i < N; ++i) {
-      if (uf[i] != i || members[i].empty()) continue;
-      if (members[i].size() >= 2u) n_in_dup += static_cast<int>(members[i].size());
-      std::sort(members[i].begin(), members[i].end());
-      comp_rows.push_back(std::move(members[i]));
-    }
-    const int n_comp = static_cast<int>(comp_rows.size());
-    if (n_in_dup < static_cast<int>(std::ceil(0.20 * N)) || n_comp < 2 * K_cv) {
-      return math::make_stratified_folds(y_tr, cfg.task, N, K_cv, seed);
-    }
-
-    struct CompInfo {
-      int cid = 0;
-      int bucket = 0;
-      int size = 0;
-      int min_row = 0;
-      double reg_mean = 0.0;
-    };
-    std::vector<CompInfo> comps(n_comp);
-    int n_buckets = 1;
-    if (cfg.task == TaskType::Regression) {
-      n_buckets = 5;
-      for (int c = 0; c < n_comp; ++c) {
-        comps[c].cid = c;
-        comps[c].size = static_cast<int>(comp_rows[c].size());
-        comps[c].min_row = comp_rows[c][0];
-        double s = 0.0;
-        for (int r : comp_rows[c]) s += y_tr[r];
-        comps[c].reg_mean = s / static_cast<double>(comps[c].size);
-      }
-      std::sort(comps.begin(), comps.end(), [](const CompInfo& a, const CompInfo& b) {
-        return (a.reg_mean != b.reg_mean) ? (a.reg_mean < b.reg_mean) : (a.min_row < b.min_row);
-      });
-      for (int idx = 0; idx < n_comp; ++idx) {
-        comps[idx].bucket = std::clamp((idx * 5) / std::max(1, n_comp), 0, 4);
-      }
-    } else {
-      n_buckets = (cfg.task == TaskType::Binary) ? 2 : std::max(2, out_dim);
-      std::vector<int> cls_cnt(n_buckets, 0);
-      for (int c = 0; c < n_comp; ++c) {
-        comps[c].cid = c;
-        comps[c].size = static_cast<int>(comp_rows[c].size());
-        comps[c].min_row = comp_rows[c][0];
-        std::fill(cls_cnt.begin(), cls_cnt.end(), 0);
-        for (int r : comp_rows[c]) {
-          int cls = (cfg.task == TaskType::Binary)
-                        ? ((y_tr[r] > 0.5) ? 1 : 0)
-                        : std::clamp(static_cast<int>(std::llround(y_tr[r])), 0, n_buckets - 1);
-          cls_cnt[cls]++;
-        }
-        int best_b = 0;
-        for (int b = 1; b < n_buckets; ++b) {
-          if (cls_cnt[b] > cls_cnt[best_b]) best_b = b;
-        }
-        comps[c].bucket = best_b;
-      }
-    }
-    std::sort(comps.begin(), comps.end(), [](const CompInfo& a, const CompInfo& b) {
-      if (a.bucket != b.bucket) return a.bucket < b.bucket;
-      if (a.size != b.size) return a.size > b.size;
-      return a.min_row < b.min_row;
-    });
-
-    std::vector<int> fold_perm(K_cv);
-    std::iota(fold_perm.begin(), fold_perm.end(), 0);
-    uint64_t rng_s = math::splitmix64(seed);
-    for (int i = K_cv - 1; i > 0; --i) {
-      rng_s = math::splitmix64(rng_s);
-      int j = static_cast<int>(math::lemire_range(rng_s, static_cast<uint32_t>(i + 1)));
-      std::swap(fold_perm[i], fold_perm[j]);
-    }
-
-    std::vector<int> folds(N, 0);
-    std::vector<int> fold_total_rows(K_cv, 0);
-    std::vector<std::vector<int>> fold_bucket_rows(K_cv, std::vector<int>(n_buckets, 0));
-    for (const auto& info : comps) {
-      int best_f = fold_perm[0];
-      int best_score = fold_bucket_rows[best_f][info.bucket] * 4 + fold_total_rows[best_f];
-      for (int pi = 1; pi < K_cv; ++pi) {
-        int f = fold_perm[pi];
-        int sc = fold_bucket_rows[f][info.bucket] * 4 + fold_total_rows[f];
-        if (sc < best_score) {
-          best_score = sc;
-          best_f = f;
-        }
-      }
-      fold_bucket_rows[best_f][info.bucket] += info.size;
-      fold_total_rows[best_f] += info.size;
-      for (int r : comp_rows[info.cid]) folds[r] = best_f;
-    }
-
-    for (int f = 0; f < K_cv; ++f) {
-      if (fold_total_rows[f] < 2) {
-        return math::make_stratified_folds(y_tr, cfg.task, N, K_cv, seed);
-      }
-    }
-    out_clustered = true;
-    if (out_clustered_rows) *out_clustered_rows = n_in_dup;
-    if (out_n_groups) *out_n_groups = n_comp;
-    return folds;
+    auto c_res = manifold::detect_entity_cluster_folds_scalable(
+        Z, y_tr, cfg.task, out_dim, K_cv, seed);
+    out_clustered = c_res.clustered;
+    if (out_clustered_rows) *out_clustered_rows = c_res.clustered_rows;
+    if (out_n_groups) *out_n_groups = c_res.n_groups;
+    return std::move(c_res.fold_of);
   }
 
   Eigen::MatrixXd align_step2_oob_for_step3(int N, const double* y_train,

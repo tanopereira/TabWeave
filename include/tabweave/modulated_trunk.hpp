@@ -1821,6 +1821,7 @@ struct KParBatchWork {
 
   // Per-k deterministic gradient outputs (enables 1T == 8T bitwise exactness + schedule(dynamic,1))
   std::vector<Eigen::MatrixXf> grad_W1_k;  // K x (d_in x H)
+  std::vector<Eigen::VectorXf> grad_s_in_k; // K x d_in
   std::vector<Eigen::MatrixXf> grad_W2_k;  // K x (H x H)
   std::vector<Eigen::MatrixXf> grad_W3_k;  // K x (H x H)
   std::vector<Eigen::MatrixXf> grad_ctx_k; // K x (d_ctx x 2*H)
@@ -1857,6 +1858,7 @@ struct KParBatchWork {
       grad_ctx_k.assign(K, Eigen::MatrixXf(d_ctx, 2 * H));
     }
     grad_W1_k.assign(K, Eigen::MatrixXf(d_in, H));
+    grad_s_in_k.assign(K, Eigen::VectorXf::Zero(d_in));
     grad_W2_k.assign(K, Eigen::MatrixXf(H, H));
     if (n_layers >= 3) grad_W3_k.assign(K, Eigen::MatrixXf(H, H));
     if (d_train > 0) {
@@ -1974,6 +1976,9 @@ struct TrunkConfig {
   int periodic_d_proj = 2;
   bool use_ts_refinement = true;
   bool use_film = true;
+  bool use_input_scaling = true; // RealMLP learnable diagonal input scaling s_in folded into W1_eff
+  double label_smoothing = -1.0; // <0: adaptive (DirectTabM cls when not crisp), 0: off, >0: explicit
+  double adam_beta2 = 0.95;      // RealMLP short-epoch AdamW beta2
   const char* log_label = "ResidualMLP";
   int verbose = 0;
   math::LogFn log_fn = nullptr;
@@ -2029,6 +2034,7 @@ struct SubTrunk {
   std::vector<int> cat_card;
   std::vector<int> cat_dims;
   bool use_film = true;
+  bool use_input_scaling = true;
   bool active = false;
   bool used_metal_fit = false;
   int best_epoch = 0;
@@ -2049,6 +2055,7 @@ struct SubTrunk {
   // Trainable nominal categorical embeddings (cat_card[c] x cat_dims[c])
   std::vector<math::AdamParam> cat_E;
 
+  math::AdamParam s_in;        // d_in x 1 (RealMLP diagonal input scaling)
   math::AdamParam R_in;        // d_in x K
   math::AdamParam W1;          // d_in x H
   math::AdamParam B1;          // H x K
@@ -2070,6 +2077,7 @@ struct SubTrunk {
     for (auto& pw : per_W) pw.reset_first_moment();
     per_bias.reset_first_moment();
     for (auto& ce : cat_E) ce.reset_first_moment();
+    s_in.reset_first_moment();
     R_in.reset_first_moment();
     W1.reset_first_moment();
     B1.reset_first_moment();
@@ -2093,7 +2101,7 @@ struct SubTrunk {
     Eigen::MatrixXf per_omega, per_bias;
     std::vector<Eigen::MatrixXf> per_W;
     std::vector<Eigen::MatrixXf> cat_E;
-    Eigen::MatrixXf R_in, W1, B1, R2, W2, B2, R3, W3, B3, Gamma_film, Beta_film, b_out;
+    Eigen::MatrixXf s_in, R_in, W1, B1, R2, W2, B2, R3, W3, B3, Gamma_film, Beta_film, b_out;
     std::vector<Eigen::MatrixXf> W_out;
 
     void capture(const SubTrunk& m) {
@@ -2106,6 +2114,7 @@ struct SubTrunk {
       for (size_t i = 0; i < m.per_W.size(); ++i) per_W[i] = m.per_W[i].val;
       cat_E.resize(m.cat_E.size());
       for (size_t i = 0; i < m.cat_E.size(); ++i) cat_E[i] = m.cat_E[i].val;
+      s_in = m.s_in.val;
       R_in = m.R_in.val;
       W1 = m.W1.val;
       B1 = m.B1.val;
@@ -2131,6 +2140,7 @@ struct SubTrunk {
       m.per_bias.val = per_bias;
       for (size_t i = 0; i < per_W.size(); ++i) m.per_W[i].val = per_W[i];
       for (size_t i = 0; i < cat_E.size(); ++i) m.cat_E[i].val = cat_E[i];
+      if (s_in.size() > 0) m.s_in.val = s_in;
       m.R_in.val = R_in;
       m.W1.val = W1;
       m.B1.val = B1;
@@ -2156,6 +2166,9 @@ struct SubTrunk {
       m.per_bias.val.noalias() = lam_a * a.per_bias + lam_b * b.per_bias;
       for (size_t i = 0; i < a.per_W.size(); ++i) m.per_W[i].val.noalias() = lam_a * a.per_W[i] + lam_b * b.per_W[i];
       for (size_t i = 0; i < a.cat_E.size(); ++i) m.cat_E[i].val.noalias() = lam_a * a.cat_E[i] + lam_b * b.cat_E[i];
+      if (a.s_in.size() > 0 && b.s_in.size() == a.s_in.size()) {
+        m.s_in.val.noalias() = lam_a * a.s_in + lam_b * b.s_in;
+      }
       m.R_in.val.noalias() = lam_a * a.R_in + lam_b * b.R_in;
       m.W1.val.noalias() = lam_a * a.W1 + lam_b * b.W1;
       m.B1.val.noalias() = lam_a * a.B1 + lam_b * b.B1;
@@ -2195,6 +2208,7 @@ struct SubTrunk {
     sp.n_cat = n_cat;
     sp.d_cat_emb = d_cat_emb;
     sp.use_film = use_film;
+    sp.use_input_scaling = use_input_scaling && (s_in.val.rows() == d_in);
     sp.task = task;
     sp.n_rows_total = n_rows_total;
     sp.max_batch = max_batch;
@@ -2224,6 +2238,10 @@ struct SubTrunk {
       }
       for (int k = 0; k < K; ++k) {
         flat[lay.off_R_in + static_cast<size_t>(r) * K + k] = R_in.val(r, k);
+      }
+      if (use_input_scaling && s_in.val.rows() == d_in &&
+          lay.off_s_in + static_cast<size_t>(d_in) <= lay.total_params) {
+        flat[lay.off_s_in + static_cast<size_t>(r)] = s_in.val(r, 0);
       }
     }
     for (int k = 0; k < K; ++k) {
@@ -2300,6 +2318,10 @@ struct SubTrunk {
       }
       for (int k = 0; k < K; ++k) {
         R_in.val(r, k) = flat[lay.off_R_in + static_cast<size_t>(r) * K + k];
+      }
+      if (use_input_scaling && s_in.val.rows() == d_in &&
+          lay.off_s_in + static_cast<size_t>(d_in) <= lay.total_params) {
+        s_in.val(r, 0) = flat[lay.off_s_in + static_cast<size_t>(r)];
       }
     }
     for (int k = 0; k < K; ++k) {
@@ -2446,6 +2468,7 @@ struct SubTrunk {
       }
     }
 
+    s_in.init(d_in, 1, 1.0f);
     R_in.init(d_in, K, 1.0f);
     R2.init(H, K, 1.0f);
     {
@@ -2460,10 +2483,11 @@ struct SubTrunk {
 
     std::normal_distribution<double> norm_w(0.0, 1.0);
     std::normal_distribution<double> norm_b(0.0, 0.06);
+    std::uniform_real_distribution<double> uni_b1(-0.35, 0.35);
     W1.init(d_in, H);
     for (int i = 0; i < W1.val.size(); ++i) W1.val.data()[i] = static_cast<float>(norm_w(rng));
     B1.init(H, K);
-    for (int i = 0; i < B1.val.size(); ++i) B1.val.data()[i] = static_cast<float>(norm_b(rng));
+    for (int i = 0; i < B1.val.size(); ++i) B1.val.data()[i] = static_cast<float>(uni_b1(rng));
 
     W2.init(H, H);
     for (int i = 0; i < W2.val.size(); ++i) W2.val.data()[i] = static_cast<float>(norm_w(rng));
@@ -2517,12 +2541,18 @@ struct SubTrunk {
     void build(const SubTrunk& m, const std::vector<float>& ple_mean, const std::vector<float>& ple_mult) {
       const int KH = m.K * m.H;
       W1_eff.resize(m.d_in, KH);
+      const bool has_sin = m.use_input_scaling && (m.s_in.val.rows() == m.d_in);
+      const float* sinp = has_sin ? m.s_in.val.data() : nullptr;
       auto fill_k = [&](int k) {
         const float* rk = m.R_in.val.col(k).data();
         for (int h = 0; h < m.H; ++h) {
           float* __restrict__ dst = W1_eff.col(k * m.H + h).data();
           const float* __restrict__ w1_h = m.W1.val.col(h).data();
-          for (int c = 0; c < m.d_in; ++c) dst[c] = w1_h[c] * rk[c];
+          if (sinp) {
+            for (int c = 0; c < m.d_in; ++c) dst[c] = sinp[c] * w1_h[c] * rk[c];
+          } else {
+            for (int c = 0; c < m.d_in; ++c) dst[c] = w1_h[c] * rk[c];
+          }
         }
       };
 #ifdef _OPENMP
@@ -2674,7 +2704,7 @@ struct SubTrunk {
     Eigen::MatrixXf grad_per_om, grad_per_bias;
     std::vector<Eigen::MatrixXf> grad_per_W;
     std::vector<Eigen::MatrixXf> grad_cat_E;
-    Eigen::MatrixXf grad_R_in, grad_W1, grad_B1, grad_R2, grad_W2, grad_B2, grad_R3, grad_W3, grad_B3, grad_Gamma, grad_Beta;
+    Eigen::MatrixXf grad_s_in, grad_R_in, grad_W1, grad_B1, grad_R2, grad_W2, grad_B2, grad_R3, grad_W3, grad_B3, grad_Gamma, grad_Beta;
     Eigen::MatrixXf grad_b_out;
     std::vector<Eigen::MatrixXf> grad_W_out;
 
@@ -2693,6 +2723,7 @@ struct SubTrunk {
         int dm = (c < static_cast<int>(cat_dims_arg.size())) ? cat_dims_arg[c] : 2;
         grad_cat_E[c].resize(crd, dm);
       }
+      grad_s_in.resize(d_in_arg, 1);
       grad_R_in.resize(d_in_arg, k_arg);
       grad_W1.resize(d_in_arg, h_arg);
       grad_B1.resize(h_arg, k_arg);
@@ -2747,7 +2778,8 @@ struct SubTrunk {
                            uint64_t batch_salt, uint32_t in_thresh_u24, float inv_keep_in,
                            uint32_t hid_thresh_u24, float inv_keep_hid,
                            SliceWork& sw, SliceGrad& sg,
-                           const double* sample_weight = nullptr) const {
+                           const double* sample_weight = nullptr,
+                           double label_smooth = 0.0) const {
     const int KH = K * H;
     const int KB = K * B;
     const float inv_sqrt_din = 1.0f / std::sqrt(static_cast<float>(std::max(1, d_in)));
@@ -3189,7 +3221,8 @@ struct SubTrunk {
           } else if (task == TaskType::Binary) {
             double eta = std::clamp(base_work(r, 0) + static_cast<double>(sw.Eta_k[k].data()[bi] + b_out.val(0, k)), -30.0, 30.0);
             double p = 1.0 / (1.0 + std::exp(-eta));
-            sw.dEta_k[k].data()[bi] = static_cast<float>(wi * (p - y_work[r]) * inv_b * inv_K);
+            double y_eff = (label_smooth > 0.0) ? (y_work[r] * (1.0 - label_smooth) + 0.5 * label_smooth) : y_work[r];
+            sw.dEta_k[k].data()[bi] = static_cast<float>(wi * (p - y_eff) * inv_b * inv_K);
           } else {
             double max_e = -std::numeric_limits<double>::infinity();
             int cls = std::clamp(static_cast<int>(std::llround(y_work[r])), 0, out_dim - 1);
@@ -3204,9 +3237,12 @@ struct SubTrunk {
               se += e_tmp[oc];
             }
             double inv_se = (se > 0.0) ? (1.0 / se) : (1.0 / out_dim);
+            double ls_base = (label_smooth > 0.0) ? (label_smooth / static_cast<double>(out_dim)) : 0.0;
+            double ls_hi = 1.0 - label_smooth;
             for (int oc = 0; oc < out_dim; ++oc) {
+              double target = ((oc == cls) ? ls_hi : 0.0) + ls_base;
               sw.dEta_k[k].data()[static_cast<size_t>(oc) * B + bi] =
-                  static_cast<float>(wi * (e_tmp[oc] * inv_se - ((oc == cls) ? 1.0 : 0.0)) * inv_b * inv_K);
+                  static_cast<float>(wi * (e_tmp[oc] * inv_se - target) * inv_b * inv_K);
             }
           }
         }
@@ -3504,6 +3540,10 @@ struct SubTrunk {
 
     sg.grad_W1.setZero();
     sg.grad_R_in.setZero();
+    sg.grad_s_in.setZero();
+    const bool has_sin = use_input_scaling && (s_in.val.rows() == d_in);
+    const float* sinp = has_sin ? s_in.val.data() : nullptr;
+    float* gsin = sg.grad_s_in.data();
     for (int k = 0; k < K; ++k) {
       const float* rk = R_in.val.col(k).data();
       float* grk = sg.grad_R_in.col(k).data();
@@ -3511,10 +3551,20 @@ struct SubTrunk {
         const float* ge = sw.grad_W1_eff.col(k * H + h).data();
         float* gw1 = sg.grad_W1.col(h).data();
         const float* w1h = W1.val.col(h).data();
-        for (int c = 0; c < d_in; ++c) {
-          float g_val = ge[c];
-          gw1[c] += g_val * rk[c];
-          grk[c] += g_val * w1h[c];
+        if (sinp) {
+          for (int c = 0; c < d_in; ++c) {
+            float g_val = ge[c];
+            float sv = sinp[c];
+            gw1[c] += g_val * rk[c] * sv;
+            grk[c] += g_val * w1h[c] * sv;
+            gsin[c] += g_val * w1h[c] * rk[c];
+          }
+        } else {
+          for (int c = 0; c < d_in; ++c) {
+            float g_val = ge[c];
+            gw1[c] += g_val * rk[c];
+            grk[c] += g_val * w1h[c];
+          }
         }
       }
     }
@@ -4064,7 +4114,20 @@ struct SubTrunk {
     int c1_steps = cycle1_epochs * steps_per_epoch;
     int c2_steps = cycle2_epochs * steps_per_epoch;
     int warmup_steps = std::max(1, steps_per_epoch);
-    double beta1 = 0.9, beta2 = 0.99, eps = 1e-7;
+    use_input_scaling = cfg.use_input_scaling;
+    if (s_in.val.rows() != d_in) s_in.init(d_in, 1, 1.0f);
+    double eff_label_smooth = 0.0;
+    if (task != TaskType::Regression) {
+      if (cfg.label_smoothing >= 0.0) {
+        eff_label_smooth = std::clamp(cfg.label_smoothing, 0.0, 0.20);
+      } else if (!use_film) {
+        const bool crisp_task = (cfg.ref_s2_loss > 0.0 && cfg.ref_s2_loss < 0.06);
+        if (!crisp_task) {
+          eff_label_smooth = (task == TaskType::Multiclass) ? 0.035 : 0.025;
+        }
+      }
+    }
+    double beta1 = 0.9, beta2 = std::clamp(cfg.adam_beta2, 0.80, 0.9999), eps = 1e-7;
     const float kEmaDecay = (steps_per_epoch <= 20) ? 0.96f : 0.985f;
     const float kDirEmaMax = (steps_per_epoch <= 20) ? 0.96f : 0.99f;
     const char* metric_lbl = math::loss_metric_name(task, use_ts);
@@ -4209,7 +4272,7 @@ struct SubTrunk {
           }
           mrunner->run_epoch(perm.data(), n_tr, batches, eff_wd, huber_delta,
                              in_thresh_u24, inv_keep_in, hid_thresh_u24, inv_keep_hid,
-                             beta1, beta2, eps);
+                             beta1, beta2, eps, eff_label_smooth);
 
           const bool small_val = (n_va < 200);
           double val_loss = best_val_loss, ep_alpha = 1.0;
@@ -4419,6 +4482,10 @@ struct SubTrunk {
       slot_B3 = push_slot(&B3, [](SliceGrad& sg) { return &sg.grad_B3; }, 1.0f, 0.0f);
     }
     const int slot_R_in = push_slot(&R_in, [](SliceGrad& sg) { return &sg.grad_R_in; }, use_film ? 0.5f : 1.0f, use_film ? 0.5f : 0.0f);
+    int slot_s_in = -1;
+    if (use_input_scaling && s_in.val.rows() == d_in) {
+      slot_s_in = push_slot(&s_in, [](SliceGrad& sg) { return &sg.grad_s_in; }, use_film ? 3.0f : 6.0f, 0.0f);
+    }
     int slot_Gamma = -1, slot_Beta = -1;
     if (use_film) {
       slot_Gamma = push_slot(&Gamma_film, [](SliceGrad& sg) { return &sg.grad_Gamma; }, 0.5f, 1.0f);
@@ -4764,12 +4831,18 @@ struct SubTrunk {
 #pragma omp for schedule(dynamic, 1)
 #endif
             for (int k = 0; k < K; ++k) {
-              // Build L2-resident W1_eff_tmp = diag(R_in[:,k]) * W1 ONCE per pathway k (reused across sub-batches!)
+              // Build L2-resident W1_eff_tmp = diag(s_in * R_in[:,k]) * W1 ONCE per pathway k (reused across sub-batches!)
               const float* __restrict__ rk = R_in.val.col(k).data();
+              const bool has_sin_k = use_input_scaling && (s_in.val.rows() == d_in);
+              const float* __restrict__ sinp_k = has_sin_k ? s_in.val.data() : nullptr;
               for (int h = 0; h < H; ++h) {
                 const float* __restrict__ w1h = W1.val.col(h).data();
                 float* __restrict__ dst = ts.W1_eff_tmp.data() + static_cast<size_t>(h) * d_in;
-                for (int d = 0; d < d_in; ++d) dst[d] = w1h[d] * rk[d];
+                if (sinp_k) {
+                  for (int d = 0; d < d_in; ++d) dst[d] = sinp_k[d] * w1h[d] * rk[d];
+                } else {
+                  for (int d = 0; d < d_in; ++d) dst[d] = w1h[d] * rk[d];
+                }
               }
 
               std::memset(ts.gb1_acc.data(), 0, static_cast<size_t>(H) * sizeof(float));
@@ -4892,10 +4965,15 @@ struct SubTrunk {
                   for (int bi = 0; bi < Bs; ++bi) {
                     const double wi = sw_p ? sw_p[bi] : 1.0;
                     const double p = 1.0 / (1.0 + ts.loss_exp_buf[bi]);
-                    ts.dEta_tmp[bi] = static_cast<float>(wi * (p - y_p[bi]) * scale_loss);
+                    const double y_eff = (eff_label_smooth > 0.0)
+                                             ? (y_p[bi] * (1.0 - eff_label_smooth) + 0.5 * eff_label_smooth)
+                                             : y_p[bi];
+                    ts.dEta_tmp[bi] = static_cast<float>(wi * (p - y_eff) * scale_loss);
                   }
                 } else {
                   double* e_tmp = ts.e_tmp.data();
+                  const double ls_base = (eff_label_smooth > 0.0) ? (eff_label_smooth / static_cast<double>(out_dim)) : 0.0;
+                  const double ls_hi = 1.0 - eff_label_smooth;
                   for (int bi = 0; bi < Bs; ++bi) {
                     const double wi = sw_p ? sw_p[bi] : 1.0;
                     const int cls = std::clamp(static_cast<int>(std::llround(y_p[bi])), 0, out_dim - 1);
@@ -4913,8 +4991,9 @@ struct SubTrunk {
                     }
                     const double inv_se = (se > 0.0) ? (1.0 / se) : (1.0 / out_dim);
                     for (int oc = 0; oc < out_dim; ++oc) {
+                      const double target = ((oc == cls) ? ls_hi : 0.0) + ls_base;
                       ts.dEta_tmp[static_cast<size_t>(oc) * Bs + bi] =
-                          static_cast<float>(wi * (e_tmp[oc] * inv_se - ((oc == cls) ? 1.0 : 0.0)) * scale_loss);
+                          static_cast<float>(wi * (e_tmp[oc] * inv_se - target) * scale_loss);
                     }
                   }
                 }
@@ -5017,17 +5096,29 @@ struct SubTrunk {
                 }
               } // end sub-batch s loop
 
-              // Unpack L1 grad_W1_eff_tmp into grad_W1_k[k] and grad_R_in[:, k]
+              // Unpack L1 grad_W1_eff_tmp into grad_W1_k[k], grad_R_in[:, k], and grad_s_in_k[k]
               float* __restrict__ grk = gtot.grad_R_in.col(k).data();
+              float* __restrict__ gsik = has_sin_k ? kpar_bw.grad_s_in_k[k].data() : nullptr;
               std::memset(grk, 0, static_cast<size_t>(d_in) * sizeof(float));
+              if (gsik) std::memset(gsik, 0, static_cast<size_t>(d_in) * sizeof(float));
               for (int h = 0; h < H; ++h) {
                 const float* __restrict__ ge = ts.grad_W1_eff_tmp.data() + static_cast<size_t>(h) * d_in;
                 float* __restrict__ gw1 = kpar_bw.grad_W1_k[k].col(h).data();
                 const float* __restrict__ w1h = W1.val.col(h).data();
-                for (int d = 0; d < d_in; ++d) {
-                  const float gv = ge[d];
-                  gw1[d] = gv * rk[d];
-                  grk[d] += gv * w1h[d];
+                if (sinp_k) {
+                  for (int d = 0; d < d_in; ++d) {
+                    const float gv = ge[d];
+                    const float sv = sinp_k[d];
+                    gw1[d] = gv * rk[d] * sv;
+                    grk[d] += gv * w1h[d] * sv;
+                    gsik[d] += gv * w1h[d] * rk[d];
+                  }
+                } else {
+                  for (int d = 0; d < d_in; ++d) {
+                    const float gv = ge[d];
+                    gw1[d] = gv * rk[d];
+                    grk[d] += gv * w1h[d];
+                  }
                 }
               }
               std::memcpy(gtot.grad_B1.col(k).data(), ts.gb1_acc.data(), static_cast<size_t>(H) * sizeof(float));
@@ -5242,6 +5333,17 @@ struct SubTrunk {
               if (slot_W3 >= 0) slots[slot_W3].norm2 = n2_w3;
               if (slot_Gamma >= 0) slots[slot_Gamma].norm2 = n2_g;
               if (slot_Beta >= 0) slots[slot_Beta].norm2 = n2_b;
+              if (slot_s_in >= 0) {
+                float* __restrict__ dst_s = gtot.grad_s_in.data();
+                std::memcpy(dst_s, kpar_bw.grad_s_in_k[0].data(), static_cast<size_t>(d_in) * sizeof(float));
+                for (int k = 1; k < K; ++k) {
+                  const float* __restrict__ src_s = kpar_bw.grad_s_in_k[k].data();
+                  for (int d = 0; d < d_in; ++d) dst_s[d] += src_s[d];
+                }
+                double n2_sin = 0.0;
+                for (int d = 0; d < d_in; ++d) n2_sin += static_cast<double>(dst_s[d]) * static_cast<double>(dst_s[d]);
+                slots[slot_s_in].norm2 = n2_sin;
+              }
               if (slot_ple_bias >= 0) {
                 double s_pb = 0.0;
                 for (int p = 0; p < n_ple; ++p) s_pb += kpar_bw.ple_bias_n2[p];
@@ -5363,7 +5465,7 @@ struct SubTrunk {
               compute_slice_grads(X_st_rm, ple_m_rm, ple_f_rm, X_per_rm, cat_b_rm, C_ctx_rm, ple_mean, ple_mult,
                                   bp_shared, y_work, base_work, &perm[st + s_off], Bs, inv_b, task, huber_delta,
                                   b_salt, in_thresh_u24, inv_keep_in, hid_thresh_u24, inv_keep_hid,
-                                  sw_local, slice_grads[si], sample_weight);
+                                  sw_local, slice_grads[si], sample_weight, eff_label_smooth);
             }
 #ifdef _OPENMP
 #pragma omp for schedule(dynamic, 1)
@@ -7164,13 +7266,8 @@ public:
       const int nv0 = static_cast<int>(va_use0.size());
       if (nv0 < 16 || st_res.base_work.rows() != st_tr.base_work.rows()) return;
 
-      if (tr.use_film_cfg && !tr.fold_trunks[0].active && nv0 >= 250) {
-        skip_rest = true;
-        if (dyn_cfg.verbose >= 2) {
-          math::log_line(dyn_cfg.log_fn,
-                         "      [%s Fold-0 UCB] fold 0 inactive (nv0=%d) -> skipping remaining folds\n",
-                         dyn_cfg.log_label ? dyn_cfg.log_label : "ResidualMLP", nv0);
-        }
+      if (tr.use_film_cfg && !tr.fold_trunks[0].active) {
+        // Do not kill remaining folds based on a single damped fold 0; wait for multi-fold consensus
         return;
       }
 
@@ -7212,7 +7309,7 @@ public:
         math::PairedOOFResult pr = math::eval_paired_oof_improvement(
             tr.task, nv0, tr.out_dim, ref_va0.data(), cand_va0.data(), y_va0.data(),
             1.0, 1.0, st_tr.sample_weight ? sw_va0.data() : nullptr);
-        if (!std::isfinite(pr.se)) return;
+        if (!std::isfinite(pr.se) || pr.se <= 1e-12) return;
         if (nv0 >= 40 && (pr.mean_d + 1.25 * pr.se <= 0.0)) {
           skip_rest = true;
           if (dyn_cfg.verbose >= 2) {

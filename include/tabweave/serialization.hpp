@@ -24,7 +24,7 @@ class TabWeaveModel;
 
 namespace detail {
 
-constexpr uint32_t kSerializationVersion = 8u;
+constexpr uint32_t kSerializationVersion = 9u;
 constexpr uint8_t kSerializationMagic[4] = {'T', 'W', 'V', '1'};
 
 inline uint64_t fnv1a_64(const uint8_t* data, size_t len) noexcept {
@@ -872,6 +872,8 @@ inline void write_sub_trunk(BinWriter& w, const SubTrunk& st) {
   w.write_u64(static_cast<uint64_t>(st.W_out.size()));
   for (const auto& p : st.W_out) w.write_mat_xf(p.val);
   w.write_mat_xf(st.b_out.val);
+  w.write_bool(st.use_input_scaling);
+  w.write_mat_xf(st.s_in.val);
 }
 
 inline void read_adam_val_only(BinReader& r, math::AdamParam& p) {
@@ -954,6 +956,15 @@ inline void read_sub_trunk(BinReader& r, SubTrunk& st, uint32_t ver) {
   st.W_out.resize(n_wo);
   for (size_t i = 0; i < n_wo; ++i) read_adam_val_only(r, st.W_out[i]);
   read_adam_val_only(r, st.b_out);
+  if (ver >= 9u) {
+    st.use_input_scaling = r.read_bool();
+    read_adam_val_only(r, st.s_in);
+  } else {
+    st.use_input_scaling = false;
+    st.s_in.val = Eigen::MatrixXf::Ones(std::max(1, st.d_in), 1);
+    st.s_in.m.resize(0, 0);
+    st.s_in.v.resize(0, 0);
+  }
 }
 
 inline void write_modulated_trunk(BinWriter& w, const ModulatedTrunk& mt) {

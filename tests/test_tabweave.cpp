@@ -3539,6 +3539,216 @@ void run_test20_manifold_genie_mst() {
   }
 }
 
+void run_test21_realtabm_phase1() {
+  std::printf("\n[Test 21] RealTabM Phase 1 (s_in Diagonal Scaling, Adaptive Label Smoothing, beta2=0.95 & TWV1 v9)...\n");
+
+  // Test 21a: Exact analytical vs central finite-difference gradient check for s_in (Reg, Bin+LS, MC+LS)
+  {
+    std::mt19937 rng(21001);
+    std::normal_distribution<double> nd(0.0, 1.0);
+    const int N = 24, d_st = 6, d_ctx = 3, K = 4, H = 12;
+    tabweave::RowMatXf X_st(N, d_st), X_per(N, 0), C_ctx(N, d_ctx);
+    tabweave::RowMatU8 ple_m(N, 0), cat_b(N, 0);
+    tabweave::RowMatXf ple_f(N, 0);
+    std::vector<float> ple_mean, ple_mult;
+    for (int i = 0; i < N; ++i) {
+      for (int j = 0; j < d_st; ++j) X_st(i, j) = static_cast<float>(nd(rng));
+      for (int j = 0; j < d_ctx; ++j) C_ctx(i, j) = static_cast<float>(nd(rng));
+    }
+    std::vector<int> rids(N);
+    std::iota(rids.begin(), rids.end(), 0);
+
+    for (auto task_t : {tabweave::TaskType::Regression, tabweave::TaskType::Binary, tabweave::TaskType::Multiclass}) {
+      const int O = (task_t == tabweave::TaskType::Multiclass) ? 3 : 1;
+      const double ls = (task_t == tabweave::TaskType::Regression) ? 0.0 : ((task_t == tabweave::TaskType::Binary) ? 0.03 : 0.04);
+      Eigen::MatrixXd base_w = Eigen::MatrixXd::Zero(N, O);
+      std::vector<double> y_w(N, 0.0);
+      for (int i = 0; i < N; ++i) {
+        if (task_t == tabweave::TaskType::Regression) y_w[i] = nd(rng);
+        else if (task_t == tabweave::TaskType::Binary) y_w[i] = (i % 2 == 0) ? 1.0 : 0.0;
+        else y_w[i] = static_cast<double>(i % O);
+      }
+      tabweave::SubTrunk st;
+      std::mt19937 irng(21100 + static_cast<int>(task_t));
+      st.init_weights(K, H, d_st, 0, 12, 0, 8, 2, 0, {}, {}, d_ctx, O, false, irng, 2);
+      st.use_input_scaling = true;
+      for (int c = 0; c < st.d_in; ++c) st.s_in.val(c, 0) = 0.7f + 0.1f * static_cast<float>(c);
+
+      tabweave::SubTrunk::SliceWork sw;
+      sw.allocate(N, K, H, st.d_in, st.d_train, d_ctx, O, 0, 12, 0, 8, 2, false, 2);
+      tabweave::SubTrunk::SliceGrad sg;
+      sg.allocate(K, H, st.d_in, d_ctx, O, 0, 12, 0, 8, 2, 0, {}, {}, false, 2);
+
+      tabweave::SubTrunk::BatchPrecomp bp;
+      bp.build(st, ple_mean, ple_mult);
+      st.compute_slice_grads(X_st, ple_m, ple_f, X_per, cat_b, C_ctx, ple_mean, ple_mult,
+                             bp, y_w, base_w, rids.data(), N, 1.0f / static_cast<float>(N),
+                             task_t, 3.0, 12345ULL, 0u, 1.0f, 0u, 1.0f, sw, sg, nullptr, ls);
+
+      auto eval_loss = [&]() -> double {
+        tabweave::SubTrunk::BatchPrecomp bp2;
+        bp2.build(st, ple_mean, ple_mult);
+        tabweave::SubTrunk::SliceWork sw2;
+        sw2.allocate(N, K, H, st.d_in, st.d_train, d_ctx, O, 0, 12, 0, 8, 2, false, 2);
+        tabweave::SubTrunk::SliceGrad sg2;
+        sg2.allocate(K, H, st.d_in, d_ctx, O, 0, 12, 0, 8, 2, 0, {}, {}, false, 2);
+        st.compute_slice_grads(X_st, ple_m, ple_f, X_per, cat_b, C_ctx, ple_mean, ple_mult,
+                               bp2, y_w, base_w, rids.data(), N, 1.0f / static_cast<float>(N),
+                               task_t, 3.0, 12345ULL, 0u, 1.0f, 0u, 1.0f, sw2, sg2, nullptr, ls);
+        double loss = 0.0;
+        const double inv_nk = 1.0 / (static_cast<double>(N) * static_cast<double>(K));
+        for (int i = 0; i < N; ++i) {
+          for (int k = 0; k < K; ++k) {
+            if (task_t == tabweave::TaskType::Regression) {
+              double e = base_w(i, 0) + static_cast<double>(sw2.Eta_k[k].data()[i] + st.b_out.val(0, k)) - y_w[i];
+              double r = e / 3.0;
+              loss += inv_nk * 9.0 * (std::sqrt(1.0 + r * r) - 1.0);
+            } else if (task_t == tabweave::TaskType::Binary) {
+              double eta = std::clamp(base_w(i, 0) + static_cast<double>(sw2.Eta_k[k].data()[i] + st.b_out.val(0, k)), -30.0, 30.0);
+              double y_eff = y_w[i] * (1.0 - ls) + 0.5 * ls;
+              loss += inv_nk * (tabweave::math::softplus_stable(eta) - y_eff * eta);
+            } else {
+              int cls = static_cast<int>(std::llround(y_w[i]));
+              double mx = -1e30;
+              double evs[3];
+              for (int oc = 0; oc < O; ++oc) {
+                evs[oc] = base_w(i, oc) + static_cast<double>(sw2.Eta_k[k].data()[oc * N + i] + st.b_out.val(oc, k));
+                mx = std::max(mx, evs[oc]);
+              }
+              double se = 0.0;
+              for (int oc = 0; oc < O; ++oc) se += std::exp(evs[oc] - mx);
+              double lse = mx + std::log(se);
+              double ls_base = ls / static_cast<double>(O);
+              for (int oc = 0; oc < O; ++oc) {
+                double t = ((oc == cls) ? (1.0 - ls) : 0.0) + ls_base;
+                loss += inv_nk * t * (lse - evs[oc]);
+              }
+            }
+          }
+        }
+        return loss;
+      };
+
+      const float eps_fd = 1e-3f;
+      double max_rel = 0.0;
+      for (int c = 0; c < st.d_in; ++c) {
+        float orig = st.s_in.val(c, 0);
+        st.s_in.val(c, 0) = orig + eps_fd;
+        double lp = eval_loss();
+        st.s_in.val(c, 0) = orig - eps_fd;
+        double lm = eval_loss();
+        st.s_in.val(c, 0) = orig;
+        double fd = (lp - lm) / (2.0 * static_cast<double>(eps_fd));
+        double an = static_cast<double>(sg.grad_s_in(c, 0));
+        double rel = std::abs(an - fd) / std::max(1e-3, std::abs(fd));
+        max_rel = std::max(max_rel, rel);
+      }
+      std::printf("  Test21a (task=%d, ls=%.2f) -> s_in max_rel_grad_err=%.2e\n",
+                  static_cast<int>(task_t), ls, max_rel);
+      check_cond(max_rel < 2e-3, "Test21a s_in analytical vs FD gradient matches (< 2e-3)");
+    }
+  }
+
+  // Test 21b: High-noise soft feature selection via s_in (5 signal + 45 noise columns) & TWV1 v9 round-trip
+  {
+    std::mt19937 rng(21002);
+    std::normal_distribution<double> nd(0.0, 1.0);
+    const int N_tr = 900, N_te = 300, D_sig = 5, D_noise = 45, D = D_sig + D_noise;
+    auto gen_noisy = [&](int N, std::vector<double>& X, std::vector<double>& y) {
+      X.resize(static_cast<size_t>(N) * D);
+      y.resize(N);
+      for (int i = 0; i < N; ++i) {
+        for (int j = 0; j < D; ++j) X[static_cast<size_t>(j) * N + i] = nd(rng);
+        double x0 = X[0 * N + i], x1 = X[1 * N + i], x2 = X[2 * N + i], x3 = X[3 * N + i], x4 = X[4 * N + i];
+        y[i] = 2.0 * std::sin(x0 * x1) + 1.5 * x2 * x2 - 1.2 * x3 + 0.9 * std::cos(2.0 * x4) + 0.15 * nd(rng);
+      }
+    };
+    std::vector<double> X_tr, y_tr, X_te, y_te;
+    gen_noisy(N_tr, X_tr, y_tr);
+    gen_noisy(N_te, X_te, y_te);
+
+    tabweave::ModelConfig mc;
+    mc.task = tabweave::TaskType::Regression;
+    mc.n_threads = 1;
+    mc.seed = 21002;
+    tabweave::TabWeaveModel m1;
+    m1.fit(X_tr.data(), y_tr.data(), N_tr, D, mc);
+    Eigen::MatrixXd p1 = m1.predict(X_te.data(), N_te, D);
+
+    mc.n_threads = 8;
+    tabweave::TabWeaveModel m8;
+    m8.fit(X_tr.data(), y_tr.data(), N_tr, D, mc);
+    Eigen::MatrixXd p8 = m8.predict(X_te.data(), N_te, D);
+
+    std::vector<uint8_t> blob = m8.serialize();
+    tabweave::TabWeaveModel mdes = tabweave::TabWeaveModel::deserialize(blob.data(), blob.size());
+    Eigen::MatrixXd pdes = mdes.predict(X_te.data(), N_te, D);
+
+    double y_mean = 0.0;
+    for (double v : y_te) y_mean += v;
+    y_mean /= N_te;
+    double sse = 0.0, sst = 0.0;
+    for (int i = 0; i < N_te; ++i) {
+      double d = y_te[i] - p8(i, 0);
+      double t = y_te[i] - y_mean;
+      sse += d * d;
+      sst += t * t;
+    }
+    double r2 = 1.0 - sse / std::max(1e-12, sst);
+    double d1v8 = (p1 - p8).cwiseAbs().maxCoeff();
+    double dser = (p8 - pdes).cwiseAbs().maxCoeff();
+    bool has_learned_sin = false;
+    if (m8.direct_trunk.active_model && !m8.direct_trunk.fold_trunks.empty()) {
+      const auto& s_v = m8.direct_trunk.fold_trunks[0].s_in.val;
+      if (s_v.size() > 0 && (s_v.array() - 1.0f).abs().maxCoeff() > 1e-3f) has_learned_sin = true;
+    } else if (m8.trunk.active_model && !m8.trunk.fold_trunks.empty()) {
+      const auto& s_v = m8.trunk.fold_trunks[0].s_in.val;
+      if (s_v.size() > 0 && (s_v.array() - 1.0f).abs().maxCoeff() > 1e-3f) has_learned_sin = true;
+    }
+    std::printf("  Test21b (5 sig + 45 noise) -> R2=%.4f, learned_s_in=%d, |1T-8T|=%.1e, |TWV9 ser|=%.1e\n",
+                r2, has_learned_sin ? 1 : 0, d1v8, dser);
+    check_cond(r2 >= 0.85 && has_learned_sin && d1v8 == 0.0 && dser == 0.0,
+               "Test21b RealTabM learns s_in cleanly with strong R2, 1T==8T (0.0), and TWV1 v9 ser (0.0)");
+  }
+
+  // Test 21c: Crisp near-deterministic binary task (shuttle-like) -> adaptive LS auto-disables cleanly
+  {
+    std::mt19937 rng(21003);
+    std::normal_distribution<double> nd(0.0, 1.0);
+    const int N_tr = 800, N_te = 300, D = 8;
+    auto gen_crisp = [&](int N, std::vector<double>& X, std::vector<double>& y) {
+      X.resize(static_cast<size_t>(N) * D);
+      y.resize(N);
+      for (int i = 0; i < N; ++i) {
+        for (int j = 0; j < D; ++j) X[static_cast<size_t>(j) * N + i] = nd(rng);
+        double margin = X[0 * N + i] + 0.8 * X[1 * N + i] - 0.6 * X[2 * N + i];
+        y[i] = (margin > 0.0) ? 1.0 : 0.0;
+      }
+    };
+    std::vector<double> X_tr, y_tr, X_te, y_te;
+    gen_crisp(N_tr, X_tr, y_tr);
+    gen_crisp(N_te, X_te, y_te);
+
+    tabweave::ModelConfig mc;
+    mc.task = tabweave::TaskType::Binary;
+    mc.n_threads = 1;
+    mc.seed = 21003;
+    tabweave::TabWeaveModel m1;
+    m1.fit(X_tr.data(), y_tr.data(), N_tr, D, mc);
+    Eigen::MatrixXd p1 = m1.predict(X_te.data(), N_te, D);
+
+    mc.n_threads = 8;
+    tabweave::TabWeaveModel m8;
+    m8.fit(X_tr.data(), y_tr.data(), N_tr, D, mc);
+    Eigen::MatrixXd p8 = m8.predict(X_te.data(), N_te, D);
+
+    double ll = tabweave::math::compute_logloss(N_te, y_te.data(), p8.data());
+    double d1v8 = (p1 - p8).cwiseAbs().maxCoeff();
+    std::printf("  Test21c (Crisp Binary) -> LogLoss=%.4f, |1T-8T|=%.1e\n", ll, d1v8);
+    check_cond(ll < 0.12 && d1v8 == 0.0, "Test21c crisp binary preserves sharp LogLoss (<0.12) & 1T==8T");
+  }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -3582,6 +3792,7 @@ int main(int argc, char** argv) {
   if (should_run(18, "standalone_glt")) run_test18_standalone_glt();
   if (should_run(19, "multifidelity_and_master_weaver_v3")) run_test19_multifidelity_and_master_weaver_v3();
   if (should_run(20, "manifold_genie_mst")) run_test20_manifold_genie_mst();
+  if (should_run(21, "realtabm_phase1")) run_test21_realtabm_phase1();
   std::printf("=== ALL TESTS PASSED ===\n");
   return 0;
 }

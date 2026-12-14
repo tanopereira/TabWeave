@@ -50,6 +50,7 @@ struct MetalTrunkSpec {
   int n_cat = 0;
   int d_cat_emb = 0;
   bool use_film = true;
+  bool use_input_scaling = true;
   TaskType task = TaskType::Regression;
   int n_rows_total = 0;
   int max_batch = 128;
@@ -63,6 +64,7 @@ struct MetalTrunkSpec {
 struct MetalParamLayout {
   size_t off_W1 = 0;         // d_in x H
   size_t off_R_in = 0;       // d_in x K
+  size_t off_s_in = 0;       // use_input_scaling ? d_in : 0
   size_t off_B1 = 0;         // K x H
   size_t off_R2 = 0;         // K x H
   size_t off_W2 = 0;         // H x H
@@ -156,6 +158,7 @@ struct MetalParamLayout {
       }
       push_block(cat_tot, 1.0f, 0.5f);
     }
+    l.off_s_in = spec.use_input_scaling ? push_block(d_in, spec.use_film ? 3.0f : 6.0f, 0.0f) : pos;
     l.total_params = pos;
     return l;
   }
@@ -235,7 +238,8 @@ public:
                  double eff_wd, double huber_delta,
                  uint32_t in_thresh_u24, float inv_keep_in,
                  uint32_t hid_thresh_u24, float inv_keep_hid,
-                 double beta1, double beta2, double eps);
+                 double beta1, double beta2, double eps,
+                 double label_smooth = 0.0);
 
   // Evaluates rows using theta (use_ema=false) or ema (use_ema=true).
   // Writes out_delta_cm in column-major order with leading dimension out_delta_ld.
