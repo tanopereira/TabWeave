@@ -24,6 +24,7 @@ public:
   double c0 = 0.0;
   double c_gp = 1.0;
   double c_ens = 0.0;
+  double c_mf = 0.0;
   double min_se = 1e-6;
 
   std::vector<int> cont_cols;
@@ -42,6 +43,7 @@ public:
     c0 = 0.0;
     c_gp = 1.0;
     c_ens = 0.0;
+    c_mf = 0.0;
     min_se = 1e-6;
     cont_cols.clear();
     cat_cols.clear();
@@ -63,7 +65,8 @@ public:
            int out_dim,
            bool surrogate_mode = false,
            double nystrom_bw_mult = 1.0,
-           const double* sample_weight = nullptr) {
+           const double* sample_weight = nullptr,
+           const Eigen::VectorXd* manifold_ood = nullptr) {
     reset();
     const int N = grid.n_rows;
     const int D = grid.n_cols;
@@ -278,67 +281,87 @@ public:
       eval_gp_var_batch(grid, cal_idx.data(), n_cal, cal_v_gp.data());
     }
 
-    // 7. Ensemble variance signal s_ens^2 = tree_std^2 + nn_std^2
+    // 7. Ensemble variance signal s_ens^2 = tree_std^2 + nn_std^2 and optional manifold OOD signal
     std::vector<double> cal_v_ens(n_cal, 0.0);
-    double v_gp_mean = 0.0, v_ens_mean = 0.0;
+    std::vector<double> cal_v_mf(n_cal, 0.0);
+    double v_gp_mean = 0.0, v_ens_mean = 0.0, v_mf_mean = 0.0;
     for (int ci = 0; ci < n_cal; ++ci) {
       int r = cal_idx[ci];
       double ts = (tree_std && r < tree_std->size() && std::isfinite((*tree_std)(r))) ? (*tree_std)(r) : 0.0;
       double ns = (nn_std && r < nn_std->size() && std::isfinite((*nn_std)(r))) ? (*nn_std)(r) : 0.0;
       double se2 = ts * ts + ns * ns;
       cal_v_ens[ci] = se2;
+      double mv = (manifold_ood && r < manifold_ood->size() && std::isfinite((*manifold_ood)(r)))
+                      ? std::max(0.0, (*manifold_ood)(r))
+                      : 0.0;
+      double mv2 = mv * mv;
+      cal_v_mf[ci] = mv2;
       v_gp_mean += cal_v_gp[ci];
       v_ens_mean += se2;
+      v_mf_mean += mv2;
     }
     v_gp_mean /= static_cast<double>(n_cal);
     v_ens_mean /= static_cast<double>(n_cal);
+    v_mf_mean /= static_cast<double>(n_cal);
 
     const double gp_norm = std::max(1e-6, v_gp_mean);
     const bool has_ens = (v_ens_mean > 1e-11);
     const double ens_norm = has_ens ? v_ens_mean : 1.0;
+    const bool has_mf = (v_mf_mean > 1e-11);
+    const double mf_norm = has_mf ? v_mf_mean : 1.0;
 
     // 8. Simplex grid search minimizing weighted OOF Gaussian NLL
     double best_nll = std::numeric_limits<double>::infinity();
     double best_a0 = surrogate_mode ? 0.1 : 0.2;
     double best_agp = surrogate_mode ? 0.9 : 0.8;
     double best_aens = 0.0;
+    double best_amf = 0.0;
     double best_s2 = std::max(1e-6 * y_std * y_std, oof_mse);
     if (w_sum <= 1e-12) w_sum = static_cast<double>(n_cal);
 
     const int min_gp_step = surrogate_mode ? 4 : 1; // >= 0.4 in surrogate_mode, >= 0.1 otherwise
     const int max_a0_step = surrogate_mode ? 2 : 9; // <= 0.2 in surrogate_mode
+    const int max_mf_step = has_mf ? 4 : 0;
     for (int i_gp = min_gp_step; i_gp <= 10; ++i_gp) {
       for (int i_ens = 0; i_ens <= 10 - i_gp; ++i_ens) {
         if (!has_ens && i_ens > 0) continue;
-        int i_0 = 10 - i_gp - i_ens;
-        if (i_0 > max_a0_step) continue;
+        for (int i_mf = 0; i_mf <= std::min(max_mf_step, 10 - i_gp - i_ens); ++i_mf) {
+          int i_0 = 10 - i_gp - i_ens - i_mf;
+          if (i_0 > max_a0_step) continue;
 
-        double a0 = 0.1 * static_cast<double>(i_0);
-        double agp = 0.1 * static_cast<double>(i_gp);
-        double aens = 0.1 * static_cast<double>(i_ens);
+          double a0 = 0.1 * static_cast<double>(i_0);
+          double agp = 0.1 * static_cast<double>(i_gp);
+          double aens = 0.1 * static_cast<double>(i_ens);
+          double amf = 0.1 * static_cast<double>(i_mf);
 
-        double num = 0.0;
-        for (int ci = 0; ci < n_cal; ++ci) {
-          double ui = a0 + agp * (cal_v_gp[ci] / gp_norm) + (has_ens ? aens * (cal_v_ens[ci] / ens_norm) : 0.0);
-          ui = std::max(1e-4, ui);
-          double e = cal_e[ci];
-          num += cal_w[ci] * (e * e) / ui;
-        }
-        double s2 = std::max(1e-12 * y_std * y_std, num / w_sum);
-        double nll = 0.0;
-        for (int ci = 0; ci < n_cal; ++ci) {
-          double ui = std::max(1e-4, a0 + agp * (cal_v_gp[ci] / gp_norm) + (has_ens ? aens * (cal_v_ens[ci] / ens_norm) : 0.0));
-          double sig2 = std::max(1e-12 * y_std * y_std, s2 * ui);
-          double e = cal_e[ci];
-          nll += cal_w[ci] * (std::log(sig2) + (e * e) / sig2);
-        }
-        nll /= w_sum;
-        if (std::isfinite(nll) && nll < best_nll) {
-          best_nll = nll;
-          best_a0 = a0;
-          best_agp = agp;
-          best_aens = aens;
-          best_s2 = s2;
+          double num = 0.0;
+          for (int ci = 0; ci < n_cal; ++ci) {
+            double ui = a0 + agp * (cal_v_gp[ci] / gp_norm) +
+                        (has_ens ? aens * (cal_v_ens[ci] / ens_norm) : 0.0) +
+                        (has_mf ? amf * (cal_v_mf[ci] / mf_norm) : 0.0);
+            ui = std::max(1e-4, ui);
+            double e = cal_e[ci];
+            num += cal_w[ci] * (e * e) / ui;
+          }
+          double s2 = std::max(1e-12 * y_std * y_std, num / w_sum);
+          double nll = 0.0;
+          for (int ci = 0; ci < n_cal; ++ci) {
+            double ui = std::max(1e-4, a0 + agp * (cal_v_gp[ci] / gp_norm) +
+                                           (has_ens ? aens * (cal_v_ens[ci] / ens_norm) : 0.0) +
+                                           (has_mf ? amf * (cal_v_mf[ci] / mf_norm) : 0.0));
+            double sig2 = std::max(1e-12 * y_std * y_std, s2 * ui);
+            double e = cal_e[ci];
+            nll += cal_w[ci] * (std::log(sig2) + (e * e) / sig2);
+          }
+          nll /= w_sum;
+          if (std::isfinite(nll) && nll < best_nll) {
+            best_nll = nll;
+            best_a0 = a0;
+            best_agp = agp;
+            best_aens = aens;
+            best_amf = amf;
+            best_s2 = s2;
+          }
         }
       }
     }
@@ -351,12 +374,14 @@ public:
     c0 = best_s2 * best_a0;
     c_gp = best_s2 * best_agp / gp_norm;
     c_ens = has_ens ? (best_s2 * best_aens / ens_norm) : 0.0;
+    c_mf = has_mf ? (best_s2 * best_amf / mf_norm) : 0.0;
     active = true;
   }
 
   Eigen::VectorXd predict_se(const EncodedGrid& test_grid,
                              const Eigen::VectorXd* tree_std,
-                             const Eigen::VectorXd* nn_std) const {
+                             const Eigen::VectorXd* nn_std,
+                             const Eigen::VectorXd* manifold_ood = nullptr) const {
     const int N = test_grid.n_rows;
     Eigen::VectorXd se(N);
     if (N <= 0) return se;
@@ -373,7 +398,10 @@ public:
       for (int i = 0; i < N; ++i) {
         double ts = (tree_std && i < tree_std->size() && std::isfinite((*tree_std)(i))) ? (*tree_std)(i) : 0.0;
         double ns = (nn_std && i < nn_std->size() && std::isfinite((*nn_std)(i))) ? (*nn_std)(i) : 0.0;
-        double var = std::max(min_var, c0 + c_ens * (ts * ts + ns * ns));
+        double mv = (manifold_ood && i < manifold_ood->size() && std::isfinite((*manifold_ood)(i)))
+                        ? std::max(0.0, (*manifold_ood)(i))
+                        : 0.0;
+        double var = std::max(min_var, c0 + c_ens * (ts * ts + ns * ns) + c_mf * (mv * mv));
         se(i) = std::sqrt(var);
       }
       return se;
@@ -384,6 +412,7 @@ public:
 
     const double* ts_ptr = (tree_std && tree_std->size() >= N) ? tree_std->data() : nullptr;
     const double* ns_ptr = (nn_std && nn_std->size() >= N) ? nn_std->data() : nullptr;
+    const double* mf_ptr = (manifold_ood && manifold_ood->size() >= N) ? manifold_ood->data() : nullptr;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if (N >= 8192)
 #endif
@@ -394,7 +423,12 @@ public:
       double ns = (ns_ptr && std::isfinite(ns_ptr[i]))
                       ? ns_ptr[i]
                       : ((nn_std && i < nn_std->size() && std::isfinite((*nn_std)(i))) ? (*nn_std)(i) : 0.0);
-      double var = std::max(min_var, c0 + c_gp * v_gp_all[i] + c_ens * (ts * ts + ns * ns));
+      double mv = (mf_ptr && std::isfinite(mf_ptr[i]))
+                      ? std::max(0.0, mf_ptr[i])
+                      : ((manifold_ood && i < manifold_ood->size() && std::isfinite((*manifold_ood)(i)))
+                             ? std::max(0.0, (*manifold_ood)(i))
+                             : 0.0);
+      double var = std::max(min_var, c0 + c_gp * v_gp_all[i] + c_ens * (ts * ts + ns * ns) + c_mf * (mv * mv));
       se(i) = std::sqrt(var);
     }
     return se;

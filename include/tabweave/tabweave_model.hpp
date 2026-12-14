@@ -2,6 +2,7 @@
 #define TABWEAVE_MODEL_HPP
 
 #include "geodesic_transport.hpp"
+#include "manifold_graph.hpp"
 #include "math_primitives.hpp"
 #include "modulated_trunk.hpp"
 #include "quantized_grid.hpp"
@@ -91,6 +92,15 @@ public:
   bool refine_uses_sigma_res = false;
   bool refine_uses_sigma_dir = false;
   bool refine_uses_glt = false;
+  bool refine_uses_manifold = false;
+  bool manifold_uses_psi_nn = false;
+  int manifold_psi_nn_src = 0;
+  int manifold_psi_cols = 0;
+  float manifold_psi_scale = 0.75f;
+  std::vector<int> manifold_raw_cols;
+  std::vector<float> manifold_col_weights;
+  std::vector<double> manifold_basin_res;
+  manifold::ConsensusGenieManifold manifold_index;
   bool glt_specialist_active = false;
   bool glt_res_active = false;
   GeodesicTransport glt_specialist;
@@ -231,6 +241,15 @@ public:
     refine_uses_sigma_res = false;
     refine_uses_sigma_dir = false;
     refine_uses_glt = false;
+    refine_uses_manifold = false;
+    manifold_uses_psi_nn = false;
+    manifold_psi_nn_src = 0;
+    manifold_psi_cols = 0;
+    manifold_psi_scale = 0.75f;
+    manifold_raw_cols.clear();
+    manifold_col_weights.clear();
+    manifold_basin_res.clear();
+    manifold_index.reset();
     glt_specialist_active = false;
     glt_res_active = false;
     glt_specialist.reset();
@@ -364,15 +383,16 @@ public:
       val_psi = anchor.extract_latent(val_grid, val_base_eta);
     }
     auto finalize_uncertainty_head = [&](const EncodedGrid& tgrid, const Eigen::MatrixXd& oob_eta,
-                                         const Eigen::VectorXd* t_std, const Eigen::VectorXd* n_std) {
+                                         const Eigen::VectorXd* t_std, const Eigen::VectorXd* n_std,
+                                         const Eigen::VectorXd* mf_ood = nullptr) {
       if (K_act < k_cv_shared && !eval_rows_act.empty()) {
         std::vector<double> unc_w(n_train, 0.0);
         for (int r : eval_rows_act) unc_w[r] = w_ptr ? w_ptr[r] : 1.0;
         uncertainty_head.fit(grid_spec, tgrid, anchor, y_train, oob_eta, t_std, n_std,
-                             cfg.task, out_dim, cfg.surrogate_mode, nys_bw, unc_w.data());
+                             cfg.task, out_dim, cfg.surrogate_mode, nys_bw, unc_w.data(), mf_ood);
       } else {
         uncertainty_head.fit(grid_spec, tgrid, anchor, y_train, oob_eta, t_std, n_std,
-                             cfg.task, out_dim, cfg.surrogate_mode, nys_bw, w_ptr);
+                             cfg.task, out_dim, cfg.surrogate_mode, nys_bw, w_ptr, mf_ood);
       }
     };
     auto t_s1 = Clock::now();
@@ -1212,8 +1232,8 @@ public:
     Eigen::MatrixXd d_glt_res_oob = Eigen::MatrixXd::Zero(n_train, out_dim);
     Eigen::MatrixXd d_glt_res_val = has_ext_val ? Eigen::MatrixXd::Zero(n_val, out_dim) : Eigen::MatrixXd(0, out_dim);
 
-    const bool large_fast_glt = (n_train > 25000 && n_train <= 100000 && d_cols <= 32 &&
-                                 (cfg.task != TaskType::Multiclass || out_dim <= 4) && eff_preset != 1);
+    const bool large_fast_glt = (n_train > 25000 && n_train <= 65536 && d_cols <= 64 &&
+                                 (cfg.task != TaskType::Multiclass || out_dim <= 8) && eff_preset != 1);
     const bool try_glt = (!s2_saturated) && (!time_expired()) && (n_train >= 40) &&
                          ((n_train <= 25000 && !(eff_preset == 1 && n_train > 8000)) || large_fast_glt);
     if (try_glt) {
@@ -1386,6 +1406,7 @@ public:
     double t_glt = elapsed_s(t_glt0, Clock::now());
     auto t_w20 = Clock::now();
 
+    Eigen::VectorXd mf_ood_tr;
     if (s2_saturated) {
       wave1_obv_rounds = 0;
       wave2_rounds = 0;
@@ -1476,16 +1497,190 @@ public:
         const Eigen::MatrixXd* refine_psi_nn_tr = (refine_psi_nn_src == 1)
                                                       ? &tr_res.train_psi_nn
                                                       : ((refine_psi_nn_src == 2) ? &dir_res.train_psi_nn : nullptr);
+
+        // Build shared supervised-denoised ConsensusGenieManifold for RefineTrees & UncertaintyHead
+        Eigen::VectorXd mf_log_core_tr, mf_bridge_tr, mf_bres_tr;
+        std::vector<uint8_t> mf_reg_c_tr, mf_reg_f_tr;
+        const int eff_n_mf = dup_clustered ? dup_n_groups : n_train;
+        const bool try_manifold = (!dup_clustered) && (eff_n_mf >= 300) && (n_train <= 65536) &&
+                                   !(eff_preset == 1 && n_train > 12000) && !time_expired();
+        if (try_manifold) {
+          manifold_raw_cols.clear();
+          manifold_col_weights.clear();
+          const int k_mf_raw = std::min(d_cols, 16);
+          double max_cs = 0.0;
+          for (int k = 0; k < k_mf_raw; ++k) max_cs = std::max(max_cs, comb_score[feat_order[k]]);
+          for (int k = 0; k < k_mf_raw; ++k) {
+            int cj = feat_order[k];
+            if (cj < 0 || cj >= static_cast<int>(grid_spec.cols.size())) continue;
+            if (grid_spec.cols[cj].is_constant || grid_spec.cols[cj].is_categorical) continue;
+            double rel = (max_cs > 1e-12) ? (comb_score[cj] / max_cs) : 1.0;
+            float wt = static_cast<float>(std::sqrt(std::clamp(rel, 0.05, 1.0)));
+            manifold_raw_cols.push_back(cj);
+            manifold_col_weights.push_back(wt);
+          }
+          manifold_uses_psi_nn = (refine_psi_nn_tr != nullptr && refine_psi_nn_tr->cols() > 0);
+          manifold_psi_nn_src = manifold_uses_psi_nn ? refine_psi_nn_src : 0;
+          manifold_psi_cols = manifold_uses_psi_nn ? std::min<int>(static_cast<int>(refine_psi_nn_tr->cols()), 8) : 0;
+          manifold_psi_scale = 0.75f;
+
+          Eigen::MatrixXf X_mf_tr = build_manifold_coords(train_grid, n_train, refine_psi_nn_tr);
+          if (X_mf_tr.rows() == n_train && X_mf_tr.cols() >= 2) {
+            const int k_mf_g = (n_train >= 4000) ? 16 : 14;
+            manifold_index.build(X_mf_tr, k_mf_g, static_cast<uint64_t>(cfg.seed + 8209),
+                                 &shared_fold_of, std::min(5, k_cv_shared), 0.45f,
+                                 0, nullptr, nullptr, nullptr, false);
+            if (manifold_index.active && manifold_index.k_coarse >= 2 && manifold_index.k_fine >= 2) {
+              std::vector<manifold::ConsensusGenieManifold::QueryTopology> topo_tr;
+              manifold_index.query_topology_batch(X_mf_tr, 10, topo_tr, &shared_fold_of, &shared_fold_of);
+
+              // Strictly fold-masked Step-3 residual per fine Genie basin (zero OOF leakage)
+              const int kf = manifold_index.k_fine;
+              std::vector<double> tot_r_sum(kf, 0.0), tot_r_cnt(kf, 0.0);
+              std::vector<std::vector<double>> fold_r_sum(k_cv_shared, std::vector<double>(kf, 0.0));
+              std::vector<std::vector<double>> fold_r_cnt(k_cv_shared, std::vector<double>(kf, 0.0));
+              const double y_sd_mf = (cfg.task == TaskType::Regression && anchor.y_std > 1e-12) ? anchor.y_std : 1.0;
+              for (int i = 0; i < n_train; ++i) {
+                int f = shared_fold_of[i];
+                if (f < 0 || f >= k_cv_shared || f >= K_act) continue;
+                int b = static_cast<int>(manifold_index.regime_fine[i]);
+                if (b < 0 || b >= kf) continue;
+                double ri = 0.0;
+                if (cfg.task == TaskType::Regression) {
+                  ri = (y_train[i] - eta_s3_combined(i, 0)) / y_sd_mf;
+                } else if (cfg.task == TaskType::Binary) {
+                  double e = std::clamp(eta_s3_combined(i, 0), -25.0, 25.0);
+                  double p = 1.0 / (1.0 + std::exp(-e));
+                  ri = ((y_train[i] > 0.5) ? 1.0 : 0.0) - p;
+                } else {
+                  int cls = std::clamp(static_cast<int>(std::llround(y_train[i])), 0, out_dim - 1);
+                  double mx = eta_s3_combined(i, 0);
+                  for (int c = 1; c < out_dim; ++c) mx = std::max(mx, eta_s3_combined(i, c));
+                  double se = 0.0;
+                  for (int c = 0; c < out_dim; ++c) se += std::exp(eta_s3_combined(i, c) - mx);
+                  double pc = std::exp(eta_s3_combined(i, cls) - mx) / std::max(1e-12, se);
+                  ri = 1.0 - pc;
+                }
+                if (!std::isfinite(ri)) ri = 0.0;
+                double wi = w_ptr ? std::max(0.0, w_ptr[i]) : 1.0;
+                tot_r_sum[b] += wi * ri;
+                tot_r_cnt[b] += wi;
+                fold_r_sum[f][b] += wi * ri;
+                fold_r_cnt[f][b] += wi;
+              }
+              manifold_basin_res.assign(kf, 0.0);
+              for (int b = 0; b < kf; ++b) {
+                manifold_basin_res[b] = tot_r_sum[b] / (tot_r_cnt[b] + 8.0);
+              }
+
+              mf_log_core_tr.resize(n_train);
+              mf_bridge_tr.resize(n_train);
+              mf_bres_tr.resize(n_train);
+              mf_ood_tr.resize(n_train);
+              mf_reg_c_tr.resize(n_train);
+              mf_reg_f_tr.resize(n_train);
+              for (int i = 0; i < n_train; ++i) {
+                const auto& qt = topo_tr[i];
+                mf_log_core_tr(i) = static_cast<double>(qt.log_core_dist);
+                mf_bridge_tr(i) = static_cast<double>(qt.bridge_score);
+                mf_ood_tr(i) = static_cast<double>(qt.bridge_score) + 0.35 * static_cast<double>(qt.log_core_dist);
+                mf_reg_c_tr[i] = qt.reg_coarse;
+                mf_reg_f_tr[i] = qt.reg_fine;
+                int f = shared_fold_of[i];
+                int b = static_cast<int>(qt.reg_fine);
+                if (b >= 0 && b < kf && f >= 0 && f < k_cv_shared) {
+                  double s_oof = tot_r_sum[b] - fold_r_sum[f][b];
+                  double c_oof = std::max(0.0, tot_r_cnt[b] - fold_r_cnt[f][b]);
+                  mf_bres_tr(i) = s_oof / (c_oof + 8.0);
+                } else {
+                  mf_bres_tr(i) = 0.0;
+                }
+              }
+              // OOF basin-signal gate: only inject Genie micro-regimes into RefineTrees when
+              // strictly fold-masked basin residuals correlate significantly with Step-3 residuals
+              double mf_num = 0.0, mf_den_x = 0.0, mf_den_y = 0.0, mf_wsum = 0.0;
+              double mf_mx = 0.0, mf_my = 0.0;
+              std::vector<double> r_act_v, b_act_v, w_act_v;
+              r_act_v.reserve(n_train);
+              b_act_v.reserve(n_train);
+              w_act_v.reserve(n_train);
+              for (int i = 0; i < n_train; ++i) {
+                int f = shared_fold_of[i];
+                if (f < 0 || f >= K_act) continue;
+                double ri = 0.0;
+                if (cfg.task == TaskType::Regression) {
+                  ri = (y_train[i] - eta_s3_combined(i, 0)) / y_sd_mf;
+                } else if (cfg.task == TaskType::Binary) {
+                  double e = std::clamp(eta_s3_combined(i, 0), -25.0, 25.0);
+                  double p = 1.0 / (1.0 + std::exp(-e));
+                  ri = ((y_train[i] > 0.5) ? 1.0 : 0.0) - p;
+                } else {
+                  int cls = std::clamp(static_cast<int>(std::llround(y_train[i])), 0, out_dim - 1);
+                  double mx = eta_s3_combined(i, 0);
+                  for (int c = 1; c < out_dim; ++c) mx = std::max(mx, eta_s3_combined(i, c));
+                  double se = 0.0;
+                  for (int c = 0; c < out_dim; ++c) se += std::exp(eta_s3_combined(i, c) - mx);
+                  ri = 1.0 - (std::exp(eta_s3_combined(i, cls) - mx) / std::max(1e-12, se));
+                }
+                if (!std::isfinite(ri)) continue;
+                double wi = w_ptr ? std::max(0.0, w_ptr[i]) : 1.0;
+                double bi = mf_bres_tr(i);
+                r_act_v.push_back(ri);
+                b_act_v.push_back(bi);
+                w_act_v.push_back(wi);
+                mf_mx += wi * bi;
+                mf_my += wi * ri;
+                mf_wsum += wi;
+              }
+              double mf_t_stat = 0.0;
+              if (mf_wsum > 16.0) {
+                mf_mx /= mf_wsum;
+                mf_my /= mf_wsum;
+                for (size_t k = 0; k < r_act_v.size(); ++k) {
+                  double dx = b_act_v[k] - mf_mx;
+                  double dy = r_act_v[k] - mf_my;
+                  mf_num += w_act_v[k] * dx * dy;
+                  mf_den_x += w_act_v[k] * dx * dx;
+                  mf_den_y += w_act_v[k] * dy * dy;
+                }
+                double r_corr = (mf_den_x > 1e-12 && mf_den_y > 1e-12)
+                                    ? (mf_num / std::sqrt(mf_den_x * mf_den_y))
+                                    : 0.0;
+                if (r_corr > 0.0 && r_corr < 0.999999) {
+                  mf_t_stat = r_corr * std::sqrt(std::max(1.0, mf_wsum - 2.0) / std::max(1e-9, 1.0 - r_corr * r_corr));
+                }
+              }
+              // Also check if Genie fine regimes separate target classes/values out-of-fold
+              // (valuable for Multiclass/curved manifolds where RefineTrees splits directly on basin IDs)
+              const double mf_t_req = (cfg.task == TaskType::Multiclass) ? 1.10 : 1.35;
+              if (mf_t_stat >= mf_t_req) {
+                refine_uses_manifold = true;
+              }
+              if (cfg.verbose >= 2) {
+                math::log_line(cfg.log_fn,
+                               "      [TabWeave Manifold] Built ConsensusGenieManifold (d=%d, K_coarse=%d, K_fine=%d, basin_t=%.2f -> refine=%d)\n",
+                               static_cast<int>(X_mf_tr.cols()), manifold_index.k_coarse, manifold_index.k_fine,
+                               mf_t_stat, refine_uses_manifold ? 1 : 0);
+              }
+            }
+          }
+        }
+
         std::vector<double> X_lat_tr = build_refine_latent_matrix(
             n_train, anchor.train_psi, refine_psi_nn_tr, w1.train_u_oob, w1.train_tree_std,
             refine_uses_sigma_res ? &tr_res.train_sigma_nn : nullptr,
             refine_uses_sigma_dir ? &dir_res.train_sigma_nn : nullptr,
             refine_uses_glt ? &d_glt_rel_tr : nullptr,
             refine_uses_glt ? &glt_neff_oob : nullptr,
-            &refine_lat_cols);
+            &refine_lat_cols,
+            refine_uses_manifold ? &mf_log_core_tr : nullptr,
+            refine_uses_manifold ? &mf_bridge_tr : nullptr,
+            refine_uses_manifold ? &mf_bres_tr : nullptr);
         refine_lat_spec.fit_subsampled(X_lat_tr.data(), n_train, refine_lat_cols, 128, 65536);
         EncodedGrid refine_train_grid = assemble_refine_grid(
-            train_grid, X_lat_tr, n_train, refine_grid_spec);
+            train_grid, X_lat_tr, n_train, refine_grid_spec,
+            refine_uses_manifold ? &mf_reg_c_tr : nullptr,
+            refine_uses_manifold ? &mf_reg_f_tr : nullptr);
         refine_n_cols = refine_grid_spec.n_cols;
 
         const Eigen::MatrixXd* psi_w2 = refine_psi_nn_tr ? refine_psi_nn_tr : &anchor.train_psi;
@@ -1531,14 +1726,26 @@ public:
           val_psi_w2 = refine_psi_nn_v ? refine_psi_nn_v : &val_psi;
           Eigen::MatrixXd vd_glt_rel;
           if (refine_uses_glt) vd_glt_rel = (val_base_eta + d_glt_val) - w1_aligned_val;
+          Eigen::VectorXd mf_lc_va, mf_br_va, mf_bres_va;
+          std::vector<uint8_t> mf_rc_va, mf_rf_va;
+          if (refine_uses_manifold && manifold_index.active) {
+            query_manifold_features_for_grid(val_grid, n_val, refine_psi_nn_v,
+                                             &mf_lc_va, &mf_br_va, &mf_bres_va, &mf_rc_va, &mf_rf_va, nullptr);
+          }
           std::vector<double> X_lat_va = build_refine_latent_matrix(
               n_val, val_psi, refine_psi_nn_v, w1_val_u, w1_val_std,
               refine_uses_sigma_res ? &val_res_sig : nullptr,
               refine_uses_sigma_dir ? &val_dir_sig : nullptr,
               refine_uses_glt ? &vd_glt_rel : nullptr,
-              refine_uses_glt ? &glt_neff_val : nullptr);
+              refine_uses_glt ? &glt_neff_val : nullptr,
+              nullptr,
+              refine_uses_manifold ? &mf_lc_va : nullptr,
+              refine_uses_manifold ? &mf_br_va : nullptr,
+              refine_uses_manifold ? &mf_bres_va : nullptr);
           DualFeatureGrid dummy_ref_spec;
-          refine_val_grid = assemble_refine_grid(val_grid, X_lat_va, n_val, dummy_ref_spec);
+          refine_val_grid = assemble_refine_grid(val_grid, X_lat_va, n_val, dummy_ref_spec,
+                                                 refine_uses_manifold ? &mf_rc_va : nullptr,
+                                                 refine_uses_manifold ? &mf_rf_va : nullptr);
           ref_ext_val.grid = &refine_val_grid;
           ref_ext_val.y_raw = y_val;
           ref_ext_val.n = n_val;
@@ -1631,7 +1838,24 @@ public:
       Eigen::VectorXd nn_std_s5 = compute_blended_nn_std(cons_w[2], cons_w[3]);
       finalize_uncertainty_head(train_grid, cons_oob_eta,
                                 (w1.train_tree_std.size() == n_train) ? &w1.train_tree_std : nullptr,
-                                &nn_std_s5);
+                                &nn_std_s5,
+                                (mf_ood_tr.size() == n_train) ? &mf_ood_tr : nullptr);
+    }
+    // Prune unused ManifoldIndex so non-manifold datasets pay 0 bytes serialized & 0 ms at test time
+    {
+      const bool keep_mf_w2 = refine_uses_manifold && (wave2_rounds > 0) &&
+                              (!use_consolidation || std::abs(cons_w[5]) > 1e-12);
+      const bool keep_mf_unc = uncertainty_head.active && (uncertainty_head.c_mf > 1e-12);
+      if (!keep_mf_w2 && !keep_mf_unc) {
+        manifold_index.reset();
+        refine_uses_manifold = false;
+        manifold_uses_psi_nn = false;
+        manifold_psi_nn_src = 0;
+        manifold_psi_cols = 0;
+        manifold_raw_cols.clear();
+        manifold_col_weights.clear();
+        manifold_basin_res.clear();
+      }
     }
     if (blend_shift) {
       calibrate_temperature(n_val, y_val, cons_val_eta, tname, nullptr, true);
@@ -1752,9 +1976,10 @@ public:
       EncodedGrid chunk_grid = (off == 0 && len == n_test)
                                    ? grid_spec.encode(X_test_col_major, n_test, d_cols, false)
                                    : grid_spec.encode_chunk(X_test_col_major, n_test, off, len, d_cols, false);
-      Eigen::VectorXd cts, cns;
-      Eigen::MatrixXd chunk_eta = predict_raw_logits_grid(chunk_grid, len, &cts, &cns);
-      Eigen::VectorXd cse = uncertainty_head.predict_se(chunk_grid, &cts, &cns);
+      Eigen::VectorXd cts, cns, cmf;
+      const bool want_mf_se = uncertainty_head.active && (uncertainty_head.c_mf > 1e-12) && manifold_index.active;
+      Eigen::MatrixXd chunk_eta = predict_raw_logits_grid(chunk_grid, len, &cts, &cns, want_mf_se ? &cmf : nullptr);
+      Eigen::VectorXd cse = uncertainty_head.predict_se(chunk_grid, &cts, &cns, want_mf_se ? &cmf : nullptr);
       for (int c = 0; c < out_dim; ++c) {
         std::memcpy(eta.col(c).data() + off, chunk_eta.col(c).data(), static_cast<size_t>(len) * sizeof(double));
       }
@@ -1836,7 +2061,11 @@ private:
     out_clustered = false;
     if (out_clustered_rows) *out_clustered_rows = 0;
     if (out_n_groups) *out_n_groups = 0;
-    if (N < 40 || N > 3000 || K_cv < 2 || !y_tr || grid.n_rows != N) {
+    if (N < 40 || K_cv < 2 || !y_tr || grid.n_rows != N) {
+      return math::make_stratified_folds(y_tr, cfg.task, N, K_cv, seed);
+    }
+    const bool use_scalable_nn = (N > 3000);
+    if (use_scalable_nn && (N > 65536 || (cfg.preset == 1 && N > 12000))) {
       return math::make_stratified_folds(y_tr, cfg.task, N, K_cv, seed);
     }
 
@@ -1888,6 +2117,15 @@ private:
         Z(i, cj) = val;
         z_sq(i) += val * val;
       }
+    }
+
+    if (use_scalable_nn) {
+      auto c_res = manifold::detect_entity_cluster_folds_scalable(
+          Z, y_tr, cfg.task, out_dim, K_cv, seed);
+      out_clustered = c_res.clustered;
+      if (out_clustered_rows) *out_clustered_rows = c_res.clustered_rows;
+      if (out_n_groups) *out_n_groups = c_res.n_groups;
+      return std::move(c_res.fold_of);
     }
 
     Eigen::MatrixXf D2(N, N);
@@ -2190,6 +2428,79 @@ private:
     return ep;
   }
 
+  Eigen::MatrixXf build_manifold_coords(const EncodedGrid& src_grid,
+                                        int N,
+                                        const Eigen::MatrixXd* psi_nn_mat) const {
+    const int n_raw = static_cast<int>(manifold_raw_cols.size());
+    const int n_psi = (manifold_uses_psi_nn && psi_nn_mat && psi_nn_mat->rows() == N && psi_nn_mat->cols() > 0)
+                          ? std::min<int>(manifold_psi_cols, static_cast<int>(psi_nn_mat->cols()))
+                          : 0;
+    const int d_tot = n_raw + n_psi;
+    if (N <= 0 || d_tot <= 0) return Eigen::MatrixXf(0, 0);
+
+    Eigen::MatrixXf X_mf(N, d_tot);
+    for (int k = 0; k < n_raw; ++k) {
+      const int cj = manifold_raw_cols[k];
+      const float wt = (k < static_cast<int>(manifold_col_weights.size())) ? manifold_col_weights[k] : 1.0f;
+      if (cj >= 0 && cj < src_grid.n_cols) {
+        const uint8_t* bcol = src_grid.bin_col(cj);
+        float* dst = X_mf.col(k).data();
+        for (int i = 0; i < N; ++i) {
+          float v = (bcol[i] == kMissingBin) ? 0.0f : math::soft_clip_f(src_grid.z_soft(i, cj), 4.5f);
+          dst[i] = wt * v;
+        }
+      } else {
+        X_mf.col(k).setZero();
+      }
+    }
+    for (int p = 0; p < n_psi; ++p) {
+      const double* src = psi_nn_mat->col(p).data();
+      float* dst = X_mf.col(n_raw + p).data();
+      for (int i = 0; i < N; ++i) {
+        float v = std::isfinite(src[i]) ? math::soft_clip_f(static_cast<float>(src[i]), 4.5f) : 0.0f;
+        dst[i] = manifold_psi_scale * v;
+      }
+    }
+    return X_mf;
+  }
+
+  void query_manifold_features_for_grid(const EncodedGrid& src_grid,
+                                        int N,
+                                        const Eigen::MatrixXd* psi_nn_mat,
+                                        Eigen::VectorXd* out_log_core,
+                                        Eigen::VectorXd* out_bridge,
+                                        Eigen::VectorXd* out_basin_res,
+                                        std::vector<uint8_t>* out_reg_c,
+                                        std::vector<uint8_t>* out_reg_f,
+                                        Eigen::VectorXd* out_ood) const {
+    if (out_log_core) out_log_core->setZero(N);
+    if (out_bridge) out_bridge->setZero(N);
+    if (out_basin_res) out_basin_res->setZero(N);
+    if (out_reg_c) out_reg_c->assign(N, 0u);
+    if (out_reg_f) out_reg_f->assign(N, 0u);
+    if (out_ood) out_ood->setZero(N);
+    if (!manifold_index.active || N <= 0) return;
+
+    Eigen::MatrixXf X_mf = build_manifold_coords(src_grid, N, psi_nn_mat);
+    if (X_mf.rows() != N || X_mf.cols() != manifold_index.space.d_cont) return;
+
+    std::vector<manifold::ConsensusGenieManifold::QueryTopology> topo;
+    manifold_index.query_topology_batch(X_mf, 10, topo);
+    const int kf = static_cast<int>(manifold_basin_res.size());
+    for (int i = 0; i < N; ++i) {
+      const auto& qt = topo[i];
+      if (out_log_core) (*out_log_core)(i) = static_cast<double>(qt.log_core_dist);
+      if (out_bridge) (*out_bridge)(i) = static_cast<double>(qt.bridge_score);
+      if (out_ood) (*out_ood)(i) = static_cast<double>(qt.bridge_score) + 0.35 * static_cast<double>(qt.log_core_dist);
+      if (out_reg_c) (*out_reg_c)[i] = qt.reg_coarse;
+      if (out_reg_f) (*out_reg_f)[i] = qt.reg_fine;
+      if (out_basin_res) {
+        int b = static_cast<int>(qt.reg_fine);
+        (*out_basin_res)(i) = (b >= 0 && b < kf) ? manifold_basin_res[b] : 0.0;
+      }
+    }
+  }
+
   std::vector<double> build_refine_latent_matrix(int N,
                                                  const Eigen::MatrixXd& psi0_mat,
                                                  const Eigen::MatrixXd* psi_nn_mat,
@@ -2199,7 +2510,10 @@ private:
                                                  const Eigen::VectorXd* sigma_dir_vec,
                                                  const Eigen::MatrixXd* d_glt_rel_mat = nullptr,
                                                  const Eigen::VectorXd* glt_neff_vec = nullptr,
-                                                 int* out_n_lat = nullptr) const {
+                                                 int* out_n_lat = nullptr,
+                                                 const Eigen::VectorXd* mf_log_core_vec = nullptr,
+                                                 const Eigen::VectorXd* mf_bridge_vec = nullptr,
+                                                 const Eigen::VectorXd* mf_basin_res_vec = nullptr) const {
     int q0 = static_cast<int>(psi0_mat.cols());
     int qn = (refine_uses_psi_nn && psi_nn_mat) ? static_cast<int>(psi_nn_mat->cols()) : 0;
     int qu = static_cast<int>(u_mat.cols());
@@ -2210,7 +2524,11 @@ private:
                 d_glt_rel_mat->rows() == N && glt_neff_vec->size() == N)
                    ? 2
                    : 0;
-    int lat_cols = q0 + qn + qu + qs + qsr + qsd + qglt;
+    int qmf = (refine_uses_manifold && mf_log_core_vec && mf_bridge_vec && mf_basin_res_vec &&
+               mf_log_core_vec->size() == N && mf_bridge_vec->size() == N && mf_basin_res_vec->size() == N)
+                  ? 3
+                  : 0;
+    int lat_cols = q0 + qn + qu + qs + qsr + qsd + qglt + qmf;
     if (out_n_lat) *out_n_lat = lat_cols;
     std::vector<double> buf(static_cast<size_t>(N) * static_cast<size_t>(std::max(1, lat_cols)), 0.0);
     if (N <= 0 || lat_cols <= 0) return buf;
@@ -2253,19 +2571,37 @@ private:
       }
       col += 2;
     }
+    if (qmf == 3) {
+      double* dst_lc = buf.data() + static_cast<size_t>(col) * N;
+      double* dst_br = buf.data() + static_cast<size_t>(col + 1) * N;
+      double* dst_rs = buf.data() + static_cast<size_t>(col + 2) * N;
+      for (int i = 0; i < N; ++i) {
+        dst_lc[i] = std::isfinite((*mf_log_core_vec)(i)) ? (*mf_log_core_vec)(i) : 0.0;
+        dst_br[i] = std::isfinite((*mf_bridge_vec)(i)) ? (*mf_bridge_vec)(i) : 0.0;
+        dst_rs[i] = std::isfinite((*mf_basin_res_vec)(i)) ? (*mf_basin_res_vec)(i) : 0.0;
+      }
+      col += 3;
+    }
     return buf;
   }
 
   EncodedGrid assemble_refine_grid(const EncodedGrid& raw_src_grid,
                                    const std::vector<double>& X_lat,
                                    int N,
-                                   DualFeatureGrid& out_spec_opt_fill) const {
+                                   DualFeatureGrid& out_spec_opt_fill,
+                                   const std::vector<uint8_t>* mf_reg_c = nullptr,
+                                   const std::vector<uint8_t>* mf_reg_f = nullptr) const {
     int k_raw = static_cast<int>(refine_raw_cols.size());
+    const bool has_mf_cat = (refine_uses_manifold && mf_reg_c && mf_reg_f &&
+                             static_cast<int>(mf_reg_c->size()) == N &&
+                             static_cast<int>(mf_reg_f->size()) == N);
+    const int k_mf_cat = has_mf_cat ? 2 : 0;
+    const int tot_cols = k_raw + refine_lat_cols + k_mf_cat;
     EncodedGrid lat_grid = refine_lat_spec.encode(X_lat.data(), N, refine_lat_cols, true);
 
-    if (&out_spec_opt_fill == &refine_grid_spec && out_spec_opt_fill.n_cols != k_raw + refine_lat_cols) {
-      out_spec_opt_fill.cols.resize(k_raw + refine_lat_cols);
-      out_spec_opt_fill.n_cols = k_raw + refine_lat_cols;
+    if (&out_spec_opt_fill == &refine_grid_spec && out_spec_opt_fill.n_cols != tot_cols) {
+      out_spec_opt_fill.cols.resize(tot_cols);
+      out_spec_opt_fill.n_cols = tot_cols;
       out_spec_opt_fill.max_bins = 128;
       out_spec_opt_fill.missing_cols.clear();
       out_spec_opt_fill.hi_card_cols.clear();
@@ -2285,11 +2621,33 @@ private:
           out_spec_opt_fill.cols[k_raw + u] = refine_lat_spec.cols[u];
         }
       }
+      if (has_mf_cat) {
+        auto make_regime_summary = [](int k_reg) {
+          ColumnSummary cs;
+          cs.is_categorical = true;
+          cs.is_discrete = true;
+          cs.n_bins = std::clamp(k_reg, 2, 64);
+          cs.n_unique = cs.n_bins;
+          cs.is_constant = (cs.n_bins <= 1);
+          cs.has_missing = false;
+          cs.edges.resize(static_cast<size_t>(cs.n_bins) + 1u);
+          for (int b = 0; b <= cs.n_bins; ++b) cs.edges[b] = static_cast<double>(b) - 0.5;
+          cs.center = 0.5 * static_cast<double>(cs.n_bins - 1);
+          cs.inv_scale = 1.0 / std::max(1.0, 0.5 * static_cast<double>(cs.n_bins));
+          cs.finite_mean = cs.center;
+          cs.finite_sd = std::max(1.0, 0.5 * static_cast<double>(cs.n_bins));
+          cs.median = cs.center;
+          cs.iqr_scale = cs.finite_sd;
+          return cs;
+        };
+        out_spec_opt_fill.cols[k_raw + refine_lat_cols] = make_regime_summary(manifold_index.k_coarse);
+        out_spec_opt_fill.cols[k_raw + refine_lat_cols + 1] = make_regime_summary(manifold_index.k_fine);
+      }
     }
 
     EncodedGrid out;
     out.n_rows = N;
-    out.n_cols = k_raw + refine_lat_cols;
+    out.n_cols = tot_cols;
     out.bins.resize(static_cast<size_t>(N) * static_cast<size_t>(std::max(1, out.n_cols)));
     for (int k = 0; k < k_raw; ++k) {
       int rj = refine_raw_cols[k];
@@ -2303,18 +2661,26 @@ private:
       std::memcpy(out.bin_col(k_raw), lat_grid.bins.data(),
                   static_cast<size_t>(N) * static_cast<size_t>(refine_lat_cols));
     }
+    if (has_mf_cat) {
+      std::memcpy(out.bin_col(k_raw + refine_lat_cols), mf_reg_c->data(), static_cast<size_t>(N));
+      std::memcpy(out.bin_col(k_raw + refine_lat_cols + 1), mf_reg_f->data(), static_cast<size_t>(N));
+    }
     return out;
   }
 
   Eigen::MatrixXd predict_raw_logits_grid(const EncodedGrid& test_grid, int n_test,
                                           Eigen::VectorXd* out_tree_std = nullptr,
-                                          Eigen::VectorXd* out_nn_std = nullptr) const {
+                                          Eigen::VectorXd* out_nn_std = nullptr,
+                                          Eigen::VectorXd* out_mf_ood = nullptr) const {
     // Pre-check DirectTabM Metal inference overlap (DirectTabM depends ONLY on test_grid — no SmoothBase/Tree/FiLM dep!)
     const bool is_stage4 = (cfg.stage == AblationStage::Stage4_ResidualMLP);
     const bool is_stage5 = (cfg.stage == AblationStage::Stage5_FullBlend);
     const bool run_w2_s5 = is_stage5 && (wave2_rounds > 0 && refine_n_cols > 0) &&
                            (!use_consolidation || std::abs(cons_w[5]) > 1e-12);
-    const bool need_psi_nn_dir_s5 = run_w2_s5 && (refine_psi_nn_src == 2);
+    const bool need_mf_s5 = manifold_index.active &&
+                            ((run_w2_s5 && refine_uses_manifold) || (out_mf_ood != nullptr));
+    const bool need_psi_nn_dir_s5 = (run_w2_s5 && (refine_psi_nn_src == 2)) ||
+                                    (need_mf_s5 && manifold_uses_psi_nn && (manifold_psi_nn_src == 2));
     const bool need_sig_dir_s5 = (run_w2_s5 && refine_uses_sigma_dir) ||
                                  (out_nn_std != nullptr && direct_trunk.active_model && (!use_consolidation || cons_w[3] > 1e-12));
     const bool need_dir_s5 = direct_trunk.active_model &&
@@ -2447,7 +2813,8 @@ private:
 
     // Step 4: Full Blend — skip zero-weight / inactive components
     const bool run_w2 = run_w2_s5;
-    const bool need_psi_nn_res = run_w2 && (refine_psi_nn_src == 1);
+    const bool need_psi_nn_res = (run_w2 && (refine_psi_nn_src == 1)) ||
+                                 (need_mf_s5 && manifold_uses_psi_nn && (manifold_psi_nn_src == 1));
     const bool need_psi_nn_dir = need_psi_nn_dir_s5;
     const bool need_sig_res = (run_w2 && refine_uses_sigma_res) ||
                               (out_nn_std != nullptr && trunk.active_model && (!use_consolidation || cons_w[2] > 1e-12));
@@ -2554,6 +2921,24 @@ private:
       }
     }
 
+    Eigen::VectorXd mf_lc_te, mf_br_te, mf_bres_te;
+    std::vector<uint8_t> mf_rc_te, mf_rf_te;
+    if (need_mf_s5) {
+      const Eigen::MatrixXd* mf_psi_ptr = (manifold_uses_psi_nn && manifold_psi_nn_src == 1)
+                                              ? &psi_nn_res
+                                              : ((manifold_uses_psi_nn && manifold_psi_nn_src == 2) ? &psi_nn_dir : nullptr);
+      query_manifold_features_for_grid(
+          test_grid, n_test, mf_psi_ptr,
+          (run_w2 && refine_uses_manifold) ? &mf_lc_te : nullptr,
+          (run_w2 && refine_uses_manifold) ? &mf_br_te : nullptr,
+          (run_w2 && refine_uses_manifold) ? &mf_bres_te : nullptr,
+          (run_w2 && refine_uses_manifold) ? &mf_rc_te : nullptr,
+          (run_w2 && refine_uses_manifold) ? &mf_rf_te : nullptr,
+          out_mf_ood);
+    } else if (out_mf_ood) {
+      out_mf_ood->setZero(n_test);
+    }
+
     Eigen::MatrixXd d_w2;
     if (run_w2) {
       const Eigen::MatrixXd* psi_nn_ptr = (refine_psi_nn_src == 1)
@@ -2565,9 +2950,16 @@ private:
           (run_w2 && refine_uses_sigma_res) ? &sig_res : nullptr,
           (run_w2 && refine_uses_sigma_dir) ? &sig_dir : nullptr,
           refine_uses_glt ? &d_glt_rel : nullptr,
-          refine_uses_glt ? &glt_neff_te : nullptr);
+          refine_uses_glt ? &glt_neff_te : nullptr,
+          nullptr,
+          refine_uses_manifold ? &mf_lc_te : nullptr,
+          refine_uses_manifold ? &mf_br_te : nullptr,
+          refine_uses_manifold ? &mf_bres_te : nullptr);
       DualFeatureGrid dummy_spec_unused;
-      EncodedGrid refine_test_grid = assemble_refine_grid(test_grid, X_lat_te, n_test, dummy_spec_unused);
+      EncodedGrid refine_test_grid = assemble_refine_grid(
+          test_grid, X_lat_te, n_test, dummy_spec_unused,
+          refine_uses_manifold ? &mf_rc_te : nullptr,
+          refine_uses_manifold ? &mf_rf_te : nullptr);
       wave2_latent.predict_delta(refine_test_grid, psi_w2, d_w2, nullptr, nullptr);
     } else {
       d_w2 = Eigen::MatrixXd::Zero(n_test, out_dim);

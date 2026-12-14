@@ -24,7 +24,7 @@ class TabWeaveModel;
 
 namespace detail {
 
-constexpr uint32_t kSerializationVersion = 7u;
+constexpr uint32_t kSerializationVersion = 8u;
 constexpr uint8_t kSerializationMagic[4] = {'T', 'W', 'V', '1'};
 
 inline uint64_t fnv1a_64(const uint8_t* data, size_t len) noexcept {
@@ -1103,6 +1103,7 @@ inline void write_uncertainty_head(BinWriter& w, const CalibratedUncertaintyHead
   w.write_f64(uh.c0);
   w.write_f64(uh.c_gp);
   w.write_f64(uh.c_ens);
+  w.write_f64(uh.c_mf);
   w.write_f64(uh.min_se);
   w.write_pod_vec(uh.cont_cols);
   w.write_pod_vec(uh.cat_cols);
@@ -1113,7 +1114,7 @@ inline void write_uncertainty_head(BinWriter& w, const CalibratedUncertaintyHead
   w.write_mat_xd(uh.L_chol);
 }
 
-inline void read_uncertainty_head(BinReader& r, CalibratedUncertaintyHead& uh) {
+inline void read_uncertainty_head(BinReader& r, CalibratedUncertaintyHead& uh, uint32_t ver = kSerializationVersion) {
   uh.reset();
   uh.active = r.read_bool();
   uh.y_std = r.read_f64();
@@ -1122,6 +1123,7 @@ inline void read_uncertainty_head(BinReader& r, CalibratedUncertaintyHead& uh) {
   uh.c0 = r.read_f64();
   uh.c_gp = r.read_f64();
   uh.c_ens = r.read_f64();
+  uh.c_mf = (ver >= 8u) ? r.read_f64() : 0.0;
   uh.min_se = r.read_f64();
   r.read_pod_vec(uh.cont_cols);
   r.read_pod_vec(uh.cat_cols);
@@ -1263,6 +1265,17 @@ inline std::vector<uint8_t> serialize_model(const ModelT& m) {
     w.write_pod_vec(glt_blob);
   }
 
+  // TWV1 v8: Shared ConsensusGenieManifold topology index
+  w.write_bool(m.refine_uses_manifold);
+  w.write_bool(m.manifold_uses_psi_nn);
+  w.write_i32(m.manifold_psi_nn_src);
+  w.write_i32(m.manifold_psi_cols);
+  w.write_f32(m.manifold_psi_scale);
+  w.write_pod_vec(m.manifold_raw_cols);
+  w.write_pod_vec(m.manifold_col_weights);
+  w.write_pod_vec(m.manifold_basin_res);
+  m.manifold_index.serialize_to(w);
+
   uint64_t crc = detail::fnv1a_64(w.buf.data(), w.buf.size());
   w.write_u64(crc);
   return w.buf;
@@ -1380,7 +1393,7 @@ inline ModelT deserialize_model(const uint8_t* data, size_t len) {
   m.wave2_rounds = r.read_i32();
   if (ver >= 3u) {
     m.stopped_early_by_time_limit = r.read_bool();
-    detail::read_uncertainty_head(r, m.uncertainty_head);
+    detail::read_uncertainty_head(r, m.uncertainty_head, ver);
   } else {
     m.stopped_early_by_time_limit = false;
     m.uncertainty_head.reset();
@@ -1411,6 +1424,27 @@ inline ModelT deserialize_model(const uint8_t* data, size_t len) {
     m.cons_w_neff_gate = 0.0;
     m.glt_neff_mean = 0.0;
     m.glt_neff_inv_sd = 1.0;
+  }
+  if (ver >= 8u) {
+    m.refine_uses_manifold = r.read_bool();
+    m.manifold_uses_psi_nn = r.read_bool();
+    m.manifold_psi_nn_src = r.read_i32();
+    m.manifold_psi_cols = r.read_i32();
+    m.manifold_psi_scale = r.read_f32();
+    r.read_pod_vec(m.manifold_raw_cols);
+    r.read_pod_vec(m.manifold_col_weights);
+    r.read_pod_vec(m.manifold_basin_res);
+    m.manifold_index.deserialize_from(r);
+  } else {
+    m.refine_uses_manifold = false;
+    m.manifold_uses_psi_nn = false;
+    m.manifold_psi_nn_src = 0;
+    m.manifold_psi_cols = 0;
+    m.manifold_psi_scale = 0.75f;
+    m.manifold_raw_cols.clear();
+    m.manifold_col_weights.clear();
+    m.manifold_basin_res.clear();
+    m.manifold_index.reset();
   }
 
   if (r.pos() != r.end()) {

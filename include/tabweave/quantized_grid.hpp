@@ -545,6 +545,7 @@ public:
     const ColumnSummary& cs = cols[col];
     if (cs.n_bins <= 1 || static_cast<int>(bin) >= cs.n_bins - 1) return;
     int b = static_cast<int>(bin);
+    if (b + 1 >= static_cast<int>(cs.edges.size())) return;
     double thr_raw = cs.edges[b + 1];
     float thr_z = static_cast<float>(math::soft_clip((thr_raw - cs.center) * cs.inv_scale, soft_clip_bound));
 

@@ -3236,6 +3236,309 @@ void run_test19_multifidelity_and_master_weaver_v3() {
   }
 }
 
+void run_test20_manifold_genie_mst() {
+  std::printf("\n[Test 20] Deterministic NN-Descent, Consensus Genie-MST, GLT1 v6 & TWV1 v8...\n");
+
+  // Test 20a: NN-Descent recall, Genie-MST consensus purity on 10 curved manifolds, & 1T==8T bitwise parity
+  {
+    std::mt19937 rng(20261);
+    std::normal_distribution<double> nd(0.0, 1.0);
+    std::uniform_real_distribution<double> ud(0.0, 1.0);
+    const int N = 1000, D = 8, n_cls = 10;
+    Eigen::MatrixXf X(N, D);
+    std::vector<int> y_true(N, 0);
+    for (int i = 0; i < N; ++i) {
+      int c = i % n_cls;
+      y_true[i] = c;
+      double ang = 2.0 * 3.141592653589793 * static_cast<double>(c) / static_cast<double>(n_cls);
+      double t = ud(rng) * 1.4 - 0.7;
+      X(i, 0) = static_cast<float>(5.0 * std::cos(ang) + 0.9 * std::cos(ang + t) + 0.08 * nd(rng));
+      X(i, 1) = static_cast<float>(5.0 * std::sin(ang) + 0.9 * std::sin(ang + t) + 0.08 * nd(rng));
+      X(i, 2) = static_cast<float>(3.5 * std::cos(2.0 * ang) + 0.5 * t + 0.08 * nd(rng));
+      X(i, 3) = static_cast<float>(3.5 * std::sin(2.0 * ang) - 0.5 * t * t + 0.08 * nd(rng));
+      for (int d = 4; d < D; ++d) X(i, d) = static_cast<float>(0.12 * nd(rng));
+    }
+
+    tabweave::manifold::ManifoldSpace sp;
+    sp.init_from_col_major(X);
+
+    tabweave::manifold::DeterministicNNDescent nn1, nn8;
+    {
+      tabweave::math::OmpThreadsGuard g1(1);
+      nn1.build(sp, 16, 20261ULL);
+    }
+    {
+      tabweave::math::OmpThreadsGuard g8(8);
+      nn8.build(sp, 16, 20261ULL);
+    }
+    check_cond(nn1.knn_ids == nn8.knn_ids && nn1.knn_d2 == nn8.knn_d2 &&
+                   nn1.adj_offsets == nn8.adj_offsets && nn1.adj_ids == nn8.adj_ids,
+               "Test20a DeterministicNNDescent bitwise 1T == 8T");
+
+    // Verify recall@16 against exact brute force on 100 sampled nodes
+    int hit = 0, tot = 0;
+    for (int i = 0; i < N; i += 10) {
+      std::vector<std::pair<float, int>> exact;
+      exact.reserve(N - 1);
+      for (int j = 0; j < N; ++j) {
+        if (j != i) exact.emplace_back(sp.dist_sq(i, j), j);
+      }
+      std::nth_element(exact.begin(), exact.begin() + 16, exact.end());
+      for (int t = 0; t < 16; ++t) {
+        int id = nn1.knn_ids[static_cast<size_t>(i) * 16u + static_cast<size_t>(t)];
+        bool found = false;
+        for (int e = 0; e < 16; ++e) {
+          if (exact[e].second == id) { found = true; break; }
+        }
+        if (found) ++hit;
+        ++tot;
+      }
+    }
+    double recall = static_cast<double>(hit) / static_cast<double>(std::max(1, tot));
+
+    // Consensus Genie-MST purity & 1T == 8T parity
+    std::vector<int> folds(N);
+    for (int i = 0; i < N; ++i) folds[i] = i % 5;
+    tabweave::manifold::ConsensusGenieManifold mf1, mf8;
+    {
+      tabweave::math::OmpThreadsGuard g1(1);
+      mf1.build(X, 16, 20261ULL, &folds, 5, 0.45f, 0, nullptr, nullptr, nullptr, true);
+    }
+    {
+      tabweave::math::OmpThreadsGuard g8(8);
+      mf8.build(X, 16, 20261ULL, &folds, 5, 0.45f, 0, nullptr, nullptr, nullptr, true);
+    }
+    check_cond(mf1.active && mf8.active &&
+                   mf1.regime_coarse == mf8.regime_coarse &&
+                   mf1.regime_fine == mf8.regime_fine,
+               "Test20a ConsensusGenieManifold bitwise 1T == 8T");
+
+    // Cut consensus MST at 10 clusters and check purity against true 10 curved manifolds
+    std::vector<int32_t> lab10 = mf1.consensus_mst.cut_clusters(n_cls);
+    std::vector<std::vector<int>> conf(n_cls, std::vector<int>(n_cls, 0));
+    for (int i = 0; i < N; ++i) conf[lab10[i]][y_true[i]]++;
+    int pure_sum = 0;
+    for (int c = 0; c < n_cls; ++c) {
+      int mx = 0;
+      for (int t = 0; t < n_cls; ++t) mx = std::max(mx, conf[c][t]);
+      pure_sum += mx;
+    }
+    double purity = static_cast<double>(pure_sum) / static_cast<double>(N);
+
+    // Check LCA barrier height separates inter-cluster pairs vs intra-cluster pairs
+    double intra_bar = 0.0, inter_bar = 0.0;
+    int n_intra = 0, n_inter = 0;
+    for (int i = 0; i < 200; ++i) {
+      for (int j = i + 1; j < 200; j += 7) {
+        double bh = static_cast<double>(mf1.consensus_mst.barrier_height(i, j));
+        if (y_true[i] == y_true[j]) { intra_bar += bh; ++n_intra; }
+        else { inter_bar += bh; ++n_inter; }
+      }
+    }
+    intra_bar /= static_cast<double>(std::max(1, n_intra));
+    inter_bar /= static_cast<double>(std::max(1, n_inter));
+    std::printf("  Test20a -> NN-Descent recall@16=%.4f, Genie-MST 10-cluster purity=%.4f, LCA barrier intra=%.3f vs inter=%.3f\n",
+                recall, purity, intra_bar, inter_bar);
+    check_cond(recall >= 0.95 && purity >= 0.95 && inter_bar > intra_bar * 2.0,
+               "Test20a high recall (>=0.95), Genie-MST purity (>=0.95), and LCA barrier separation");
+  }
+
+  // Test 20b: Scalable Step-0 Entity-Cluster CV for N = 3600 (> 3000 O(N^2) cap)
+  {
+    std::mt19937 rng(20262);
+    std::normal_distribution<double> nd(0.0, 1.0);
+    const int n_ent = 600, rep = 6, N = n_ent * rep, D = 8;
+    Eigen::MatrixXf Z(N, D);
+    std::vector<double> y(N, 0.0);
+    std::vector<int> ent_of(N, 0);
+    for (int e = 0; e < n_ent; ++e) {
+      float base[8];
+      for (int d = 0; d < D; ++d) base[d] = static_cast<float>(nd(rng));
+      double ye = (base[0] + 0.7 * base[1] > 0.0) ? 1.0 : 0.0;
+      for (int r = 0; r < rep; ++r) {
+        int idx = e * rep + r;
+        ent_of[idx] = e;
+        y[idx] = ye;
+        for (int d = 0; d < D; ++d) Z(idx, d) = base[d] + static_cast<float>(0.02 * nd(rng));
+      }
+    }
+    tabweave::manifold::ClusterFoldDetectionResult c1, c8;
+    {
+      tabweave::math::OmpThreadsGuard g1(1);
+      c1 = tabweave::manifold::detect_entity_cluster_folds_scalable(Z, y.data(), tabweave::TaskType::Binary, 1, 5, 701ULL);
+    }
+    {
+      tabweave::math::OmpThreadsGuard g8(8);
+      c8 = tabweave::manifold::detect_entity_cluster_folds_scalable(Z, y.data(), tabweave::TaskType::Binary, 1, 5, 701ULL);
+    }
+    int pure_ents = 0;
+    for (int e = 0; e < n_ent; ++e) {
+      int f0 = c1.fold_of[e * rep];
+      bool ok = true;
+      for (int r = 1; r < rep; ++r) {
+        if (c1.fold_of[e * rep + r] != f0) { ok = false; break; }
+      }
+      if (ok) ++pure_ents;
+    }
+    double ent_purity = static_cast<double>(pure_ents) / static_cast<double>(n_ent);
+    std::printf("  Test20b -> N=%d scalable cluster CV: clustered=%d, groups=%d, entity-fold purity=%.4f\n",
+                N, c1.clustered ? 1 : 0, c1.n_groups, ent_purity);
+    check_cond(c1.clustered && c1.fold_of == c8.fold_of && ent_purity >= 0.90,
+               "Test20b scalable NN-Descent entity-cluster CV (N=3600) detects clusters & 1T==8T");
+  }
+
+  // Test 20c: 6-Class Curved Spiral Manifold + 16 Noise Columns (Standalone GLT v6 + TabWeave TWV1 v8 + SE)
+  {
+    std::mt19937 rng(20263);
+    std::normal_distribution<double> nd(0.0, 1.0);
+    std::uniform_real_distribution<double> ud(0.0, 1.0);
+    const int N_tr = 720, N_te = 240, D_sig = 4, D_noise = 16, D = D_sig + D_noise, n_cls = 6;
+    auto gen_spiral = [&](int N, std::vector<double>& X, std::vector<double>& y) {
+      X.resize(static_cast<size_t>(N) * D);
+      y.resize(N);
+      for (int i = 0; i < N; ++i) {
+        int c = i % n_cls;
+        y[i] = static_cast<double>(c);
+        double t = 0.25 + 1.35 * ud(rng);
+        double theta = t * 2.4 + (2.0 * 3.141592653589793 * c) / n_cls;
+        X[0 * N + i] = t * std::cos(theta) + 0.08 * nd(rng);
+        X[1 * N + i] = t * std::sin(theta) + 0.08 * nd(rng);
+        X[2 * N + i] = std::sin(2.0 * theta) + 0.10 * nd(rng);
+        X[3 * N + i] = std::cos(theta - t) + 0.10 * nd(rng);
+        for (int j = D_sig; j < D; ++j) X[static_cast<size_t>(j) * N + i] = nd(rng);
+      }
+    };
+    std::vector<double> X_tr, y_tr, X_te, y_te;
+    gen_spiral(N_tr, X_tr, y_tr);
+    gen_spiral(N_te, X_te, y_te);
+
+    // Standalone GLT1 v6
+    tabweave::GLTConfig gc;
+    gc.task = tabweave::TaskType::Multiclass;
+    gc.num_classes = n_cls;
+    gc.n_threads = 1;
+    gc.seed = 20263;
+    tabweave::GeodesicTransport g1;
+    g1.fit(X_tr.data(), y_tr.data(), N_tr, D, gc);
+    Eigen::MatrixXd gp1 = g1.predict(X_te.data(), N_te, D);
+
+    gc.n_threads = 8;
+    tabweave::GeodesicTransport g8;
+    g8.fit(X_tr.data(), y_tr.data(), N_tr, D, gc);
+    Eigen::MatrixXd gp8 = g8.predict(X_te.data(), N_te, D);
+    std::vector<uint8_t> gblob = g8.serialize();
+    tabweave::GeodesicTransport gdes = tabweave::GeodesicTransport::deserialize(gblob.data(), gblob.size());
+    Eigen::MatrixXd gp_des = gdes.predict(X_te.data(), N_te, D);
+    double gd_1v8 = (gp1 - gp8).cwiseAbs().maxCoeff();
+    double gd_ser = (gp8 - gp_des).cwiseAbs().maxCoeff();
+
+    // Full TabWeave TWV1 v8 + Manifold Regimes + Uncertainty SE
+    tabweave::ModelConfig mc;
+    mc.task = tabweave::TaskType::Multiclass;
+    mc.num_classes = n_cls;
+    mc.n_threads = 1;
+    mc.seed = 20263;
+    tabweave::TabWeaveModel m1;
+    m1.fit(X_tr.data(), y_tr.data(), N_tr, D, mc);
+    Eigen::MatrixXd mp1;
+    Eigen::VectorXd se1;
+    m1.predict_with_se(X_te.data(), N_te, D, mp1, se1);
+
+    mc.n_threads = 8;
+    tabweave::TabWeaveModel m8;
+    m8.fit(X_tr.data(), y_tr.data(), N_tr, D, mc);
+    Eigen::MatrixXd mp8;
+    Eigen::VectorXd se8;
+    m8.predict_with_se(X_te.data(), N_te, D, mp8, se8);
+
+    std::vector<uint8_t> mblob = m8.serialize();
+    tabweave::TabWeaveModel mdes = tabweave::TabWeaveModel::deserialize(mblob.data(), mblob.size());
+    Eigen::MatrixXd mp_des;
+    Eigen::VectorXd se_des;
+    mdes.predict_with_se(X_te.data(), N_te, D, mp_des, se_des);
+
+    int corr_tw = 0, corr_glt = 0;
+    for (int i = 0; i < N_te; ++i) {
+      Eigen::Index c_tw = 0, c_g = 0;
+      mp8.row(i).maxCoeff(&c_tw);
+      gp8.row(i).maxCoeff(&c_g);
+      if (static_cast<int>(c_tw) == static_cast<int>(y_te[i])) ++corr_tw;
+      if (static_cast<int>(c_g) == static_cast<int>(y_te[i])) ++corr_glt;
+    }
+    double acc_tw = static_cast<double>(corr_tw) / N_te;
+    double acc_glt = static_cast<double>(corr_glt) / N_te;
+    double md_1v8 = (mp1 - mp8).cwiseAbs().maxCoeff();
+    double md_ser = (mp8 - mp_des).cwiseAbs().maxCoeff();
+    double se_1v8 = (se1 - se8).cwiseAbs().maxCoeff();
+    double se_ser = (se8 - se_des).cwiseAbs().maxCoeff();
+
+    std::printf("  Test20c -> 6-spiral+16noise: GLT acc=%.3f (mf_res=%d, |1v8|=%.1e, |ser|=%.1e) | TW acc=%.3f (mf_ref=%d, c_mf=%.2e, |1v8|=%.1e, |ser|=%.1e, |se|=%.1e)\n",
+                acc_glt, g8.has_manifold_res ? 1 : 0, gd_1v8, gd_ser,
+                acc_tw, m8.refine_uses_manifold ? 1 : 0, m8.uncertainty_head.c_mf, md_1v8, md_ser, se_ser);
+    check_cond(acc_glt >= 0.85 && acc_tw >= 0.88 &&
+                   gd_1v8 == 0.0 && gd_ser == 0.0 &&
+                   md_1v8 == 0.0 && md_ser == 0.0 && se_1v8 == 0.0 && se_ser == 0.0,
+               "Test20c curved manifold accuracy, 1T==8T (0.0), and GLT1 v6 / TWV1 v8 serialization (0.0)");
+  }
+
+  // Test 20d: Severe 1.5% Minority Imbalance Safety with Genie Over-Segmentation
+  {
+    std::mt19937 rng(20264);
+    std::normal_distribution<double> nd(0.0, 1.0);
+    const int N_tr = 1200, N_te = 600, D = 8;
+    auto gen_imb = [&](int N, std::vector<double>& X, std::vector<double>& y) {
+      X.resize(static_cast<size_t>(N) * D);
+      y.resize(N);
+      const int n_pos = std::max(10, static_cast<int>(std::round(0.015 * N)));
+      for (int i = 0; i < N; ++i) {
+        bool pos = (i < n_pos);
+        y[i] = pos ? 1.0 : 0.0;
+        if (pos) {
+          X[0 * N + i] = 2.4 + 0.25 * nd(rng);
+          X[1 * N + i] = -2.2 + 0.25 * nd(rng);
+          for (int j = 2; j < D; ++j) X[static_cast<size_t>(j) * N + i] = 0.5 * nd(rng);
+        } else {
+          for (int j = 0; j < D; ++j) X[static_cast<size_t>(j) * N + i] = nd(rng);
+        }
+      }
+    };
+    std::vector<double> X_tr, y_tr, X_te, y_te;
+    gen_imb(N_tr, X_tr, y_tr);
+    gen_imb(N_te, X_te, y_te);
+
+    tabweave::ModelConfig mc;
+    mc.task = tabweave::TaskType::Binary;
+    mc.n_threads = 1;
+    mc.seed = 20264;
+    tabweave::TabWeaveModel m1;
+    m1.fit(X_tr.data(), y_tr.data(), N_tr, D, mc);
+    Eigen::MatrixXd p1 = m1.predict(X_te.data(), N_te, D);
+
+    mc.n_threads = 8;
+    tabweave::TabWeaveModel m8;
+    m8.fit(X_tr.data(), y_tr.data(), N_tr, D, mc);
+    Eigen::MatrixXd p8 = m8.predict(X_te.data(), N_te, D);
+
+    // Compute ROC-AUC
+    std::vector<std::pair<double, int>> scored(N_te);
+    int n_p = 0, n_n = 0;
+    for (int i = 0; i < N_te; ++i) {
+      int yi = (y_te[i] > 0.5) ? 1 : 0;
+      scored[i] = {p8(i, 0), yi};
+      if (yi) ++n_p; else ++n_n;
+    }
+    std::sort(scored.begin(), scored.end());
+    double rank_sum = 0.0;
+    for (int i = 0; i < N_te; ++i) {
+      if (scored[i].second == 1) rank_sum += static_cast<double>(i + 1);
+    }
+    double auc = (rank_sum - 0.5 * n_p * (n_p + 1.0)) / std::max(1.0, static_cast<double>(n_p) * n_n);
+    double d1v8 = (p1 - p8).cwiseAbs().maxCoeff();
+    std::printf("  Test20d -> 1.5%% minority pocket: ROC-AUC=%.4f, |1T-8T|=%.1e\n", auc, d1v8);
+    check_cond(auc >= 0.95 && d1v8 == 0.0, "Test20d 1.5% minority class preserved (AUC>=0.95) & 1T==8T");
+  }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -3278,6 +3581,7 @@ int main(int argc, char** argv) {
   if (should_run(17, "wave8_beast_mode")) run_test17_wave8_beast_mode();
   if (should_run(18, "standalone_glt")) run_test18_standalone_glt();
   if (should_run(19, "multifidelity_and_master_weaver_v3")) run_test19_multifidelity_and_master_weaver_v3();
+  if (should_run(20, "manifold_genie_mst")) run_test20_manifold_genie_mst();
   std::printf("=== ALL TESTS PASSED ===\n");
   return 0;
 }
