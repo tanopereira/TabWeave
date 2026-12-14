@@ -3856,60 +3856,89 @@ private:
       int miss_idx = -1;
       int n_bins = 1;
       double oof_r2 = 0.0;
-      std::vector<float> vals;
+      bool valid = false;
     };
-    std::vector<ChanCand> cands;
-    cands.reserve(static_cast<size_t>(d_cols) * 2 + grid.n_miss_cols);
-
-    for (int j = 0; j < d_cols; ++j) {
-      const ColumnSummary& cs = gspec.cols[j];
-      if (cs.is_constant) continue;
-      if (cs.is_categorical && cs.n_unique >= 3) continue;
-
-      ChanCand cz;
-      cz.src_col = j;
-      cz.n_bins = cs.n_bins;
-      cz.vals.resize(n_train);
-      const float* zc = grid.z_soft.col(j).data();
-      std::memcpy(cz.vals.data(), zc, static_cast<size_t>(n_train) * sizeof(float));
-      cz.oof_r2 = glt_detail::oof_channel_r2(cz.vals.data(), n_train, Y_ch_out, fold_of, K_cv, sw);
-      double r2_z = cz.oof_r2;
-      cands.push_back(std::move(cz));
-
-      if (!cs.is_categorical && cs.n_bins >= 12) {
-        ChanCand cq;
-        cq.src_col = j;
-        cq.is_qnorm = true;
-        cq.n_bins = cs.n_bins;
-        cq.vals.resize(n_train);
-        const uint8_t* bc = grid.bin_col(j);
-        const float* fc = grid.fracs.col(j).data();
-        const double inv_nb = 1.0 / (static_cast<double>(cs.n_bins) + 1.0);
-        for (int i = 0; i < n_train; ++i) {
-          uint8_t b = bc[i];
-          if (b == kMissingBin) {
-            cq.vals[i] = 0.0f;
-          } else {
-            double u = std::clamp((static_cast<double>(b) + static_cast<double>(fc[i]) + 0.5) * inv_nb, 1e-5, 1.0 - 1e-5);
-            cq.vals[i] = static_cast<float>(math::norm_inv_cdf(u));
-          }
+    auto fill_qnorm_col = [&](int j, int n_bins, float* dst) {
+      const uint8_t* bc = grid.bin_col(j);
+      const float* fc = grid.fracs.col(j).data();
+      const double inv_nb = 1.0 / (static_cast<double>(n_bins) + 1.0);
+      for (int i = 0; i < n_train; ++i) {
+        uint8_t b = bc[i];
+        if (b == kMissingBin) {
+          dst[i] = 0.0f;
+        } else {
+          double u = std::clamp((static_cast<double>(b) + static_cast<double>(fc[i]) + 0.5) * inv_nb, 1e-5, 1.0 - 1e-5);
+          dst[i] = static_cast<float>(math::norm_inv_cdf(u));
         }
-        cq.oof_r2 = glt_detail::oof_channel_r2(cq.vals.data(), n_train, Y_ch_out, fold_of, K_cv, sw);
-        if (cq.oof_r2 > 0.98 * r2_z + 0.5 / static_cast<double>(n_train)) {
-          cands.push_back(std::move(cq));
+      }
+    };
+
+    std::vector<ChanCand> z_cands(d_cols), q_cands(d_cols);
+    const bool par_ch = !math::is_omp_disabled() && (d_cols >= 4) && (n_train >= 256);
+#ifdef _OPENMP
+#pragma omp parallel if (par_ch)
+#endif
+    {
+      std::vector<float> q_buf;
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 1)
+#endif
+      for (int j = 0; j < d_cols; ++j) {
+        const ColumnSummary& cs = gspec.cols[j];
+        if (cs.is_constant) continue;
+        if (cs.is_categorical && cs.n_unique >= 3) continue;
+
+        const float* zc = grid.z_soft.col(j).data();
+        double r2_z = glt_detail::oof_channel_r2(zc, n_train, Y_ch_out, fold_of, K_cv, sw);
+        ChanCand cz;
+        cz.src_col = j;
+        cz.n_bins = cs.n_bins;
+        cz.oof_r2 = r2_z;
+        cz.valid = true;
+        z_cands[j] = cz;
+
+        if (!cs.is_categorical && cs.n_bins >= 12) {
+          if (static_cast<int>(q_buf.size()) < n_train) q_buf.resize(n_train);
+          fill_qnorm_col(j, cs.n_bins, q_buf.data());
+          double r2_q = glt_detail::oof_channel_r2(q_buf.data(), n_train, Y_ch_out, fold_of, K_cv, sw);
+          if (r2_q > 0.98 * r2_z + 0.5 / static_cast<double>(n_train)) {
+            ChanCand cq;
+            cq.src_col = j;
+            cq.is_qnorm = true;
+            cq.n_bins = cs.n_bins;
+            cq.oof_r2 = r2_q;
+            cq.valid = true;
+            q_cands[j] = cq;
+          }
         }
       }
     }
-    for (int m = 0; m < grid.n_miss_cols && m < static_cast<int>(gspec.missing_cols.size()); ++m) {
+
+    const int n_miss_cand = std::min(grid.n_miss_cols, static_cast<int>(gspec.missing_cols.size()));
+    std::vector<ChanCand> m_cands(n_miss_cand);
+    const bool par_mc = !math::is_omp_disabled() && (n_miss_cand >= 4) && (n_train >= 256);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1) if (par_mc)
+#endif
+    for (int m = 0; m < n_miss_cand; ++m) {
+      const float* mc = grid.miss_ind.col(m).data();
       ChanCand cm;
       cm.src_col = gspec.missing_cols[m];
       cm.is_miss = true;
       cm.miss_idx = m;
-      cm.vals.resize(n_train);
-      const float* mc = grid.miss_ind.col(m).data();
-      std::memcpy(cm.vals.data(), mc, static_cast<size_t>(n_train) * sizeof(float));
-      cm.oof_r2 = glt_detail::oof_channel_r2(cm.vals.data(), n_train, Y_ch_out, fold_of, K_cv, sw);
-      cands.push_back(std::move(cm));
+      cm.oof_r2 = glt_detail::oof_channel_r2(mc, n_train, Y_ch_out, fold_of, K_cv, sw);
+      cm.valid = true;
+      m_cands[m] = cm;
+    }
+
+    std::vector<ChanCand> cands;
+    cands.reserve(static_cast<size_t>(d_cols) * 2 + static_cast<size_t>(n_miss_cand));
+    for (int j = 0; j < d_cols; ++j) {
+      if (z_cands[j].valid) cands.push_back(z_cands[j]);
+      if (q_cands[j].valid) cands.push_back(q_cands[j]);
+    }
+    for (int m = 0; m < n_miss_cand; ++m) {
+      if (m_cands[m].valid) cands.push_back(m_cands[m]);
     }
 
     const int P_max = fast_mode ? 32 : (best_mode ? 64 : 48);
@@ -3935,6 +3964,7 @@ private:
 
     U_all_out.resize(n_train, std::max(1, D_in));
     std::vector<double> chan_scores(D_in, 0.0);
+    std::vector<float> tmp_col;
     for (int p = 0; p < P_cont; ++p) {
       const auto& c = cands[p];
       chan_source_col[p] = c.src_col;
@@ -3943,13 +3973,24 @@ private:
       chan_miss_idx[p] = c.miss_idx;
       chan_nbins[p] = c.n_bins;
 
+      const float* vals_ptr = nullptr;
+      if (c.is_miss) {
+        vals_ptr = grid.miss_ind.col(c.miss_idx).data();
+      } else if (c.is_qnorm) {
+        if (static_cast<int>(tmp_col.size()) < n_train) tmp_col.resize(n_train);
+        fill_qnorm_col(c.src_col, c.n_bins, tmp_col.data());
+        vals_ptr = tmp_col.data();
+      } else {
+        vals_ptr = grid.z_soft.col(c.src_col).data();
+      }
+
       double s = 0.0;
-      for (int i = 0; i < n_train; ++i) s += (sw ? sw[i] : 1.0) * static_cast<double>(c.vals[i]);
+      for (int i = 0; i < n_train; ++i) s += (sw ? sw[i] : 1.0) * static_cast<double>(vals_ptr[i]);
       double mu = s / std::max(1e-12, tot_w);
       double ss = 0.0;
       for (int i = 0; i < n_train; ++i) {
         double wi = sw ? sw[i] : 1.0;
-        double d = static_cast<double>(c.vals[i]) - mu;
+        double d = static_cast<double>(vals_ptr[i]) - mu;
         ss += wi * d * d;
       }
       double sd = (n_train > 1 && tot_w > 1.0) ? std::sqrt(ss / std::max(1.0, tot_w - 1.0)) : 1.0;
@@ -3962,7 +4003,7 @@ private:
 
       float* dst = U_all_out.col(p).data();
       for (int i = 0; i < n_train; ++i) {
-        dst[i] = math::soft_clip_f(static_cast<float>((static_cast<double>(c.vals[i]) - mu) * inv_s), 6.0f);
+        dst[i] = math::soft_clip_f(static_cast<float>((static_cast<double>(vals_ptr[i]) - mu) * inv_s), 6.0f);
       }
     }
     if (D_te > 0 && te_oof.rows() == n_train && te_oof.cols() == D_te) {

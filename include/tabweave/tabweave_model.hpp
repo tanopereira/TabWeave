@@ -1233,8 +1233,8 @@ public:
     Eigen::MatrixXd d_glt_res_oob = Eigen::MatrixXd::Zero(n_train, out_dim);
     Eigen::MatrixXd d_glt_res_val = has_ext_val ? Eigen::MatrixXd::Zero(n_val, out_dim) : Eigen::MatrixXd(0, out_dim);
 
-    const bool large_fast_glt = (n_train > 25000 && d_cols <= 64 &&
-                                 (cfg.task != TaskType::Multiclass || out_dim <= 8) && eff_preset != 1);
+    const bool large_fast_glt = (n_train > 25000 &&
+                                 (cfg.task != TaskType::Multiclass || out_dim <= 32) && eff_preset != 1);
     const bool try_glt = (!s2_saturated) && (!time_expired()) && (n_train >= 40) &&
                          ((n_train <= 25000 && !(eff_preset == 1 && n_train > 8000)) || large_fast_glt);
     if (try_glt) {
