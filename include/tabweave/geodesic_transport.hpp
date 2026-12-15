@@ -2512,27 +2512,21 @@ public:
             }
           }
           if (best_ci >= 0) {
-            size_t s0_start = 0;
-            if (!use_existing_s0) {
-              s0_start = heads.size();
+            if (use_existing_s0) {
               for (int f = 0; f < K_act; ++f) {
-                heads.push_back(std::move(stage0_fallback_rc[static_cast<size_t>(f)]));
-                head_weights.push_back(0.0);
+                heads[static_cast<size_t>(f)].lm_h_res = s3_curv_lm;
+                heads[static_cast<size_t>(f)].lm_g_res = s3_grad_lm;
               }
-            }
-            for (int f = 0; f < K_act; ++f) {
-              heads[s0_start + static_cast<size_t>(f)].lm_h_res = s3_curv_lm;
-              heads[s0_start + static_cast<size_t>(f)].lm_g_res = s3_grad_lm;
+              res_head_weights.assign(heads.size(), 0.0);
+              for (int f = 0; f < K_act; ++f) {
+                res_head_weights[static_cast<size_t>(f)] = best_alpha_r / static_cast<double>(K_act);
+              }
             }
             has_res_transport = true;
             res_bw_scale = bw_cands[best_ci];
             res_reg_mult = reg_cands[best_ci];
             res_tang_dim = tang_cands[best_ci];
             res_p0_c = res_p0_vec;
-            res_head_weights.assign(heads.size(), 0.0);
-            for (int f = 0; f < K_act; ++f) {
-              res_head_weights[s0_start + static_cast<size_t>(f)] = best_alpha_r / static_cast<double>(K_act);
-            }
             res.res_active = true;
             res.train_oof_res_delta = (cfg.task == TaskType::Regression)
                                           ? (cands_delta[best_ci] * (best_alpha_r * y_std)).eval()
@@ -2579,6 +2573,20 @@ public:
                   if (shared_fold_of[i] >= K_act) res.train_oof_res_delta.row(i).setConstant(qnan);
                 }
               }
+            }
+          }
+          // Defer moving fallback Stage-0 heads until manifold competition finishes reading them.
+          if (has_res_transport && !use_existing_s0) {
+            const size_t s0_start = heads.size();
+            for (int f = 0; f < K_act; ++f) {
+              heads.push_back(std::move(stage0_fallback_rc[static_cast<size_t>(f)]));
+              heads.back().lm_h_res = s3_curv_lm;
+              heads.back().lm_g_res = s3_grad_lm;
+              head_weights.push_back(0.0);
+            }
+            res_head_weights.assign(heads.size(), 0.0);
+            for (int f = 0; f < K_act; ++f) {
+              res_head_weights[s0_start + static_cast<size_t>(f)] = best_alpha_r / static_cast<double>(K_act);
             }
           }
         }
