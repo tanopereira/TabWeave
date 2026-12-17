@@ -200,6 +200,12 @@ def parse_args() -> argparse.Namespace:
         default="",
         help="Optional path to write full raw AutoGluon/TabArena logs while keeping console output clean.",
     )
+    parser.add_argument(
+        "--max-mem-ratio",
+        type=float,
+        default=0.0,
+        help="Override AutoGluon ag.max_memory_usage_ratio (e.g. 1.6) when > 0.",
+    )
     return parser.parse_args()
 
 
@@ -328,8 +334,13 @@ def main() -> None:
         datasets = _resolve_datasets(args)
 
         extra_model_kwargs: dict[str, Any] = {}
+        ag_args_fit: dict[str, Any] = {}
         if args.num_cpus > 0:
-            extra_model_kwargs["ag_args_fit"] = {"num_cpus": int(args.num_cpus)}
+            ag_args_fit["num_cpus"] = int(args.num_cpus)
+        if args.max_mem_ratio > 0.0:
+            ag_args_fit["ag.max_memory_usage_ratio"] = float(args.max_mem_ratio)
+        if ag_args_fit:
+            extra_model_kwargs["ag_args_fit"] = ag_args_fit
         if args.tabweave_verbose > 0:
             extra_model_kwargs["verbose"] = int(args.tabweave_verbose)
 
