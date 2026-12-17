@@ -114,6 +114,7 @@ public:
       }
     }
     feat_gain_totals.assign(D, 0.0);
+    const bool has_explicit_cats = (explicit_cat_cols != nullptr && !explicit_cat_cols->empty());
     const int n_scan = (max_sample > 0 && N > max_sample) ? max_sample : N;
 
 #ifdef _OPENMP
@@ -270,8 +271,15 @@ public:
           const int k_runs = static_cast<int>(runs.size());
           cs.n_unique = k_runs;
           constexpr int kMaxHiCardKeys = 30000;
-          if (all_int && (cs.is_categorical || N >= 1000) && k_runs > max_bins &&
-              (cs.is_categorical || (k_runs <= 8192 && nf >= 5 * k_runs))) {
+          // Only infer high-cardinality integer IDs on non-categorical columns when no explicit
+          // categorical schema was given AND values form a compact non-negative code range
+          // (excludes timestamps, byte counts, bitrates, and explicitly numeric columns).
+          const double int_span = vals.back() - vals.front();
+          const bool compact_int_code = (!has_explicit_cats) && (N >= 1000) &&
+                                        (k_runs <= 8192) && (nf >= 5 * k_runs) &&
+                                        (vals.front() >= -1.0) &&
+                                        (int_span <= 4.0 * static_cast<double>(k_runs));
+          if (all_int && k_runs > max_bins && (cs.is_categorical || compact_int_code)) {
             cs.is_hi_card_int = true;
             if (k_runs <= kMaxHiCardKeys) {
               cs.hi_card_keys.reserve(k_runs);
@@ -605,7 +613,8 @@ struct DiscreteTargetEncoder {
   void fit(const DualFeatureGrid& grid_spec, const EncodedGrid& grid,
            const std::vector<double>& y_work, TaskType task, int out_dim,
            const std::vector<int>* shared_fold = nullptr, int shared_k = 0,
-           const double* sample_weight = nullptr) {
+           const double* sample_weight = nullptr,
+           const EncodedGrid* val_grid = nullptr) {
     n_te_cols = 0;
     n_1d_cols = 0;
     n_pair_cols = 0;
@@ -708,6 +717,35 @@ struct DiscreteTargetEncoder {
     const double r2_thresh = 2.5 / static_cast<double>(N);
     const bool bin_log_odds = (task == TaskType::Binary);
     const int n_scan_cols = std::min(D, static_cast<int>(grid_spec.cols.size()));
+    std::vector<uint8_t> skip_unseen_val(n_scan_cols, 0u);
+    if (val_grid != nullptr && val_grid->n_rows >= 16) {
+      const int n_val = val_grid->n_rows;
+      for (int j = 0; j < n_scan_cols; ++j) {
+        const ColumnSummary& cs = grid_spec.cols[j];
+        if (cs.is_hi_card_int && cs.hi_card_idx >= 0 && cs.hi_card_idx < val_grid->n_hi_card_cols) {
+          const int16_t* vh = val_grid->hi_card_col(cs.hi_card_idx);
+          int n_non_miss = 0, n_unseen = 0;
+          for (int i = 0; i < n_val; ++i) {
+            if (vh[i] == -1) continue;
+            n_non_miss++;
+            if (vh[i] == -2) n_unseen++;
+          }
+          if (n_non_miss >= 16 && static_cast<double>(n_unseen) > 0.50 * static_cast<double>(n_non_miss)) {
+            skip_unseen_val[j] = 1u;
+          }
+        } else if (cs.is_categorical && cs.is_discrete && j < val_grid->n_cols) {
+          const uint8_t* vb = val_grid->bin_col(j);
+          int n_vmiss = 0;
+          for (int i = 0; i < n_val; ++i) {
+            if (vb[i] == kMissingBin) n_vmiss++;
+          }
+          double v_miss_frac = static_cast<double>(n_vmiss) / static_cast<double>(n_val);
+          if (v_miss_frac - cs.missing_frac > 0.50) {
+            skip_unseen_val[j] = 1u;
+          }
+        }
+      }
+    }
     std::vector<std::vector<Candidate>> col_cands(n_scan_cols);
     std::vector<std::vector<Candidate>> freq_cands(n_scan_cols);
     std::vector<double> col_best_r2(n_scan_cols, 0.0);
@@ -725,6 +763,7 @@ struct DiscreteTargetEncoder {
 #pragma omp parallel for schedule(dynamic, 1) if (n_scan_cols >= 2 && N >= 256)
 #endif
     for (int j = 0; j < n_scan_cols; ++j) {
+      if (skip_unseen_val[j]) continue;
       const ColumnSummary& cs = grid_spec.cols[j];
       const bool use_bin = (cs.is_discrete && cs.n_bins >= 3);
       const bool use_hi = (cs.is_hi_card_int && cs.hi_card_idx >= 0 && !cs.hi_card_keys.empty());
@@ -920,6 +959,7 @@ struct DiscreteTargetEncoder {
     };
     std::vector<PairSrcInfo> pair_srcs;
     for (int j = 0; j < n_scan_cols; ++j) {
+      if (skip_unseen_val[j]) continue;
       const ColumnSummary& cs = grid_spec.cols[j];
       const bool use_bin = (cs.is_discrete && cs.n_bins >= 3);
       const bool use_hi = (cs.is_hi_card_int && cs.hi_card_idx >= 0 && !cs.hi_card_keys.empty());

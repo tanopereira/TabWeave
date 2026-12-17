@@ -2208,7 +2208,7 @@ public:
     prepare_channels_and_nom(shared_grid_spec, shared_train_grid, n_train, n_features,
                              y_clean.data(), y_norm.data(), sw, tot_w, shared_fold_of, K_eff,
                              fast_mode, best_mode, class_sketch, Y_ch, orig_target_var, U_all,
-                             orth_chan_order, all_nom_slots, all_nom_rho);
+                             orth_chan_order, all_nom_slots, all_nom_rho, val_grid_ptr);
     const int n_ch = static_cast<int>(Y_ch.cols());
     const int C_nom = static_cast<int>(nom_chans.size());
 
@@ -3662,18 +3662,31 @@ private:
             if (sw) sw_f0[fi] = sw[r];
           }
           const double* sw_f0p = sw ? sw_f0.data() : nullptr;
+          const bool use_ts_f0 = (cfg.use_ts_refinement && cfg.task != TaskType::Regression);
+          math::TSRefContext ts_ctx_f0;
+          double base_beta_f0 = 1.0;
+          if (use_ts_f0) {
+            ts_ctx_f0.init(cfg.task, nf_ev, out_dim, y_f0.data(), 1.0, sw_f0p);
+            math::compute_ts_refinement(cfg.task, nf_ev, out_dim, base_f0.data(), y_f0.data(),
+                                        1.0, &base_beta_f0, &ts_ctx_f0, nullptr, nullptr, sw_f0p);
+          }
           double best_ucb_f0 = -std::numeric_limits<double>::infinity();
           Eigen::MatrixXd cand_f0(nf_ev, out_dim);
-          constexpr double f0_alphas[2] = {0.60, 1.00};
+          constexpr double f0_alphas[3] = {0.30, 0.60, 1.00};
           for (int ci = 0; ci < n_cands; ++ci) {
             for (double a : f0_alphas) {
               for (int fi = 0; fi < nf_ev; ++fi) {
                 int qi = row_to_ev[f_ev_rows[fi]];
                 cand_f0.row(fi) = base_f0.row(fi) + a * cand_deltas[ci].row(qi);
               }
+              double cand_beta_f0 = 1.0;
+              if (use_ts_f0) {
+                math::compute_ts_refinement(cfg.task, nf_ev, out_dim, cand_f0.data(), y_f0.data(),
+                                            1.0, &cand_beta_f0, &ts_ctx_f0, nullptr, nullptr, sw_f0p);
+              }
               math::PairedOOFResult pr0 = math::eval_paired_oof_improvement(
                   cfg.task, nf_ev, out_dim, base_f0.data(), cand_f0.data(), y_f0.data(),
-                  1.0, 1.0, sw_f0p);
+                  base_beta_f0, cand_beta_f0, sw_f0p);
               if (std::isfinite(pr0.mean_d) && std::isfinite(pr0.se)) {
                 best_ucb_f0 = std::max(best_ucb_f0, pr0.mean_d + 1.50 * pr0.se);
               }
@@ -3829,9 +3842,10 @@ private:
                                 Eigen::MatrixXf& U_all_out,
                                 std::vector<int>& orth_chan_order_out,
                                 std::vector<uint16_t>& all_nom_slots_out,
-                                std::vector<float>& all_nom_rho_out) {
+                                std::vector<float>& all_nom_rho_out,
+                                const EncodedGrid* val_grid_ptr = nullptr) {
     disc_te.fit(gspec, grid, std::vector<double>(y_clean, y_clean + n_train),
-                cfg.task, out_dim, &fold_of, std::min(K_cv, 5), sw);
+                cfg.task, out_dim, &fold_of, std::min(K_cv, 5), sw, val_grid_ptr);
     D_te = disc_te.n_te_cols;
     Eigen::MatrixXf te_oof = disc_te.encode(grid, true);
 

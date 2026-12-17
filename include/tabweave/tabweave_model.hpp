@@ -372,7 +372,8 @@ public:
                               : 1.0;
     const bool force_kern_surr = cfg.surrogate_mode && (cfg.task == TaskType::Regression);
     anchor.fit(grid_spec, train_grid, y_train, cfg.task, out_dim, cfg.seed, use_ts, w_ptr, nys_bw, force_kern_surr,
-               dup_clustered ? &shared_fold_of : nullptr, dup_clustered ? k_cv_shared : -1);
+               dup_clustered ? &shared_fold_of : nullptr, dup_clustered ? k_cv_shared : -1,
+               has_ext_val ? &val_grid : nullptr);
     if (dup_clustered && cfg.verbose >= 1) {
       math::log_line(cfg.log_fn,
                      "    [TabWeave C++ %s] Detected near-duplicate entity clusters -> using grouped %d-fold CV (%d/%d rows in %d groups)\n",
@@ -797,7 +798,9 @@ public:
                                     (d_cols <= 80) && (n_train >= std::max(128, 4 * d_cols));
     dt_cfg.k_pathways = static_cast<int>(std::clamp(std::lround(lerp_d(12.0, 16.0, std::min(1.0, u_log * 3.0))), 12L, 16L));
     {
-      int dt_h_min = is_reg_task ? 128 : std::clamp(std::max(96, 2 * d_cols), 96, 160);
+      int dt_h_min = is_reg_task
+                         ? round_batch16(lerp_d(128.0, 192.0, std::clamp((static_cast<double>(n_train) - 200.0) / 300.0, 0.0, 1.0)), 128, 192)
+                         : std::clamp(std::max(96, 2 * d_cols), 96, 160);
       dt_cfg.hidden_dim = round_batch16(lerp_d(static_cast<double>(dt_h_min), 256.0, std::pow(u_log, 0.85)), dt_h_min, 256);
     }
     dt_cfg.cycle1_epochs_cfg = static_cast<int>(std::lround(lerp_d(is_reg_task ? 128.0 : 92.0, 44.0, std::pow(u_log, 0.90))));
@@ -808,8 +811,9 @@ public:
     dt_cfg.lr = lerp_d(is_reg_task ? 7.5e-3 : 8.5e-3, 9.0e-3, std::sin(std::min(1.0, u_log / 0.6) * 1.5707963));
     dt_cfg.allow_cycle2 = (!non_iid_shift) && (!low_snr_s2 || n_train < 1200);
     if (nn_favored_surface && eff_preset != 1) {
-      if (n_train >= 1200) {
-        dt_cfg.hidden_dim = std::max(dt_cfg.hidden_dim, round_batch16(lerp_d(176.0, 256.0, std::min(1.0, u_log * 1.8)), 176, 256));
+      if (is_reg_task ? (n_train >= 400) : (n_train >= 1200)) {
+        const double h_lo = is_reg_task ? 208.0 : 176.0;
+        dt_cfg.hidden_dim = std::max(dt_cfg.hidden_dim, round_batch16(lerp_d(h_lo, 256.0, std::min(1.0, u_log * 2.0)), static_cast<int>(h_lo), 256));
       }
       dt_cfg.k_pathways = (n_train < 600)
                               ? std::max(dt_cfg.k_pathways, 16)

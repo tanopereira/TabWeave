@@ -306,7 +306,12 @@ public:
           }
         } else {
           for (int i = 0; i < nc; ++i) {
-            dst[i] = (dst[i] - m) * inv_s;
+            double x = (dst[i] - m) * inv_s;
+            if (std::abs(x) > 6.0) {
+              double ex = std::abs(x) - 6.0;
+              x = std::copysign(6.0 + 4.0 * std::tanh(ex / 4.0), x);
+            }
+            dst[i] = x;
           }
         }
       }
@@ -385,7 +390,8 @@ public:
            const double* y_train, TaskType task_type, int num_classes, int seed = 42,
            bool use_ts_refinement = true, const double* sample_weight = nullptr,
            double nystrom_bw_mult = 1.0, bool force_kernel = false,
-           const std::vector<int>* ext_shared_fold = nullptr, int ext_k_cv = -1) {
+           const std::vector<int>* ext_shared_fold = nullptr, int ext_k_cv = -1,
+           const EncodedGrid* val_grid = nullptr) {
     task = task_type;
     n_cols = grid.n_cols;
     n_miss_cols = grid.n_miss_cols;
@@ -509,7 +515,7 @@ public:
       shared_fold = math::make_stratified_folds(
           y_work.data(), task, N, k_cv_anchor, static_cast<uint64_t>(seed) + 17ULL);
     }
-    disc_te.fit(feature_grid, grid, y_work, task, out_dim, &shared_fold, k_cv_anchor, sample_weight);
+    disc_te.fit(feature_grid, grid, y_work, task, out_dim, &shared_fold, k_cv_anchor, sample_weight, val_grid);
     screen_features_and_pairs(feature_grid, grid, y_work, seed);
 
     // 3. Construct adaptive basis specs (poly, multi-scale Nystrom, hinges, interactions)

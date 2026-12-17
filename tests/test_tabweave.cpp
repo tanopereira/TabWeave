@@ -3707,6 +3707,79 @@ void run_test20_manifold_genie_mst() {
                    c_disj_1t.fold_of == c_disj_8t.fold_of && c_same_1t.fold_of == c_same_8t.fold_of,
                "Test20f rejects dense low-D IID & same-entity ExtVal, keeps disjoint-entity ExtVal, 1T==8T");
   }
+
+  // Test 20g: hi-card int guard (rejects timestamps/sparse ints, preserves explicit cats & compact codes),
+  // ExtVal unseen-key TE guard, and skew_warp for n_unique <= max_bins + 1T==8T parity
+  {
+    const int N_tr = 3000, N_va = 300, D_g = 4;
+    // col 0: explicit hi-card cat (Store 0..399, overlapping between train and val)
+    // col 1: non-cat epoch timestamp (1356998400 + 86400 * day, 300 days in train, future days in val)
+    // col 2: explicit hi-card disjoint ID (0..399 in train, 1000..1299 in val -> >50% unseen in val)
+    // col 3: skewed discrete numeric (12 unique positive powers of 2 -> n_unique <= max_bins, skew > 2)
+    std::vector<double> X_tr(static_cast<size_t>(N_tr) * D_g, 0.0);
+    std::vector<double> X_va(static_cast<size_t>(N_va) * D_g, 0.0);
+    std::vector<double> y_tr(N_tr, 0.0);
+    for (int i = 0; i < N_tr; ++i) {
+      int store = i % 400;
+      int day = i % 300;
+      int grp_id = i % 400;
+      int lv = (i % 20 == 0) ? 10 : ((i % 5 == 0) ? 5 : (i % 4));
+      double skv = std::pow(2.0, static_cast<double>(lv)) + 1e-3 * static_cast<double>(i);
+      X_tr[0 * N_tr + i] = static_cast<double>(store);
+      X_tr[1 * N_tr + i] = 1356998400.0 + 86400.0 * static_cast<double>(day);
+      X_tr[2 * N_tr + i] = static_cast<double>(grp_id);
+      X_tr[3 * N_tr + i] = skv;
+      y_tr[i] = 2.0 * std::sin(static_cast<double>(store)) + 1.5 * std::cos(static_cast<double>(day)) +
+                1.5 * std::sin(static_cast<double>(grp_id)) + 0.1 * std::log1p(skv);
+    }
+    for (int i = 0; i < N_va; ++i) {
+      int store = i % 400;
+      int day = 300 + (i % 60);
+      int grp_id = 1000 + i;
+      int lv = (i % 20 == 0) ? 10 : ((i % 5 == 0) ? 5 : (i % 4));
+      X_va[0 * N_va + i] = static_cast<double>(store);
+      X_va[1 * N_va + i] = 1356998400.0 + 86400.0 * static_cast<double>(day);
+      X_va[2 * N_va + i] = static_cast<double>(grp_id);
+      X_va[3 * N_va + i] = std::pow(2.0, static_cast<double>(lv));
+    }
+
+    std::vector<int> exp_cats = {0, 2};
+    tabweave::DualFeatureGrid gs;
+    gs.fit(X_tr.data(), N_tr, D_g, 254, -1, &exp_cats);
+    tabweave::EncodedGrid g_tr = gs.encode(X_tr.data(), N_tr, D_g);
+    tabweave::EncodedGrid g_va = gs.encode(X_va.data(), N_va, D_g);
+
+    tabweave::DiscreteTargetEncoder te1, te8;
+    {
+      tabweave::math::OmpThreadsGuard g1(1);
+      te1.fit(gs, g_tr, y_tr, tabweave::TaskType::Regression, 1, nullptr, 0, nullptr, &g_va);
+    }
+    {
+      tabweave::math::OmpThreadsGuard g8(8);
+      te8.fit(gs, g_tr, y_tr, tabweave::TaskType::Regression, 1, nullptr, 0, nullptr, &g_va);
+    }
+    bool te_has_col0 = false, te_has_col1 = false, te_has_col2 = false;
+    for (int sc : te1.source_cols) {
+      if (sc == 0) te_has_col0 = true;
+      if (sc == 1) te_has_col1 = true;
+      if (sc == 2) te_has_col2 = true;
+    }
+    double te_diff = (te1.train_oof_te - te8.train_oof_te).cwiseAbs().maxCoeff();
+    // Also verify compact non-cat integer codes still get is_hi_card_int when explicit_cat_cols is empty
+    tabweave::DualFeatureGrid gs_no_exp;
+    gs_no_exp.fit(X_tr.data(), N_tr, D_g, 254, -1, nullptr);
+
+    std::printf("  Test20g (HiCard/Skew Guard) -> hi0=%d hi1=%d hi2=%d skew3=%d | te0=%d te1=%d te2=%d | noexp_hi0=%d noexp_hi1=%d | |1v8|=%.1e\n",
+                gs.cols[0].is_hi_card_int ? 1 : 0, gs.cols[1].is_hi_card_int ? 1 : 0,
+                gs.cols[2].is_hi_card_int ? 1 : 0, gs.cols[3].use_skew_warp ? 1 : 0,
+                te_has_col0 ? 1 : 0, te_has_col1 ? 1 : 0, te_has_col2 ? 1 : 0,
+                gs_no_exp.cols[0].is_hi_card_int ? 1 : 0, gs_no_exp.cols[1].is_hi_card_int ? 1 : 0,
+                te_diff);
+    check_cond(gs.cols[0].is_hi_card_int && !gs.cols[1].is_hi_card_int && gs.cols[2].is_hi_card_int &&
+                   gs.cols[3].use_skew_warp && te_has_col0 && !te_has_col1 && !te_has_col2 &&
+                   gs_no_exp.cols[0].is_hi_card_int && !gs_no_exp.cols[1].is_hi_card_int && te_diff == 0.0,
+               "Test20g hi-card int guard, ExtVal unseen-key TE filter, skew_warp <= max_bins, 1T==8T");
+  }
 }
 
 void run_test21_realtabm_phase1() {
