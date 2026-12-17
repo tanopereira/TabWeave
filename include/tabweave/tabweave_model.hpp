@@ -357,7 +357,8 @@ public:
     int dup_clustered_rows = 0, dup_n_groups = 0;
     const std::vector<int> shared_fold_of = detect_and_make_cluster_folds(
         train_grid, y_train, n_train, k_cv_shared, static_cast<uint64_t>(cfg.seed + 701),
-        dup_clustered, &dup_clustered_rows, &dup_n_groups);
+        dup_clustered, &dup_clustered_rows, &dup_n_groups,
+        has_ext_val ? &val_grid : nullptr);
     std::vector<int> eval_rows_act;
     if (K_act < k_cv_shared) {
       eval_rows_act.reserve(n_train);
@@ -792,7 +793,8 @@ public:
       if (!grid_spec.cols[j].is_categorical && grid_spec.cols[j].n_bins >= 6) cont_cols++;
     }
     const double cont_frac = static_cast<double>(cont_cols) / static_cast<double>(std::max(1, d_cols));
-    const bool nn_favored_surface = (!non_iid_shift) && high_snr_s2 && (cont_frac >= 0.45) && (d_cols <= 80);
+    const bool nn_favored_surface = (!non_iid_shift) && high_snr_s2 && (cont_frac >= 0.45) &&
+                                    (d_cols <= 80) && (n_train >= std::max(128, 4 * d_cols));
     dt_cfg.k_pathways = static_cast<int>(std::clamp(std::lround(lerp_d(12.0, 16.0, std::min(1.0, u_log * 3.0))), 12L, 16L));
     {
       int dt_h_min = is_reg_task ? 128 : std::clamp(std::max(96, 2 * d_cols), 96, 160);
@@ -2082,7 +2084,8 @@ private:
                                                  uint64_t seed,
                                                  bool& out_clustered,
                                                  int* out_clustered_rows = nullptr,
-                                                 int* out_n_groups = nullptr) const {
+                                                 int* out_n_groups = nullptr,
+                                                 const EncodedGrid* val_grid_ptr = nullptr) const {
     out_clustered = false;
     if (out_clustered_rows) *out_clustered_rows = 0;
     if (out_n_groups) *out_n_groups = 0;
@@ -2146,8 +2149,27 @@ private:
       }
     }
 
+    Eigen::MatrixXf Z_val;
+    const Eigen::MatrixXf* Z_val_ptr = nullptr;
+    if (val_grid_ptr && val_grid_ptr->n_rows >= 16 && val_grid_ptr->n_cols == D) {
+      const int n_vr = val_grid_ptr->n_rows;
+      Z_val.resize(n_vr, D_chk);
+      for (int cj = 0; cj < D_chk; ++cj) {
+        const int j = sel_cols[cj].col;
+        const float mu = sel_cols[cj].mean;
+        const float isd = sel_cols[cj].inv_sd;
+        const uint8_t* vbcol = val_grid_ptr->bin_col(j);
+        for (int i = 0; i < n_vr; ++i) {
+          Z_val(i, cj) = (vbcol[i] == kMissingBin)
+                             ? 0.0f
+                             : math::soft_clip_f((val_grid_ptr->z_soft(i, j) - mu) * isd, 4.5f);
+        }
+      }
+      Z_val_ptr = &Z_val;
+    }
+
     auto c_res = manifold::detect_entity_cluster_folds_scalable(
-        Z, y_tr, cfg.task, out_dim, K_cv, seed);
+        Z, y_tr, cfg.task, out_dim, K_cv, seed, Z_val_ptr);
     out_clustered = c_res.clustered;
     if (out_clustered_rows) *out_clustered_rows = c_res.clustered_rows;
     if (out_n_groups) *out_n_groups = c_res.n_groups;

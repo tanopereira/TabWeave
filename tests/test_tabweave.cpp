@@ -3646,6 +3646,67 @@ void run_test20_manifold_genie_mst() {
                    md_1v8 == 0.0 && md_ser == 0.0,
                "Test20e subsampled TabWeave manifold context preserves accuracy, M<=600 index, 1T==8T (0.0), TWV1 v10 ser (0.0)");
   }
+
+  // Test 20f: Cluster-CV false-positive guard (dense low-D IID multiclass + IID vs entity-disjoint ExtVal)
+  {
+    std::mt19937 rng(20266);
+    std::normal_distribution<double> nd(0.0, 1.0);
+    // 1. Dense low-D IID 4-class problem (cleanly separable -> high 1-NN label agreement, no true duplicates)
+    const int N_iid = 2400, D_iid = 6;
+    Eigen::MatrixXf Z_iid(N_iid, D_iid);
+    std::vector<double> y_iid(N_iid, 0.0);
+    for (int i = 0; i < N_iid; ++i) {
+      for (int d = 0; d < D_iid; ++d) Z_iid(i, d) = static_cast<float>(nd(rng));
+      int c = ((Z_iid(i, 0) > 0.0f) ? 1 : 0) + ((Z_iid(i, 1) > 0.0f) ? 2 : 0);
+      y_iid[i] = static_cast<double>(c);
+    }
+    auto c_iid = tabweave::manifold::detect_entity_cluster_folds_scalable(
+        Z_iid, y_iid.data(), tabweave::TaskType::Multiclass, 4, 5, 701ULL);
+
+    // 2. Entity-replicate dataset with (a) no ExtVal, (b) entity-disjoint ExtVal, (c) IID same-entity ExtVal
+    const int n_ent = 300, rep = 4, N_rep = n_ent * rep, D_rep = 8;
+    Eigen::MatrixXf Z_rep(N_rep, D_rep), Z_val_disjoint(200, D_rep), Z_val_same(200, D_rep);
+    std::vector<double> y_rep(N_rep, 0.0);
+    std::vector<std::array<float, 8>> ent_bases(n_ent);
+    for (int e = 0; e < n_ent; ++e) {
+      for (int d = 0; d < D_rep; ++d) ent_bases[e][d] = static_cast<float>(nd(rng));
+      double ye = (ent_bases[e][0] - 0.6 * ent_bases[e][1] > 0.0) ? 1.0 : 0.0;
+      for (int r = 0; r < rep; ++r) {
+        int idx = e * rep + r;
+        y_rep[idx] = ye;
+        for (int d = 0; d < D_rep; ++d) Z_rep(idx, d) = ent_bases[e][d] + static_cast<float>(0.02 * nd(rng));
+      }
+    }
+    for (int i = 0; i < 200; ++i) {
+      for (int d = 0; d < D_rep; ++d) Z_val_disjoint(i, d) = static_cast<float>(nd(rng));
+      int e = i % n_ent;
+      for (int d = 0; d < D_rep; ++d) Z_val_same(i, d) = ent_bases[e][d] + static_cast<float>(0.02 * nd(rng));
+    }
+
+    tabweave::manifold::ClusterFoldDetectionResult c_no_val, c_disj_1t, c_disj_8t, c_same_1t, c_same_8t;
+    {
+      tabweave::math::OmpThreadsGuard g1(1);
+      c_no_val = tabweave::manifold::detect_entity_cluster_folds_scalable(
+          Z_rep, y_rep.data(), tabweave::TaskType::Binary, 1, 5, 701ULL, nullptr);
+      c_disj_1t = tabweave::manifold::detect_entity_cluster_folds_scalable(
+          Z_rep, y_rep.data(), tabweave::TaskType::Binary, 1, 5, 701ULL, &Z_val_disjoint);
+      c_same_1t = tabweave::manifold::detect_entity_cluster_folds_scalable(
+          Z_rep, y_rep.data(), tabweave::TaskType::Binary, 1, 5, 701ULL, &Z_val_same);
+    }
+    {
+      tabweave::math::OmpThreadsGuard g8(8);
+      c_disj_8t = tabweave::manifold::detect_entity_cluster_folds_scalable(
+          Z_rep, y_rep.data(), tabweave::TaskType::Binary, 1, 5, 701ULL, &Z_val_disjoint);
+      c_same_8t = tabweave::manifold::detect_entity_cluster_folds_scalable(
+          Z_rep, y_rep.data(), tabweave::TaskType::Binary, 1, 5, 701ULL, &Z_val_same);
+    }
+    std::printf("  Test20f (Cluster-CV Guard) -> iid_mc=%d, rep_no_val=%d, rep_disj=%d, rep_same=%d\n",
+                c_iid.clustered ? 1 : 0, c_no_val.clustered ? 1 : 0,
+                c_disj_1t.clustered ? 1 : 0, c_same_1t.clustered ? 1 : 0);
+    check_cond(!c_iid.clustered && c_no_val.clustered && c_disj_1t.clustered && !c_same_1t.clustered &&
+                   c_disj_1t.fold_of == c_disj_8t.fold_of && c_same_1t.fold_of == c_same_8t.fold_of,
+               "Test20f rejects dense low-D IID & same-entity ExtVal, keeps disjoint-entity ExtVal, 1T==8T");
+  }
 }
 
 void run_test21_realtabm_phase1() {

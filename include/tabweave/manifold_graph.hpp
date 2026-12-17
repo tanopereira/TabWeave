@@ -1730,7 +1730,8 @@ inline ClusterFoldDetectionResult detect_entity_cluster_folds_scalable(
     TaskType task,
     int out_dim,
     int K_cv,
-    uint64_t seed) {
+    uint64_t seed,
+    const Eigen::MatrixXf* Z_val_col_major = nullptr) {
   ClusterFoldDetectionResult res;
   const int N = static_cast<int>(Z_col_major.rows());
   const int D = static_cast<int>(Z_col_major.cols());
@@ -1802,8 +1803,15 @@ inline ClusterFoldDetectionResult detect_entity_cluster_folds_scalable(
     return std::llround(y_tr[i]) == std::llround(y_tr[j]);
   };
 
-  const float thr_close = 0.05f * med_pair;
-  const float thr_diam = 0.09f * med_pair;
+  // Dimension- and N-aware near-duplicate thresholds: in low D, dense IID clouds have
+  // E[d_1^2 / med_pair] ~ (k_nn / N)^(2/D), so fixed 0.05*med_pair falsely groups IID data.
+  const float dim_scale = std::pow(static_cast<float>(k_nn) / static_cast<float>(std::max(k_nn + 1, N)),
+                                   2.0f / static_cast<float>(std::max(4, D)));
+  const float thr_close = std::min(0.01f, 0.025f * dim_scale) * med_pair;
+  const float thr_diam = 2.0f * thr_close;
+  const float iid_ratio_1_k = std::pow(1.0f / static_cast<float>(std::max(2, k_nn)),
+                                       2.0f / static_cast<float>(std::max(2, D)));
+  const float gap_ratio_thr = std::min(0.15f, 0.30f * iid_ratio_1_k);
 
   int n_close = 0, n_close_agree = 0, n_gap = 0;
   for (int i = 0; i < N; ++i) {
@@ -1814,17 +1822,57 @@ inline ClusterFoldDetectionResult detect_entity_cluster_folds_scalable(
     if (j >= 0 && d2 < thr_close) {
       ++n_close;
       if (same_y(i, j)) ++n_close_agree;
-      // Require either ultra-tight near-duplicate distance or a sharp replicate gap vs k_nn-th neighbor
-      // (rejects smooth dense IID manifolds like satellite/spam/shuttle where d_1 / d_16 ~ (1/16)^(2/d))
-      if (d2 < 0.005f * med_pair || (d2_far > 1e-6f && d2 < 0.20f * d2_far)) ++n_gap;
+      // Require either ultra-tight near-duplicate distance or a sharp replicate gap vs IID null (1/k)^(2/D)
+      if (d2 < 0.002f * med_pair || (d2_far > 1e-6f && d2 < gap_ratio_thr * d2_far)) ++n_gap;
     }
   }
   const double frac_close = static_cast<double>(n_close) / static_cast<double>(N);
   const double agree_close = (n_close > 0) ? (static_cast<double>(n_close_agree) / static_cast<double>(n_close)) : 0.0;
   const double gap_frac = (n_close > 0) ? (static_cast<double>(n_gap) / static_cast<double>(n_close)) : 0.0;
-  if (frac_close < 0.25 || agree_close < std::max(0.90, base_agree + 0.15) || gap_frac < 0.40) {
+  const double min_agree = (task == TaskType::Multiclass) ? 0.94 : 0.92;
+  if (frac_close < 0.25 || agree_close < std::max(min_agree, base_agree + 0.20) || gap_frac < 0.50) {
     res.fold_of = math::make_stratified_folds(y_tr, task, N, K_cv, seed);
     return res;
+  }
+
+  // If an external validation split is available, verify it is entity-disjoint from Train
+  // rather than an IID draw from the same distribution (avoids artificial OOB pessimism).
+  if (Z_val_col_major && Z_val_col_major->rows() >= 16 && Z_val_col_major->cols() == D) {
+    const int n_val_r = static_cast<int>(Z_val_col_major->rows());
+    const int n_vq = std::min(n_val_r, 512);
+    std::vector<uint8_t> val_is_close(static_cast<size_t>(n_vq), 0);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (static_cast<int64_t>(n_vq) * N >= 65536)
+#endif
+    for (int q = 0; q < n_vq; ++q) {
+      const int vi = static_cast<int>((static_cast<int64_t>(q) * n_val_r) / n_vq);
+      float qx[32];
+      std::vector<float> qx_dyn;
+      float* qp = qx;
+      if (D > 32) {
+        qx_dyn.resize(static_cast<size_t>(D));
+        qp = qx_dyn.data();
+      }
+      for (int c = 0; c < D; ++c) {
+        float v = (*Z_val_col_major)(vi, c) * inv_sqrt_d;
+        qp[c] = std::isfinite(v) ? v : 0.0f;
+      }
+      bool hit_close = false;
+      for (int i = 0; i < N; ++i) {
+        if (sp.dist_sq_to_query(i, qp, nullptr, nullptr) < thr_close) {
+          hit_close = true;
+          break;
+        }
+      }
+      val_is_close[static_cast<size_t>(q)] = hit_close ? 1 : 0;
+    }
+    int n_val_close = 0;
+    for (uint8_t f : val_is_close) n_val_close += static_cast<int>(f);
+    const double frac_val_close = static_cast<double>(n_val_close) / static_cast<double>(n_vq);
+    if (frac_val_close >= 0.50 * frac_close) {
+      res.fold_of = math::make_stratified_folds(y_tr, task, N, K_cv, seed);
+      return res;
+    }
   }
 
   // Collect sparse close same-y edges from the k-NN graph
@@ -1848,7 +1896,7 @@ inline ClusterFoldDetectionResult detect_entity_cluster_folds_scalable(
   });
 
   // Diameter-checked (rep-checked for large groups) Kruskal grouping
-  const int max_gsz = std::clamp(N / (3 * K_cv), 8, 256);
+  const int max_gsz = std::clamp(N / (10 * K_cv), 4, 32);
   std::vector<int32_t> uf(N);
   std::iota(uf.begin(), uf.end(), 0);
   std::vector<std::vector<int32_t>> members(N);

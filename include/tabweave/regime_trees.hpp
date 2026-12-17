@@ -1895,9 +1895,11 @@ private:
             bool diverge_now = false;
             bool stall_now = false;
             bool transfer_now = false;
+            // Guard against OOB pessimism (e.g. grouped spatial CV where ExtVal is strictly better than OOB)
+            const bool oob_not_pessimistic = std::isfinite(oob_d) && std::isfinite(val_d) &&
+                                             (val_d > 1e-12) && (oob_d <= val_d * 1.05);
             int min_stale = std::max(4, eff_patience / 3);
-            if (S[s].val_stale_rounds >= min_stale &&
-                std::isfinite(oob_d) && std::isfinite(val_d) && std::isfinite(val_best_d)) {
+            if (oob_not_pessimistic && S[s].val_stale_rounds >= min_stale && std::isfinite(val_best_d)) {
               Eigen::MatrixXd vbo_ev = compact_eta_ev(S[s].val_best_oob_work);
               Eigen::MatrixXd cur_ev = compact_eta_ev(S[s].oob_eta_work);
               math::PairedOOFResult pr_oob = math::eval_paired_oof_improvement(
@@ -1912,24 +1914,27 @@ private:
                 t_val_worse = -pr_val.t_stat;
 
                 // Trigger 1: ExtVal gets statistically significantly worse while OOB improves
-                double t_val_thr = (n_val < 128) ? 3.5 : ((n_val < 300) ? 3.0 : ((n_val < 1000) ? 2.6 : 2.3));
-                diverge_now = (val_best_d > 1e-9) && (val_d > val_best_d * 1.005) &&
+                // (sequential-testing adjusted t thresholds and >=1.5% relative degradation)
+                double t_val_thr = (n_val < 128) ? 3.8 : ((n_val < 300) ? 3.4 : ((n_val < 1000) ? 3.0 : 2.7));
+                diverge_now = (val_best_d > 1e-9) && (val_d > val_best_d * 1.015) &&
                               std::isfinite(t_val_worse) && (pr_val.mean_d < 0.0) && (t_val_worse >= t_val_thr);
 
-                // Trigger 2: OOB keeps dropping substantially (>= 4%, t >= 3.0) while ExtVal stalls flat
-                const double stall_oob_ratio = (n_val < 200) ? 0.90 : 0.96;
-                const double stall_t_oob = (n_val < 200) ? 4.0 : 3.0;
-                if (n_val >= 64 && S[s].val_stale_rounds >= std::max(6, eff_patience / 2) &&
+                // Trigger 2: OOB keeps dropping substantially while ExtVal stalls/degrades
+                const double stall_oob_ratio = (n_val < 200) ? 0.88 : 0.94;
+                const double stall_t_oob = (n_val < 200) ? 4.5 : 3.5;
+                if (n_val >= 128 && S[s].val_stale_rounds >= std::max(6, eff_patience / 2) &&
                     S[s].stale_rounds < std::max(3, eff_patience / 2) &&
                     oob_at_vb_d > 1e-9 && oob_d < stall_oob_ratio * oob_at_vb_d && t_oob_better >= stall_t_oob) {
-                  stall_now = (pr_val.mean_d <= 0.0);
+                  const bool strong_stall_div = (oob_d < 0.88 * oob_at_vb_d && t_oob_better >= 5.0 && pr_val.mean_d <= 0.0);
+                  const bool val_degrading = (std::isfinite(t_val_worse) && pr_val.mean_d < 0.0 && t_val_worse >= 1.5);
+                  stall_now = (strong_stall_div || val_degrading);
                 }
               }
             }
             // Trigger 3: Cumulative transfer-gap since round 0 (outlier-invariant & immune to val_best tick resets)
             const double tr_oob_ratio = (n_val < 128) ? 0.80 : 0.85;
             const double tr_z_thr = (n_val < 128) ? 3.8 : ((n_val < 200) ? 3.4 : 3.0);
-            if (n_val >= 48 && S[s].val_stale_rounds >= std::max(3, eff_patience / 4) &&
+            if (oob_not_pessimistic && n_val >= 48 && S[s].val_stale_rounds >= std::max(3, eff_patience / 4) &&
                 S[s].init_oob_loss > 1e-12 && std::isfinite(oob_loss) &&
                 oob_loss < tr_oob_ratio * S[s].init_oob_loss) {
               Eigen::MatrixXd base_ev = compact_eta_ev(*bases[s]);
@@ -1951,8 +1956,8 @@ private:
             S[s].diverge_hits = diverge_now ? (S[s].diverge_hits + 1) : 0;
             S[s].stall_hits = stall_now ? (S[s].stall_hits + 1) : 0;
             S[s].transfer_hits = transfer_now ? (S[s].transfer_hits + 1) : 0;
-            bool diverge_shift = (S[s].diverge_hits >= 2);
-            bool stall_shift = (S[s].stall_hits >= 2);
+            bool diverge_shift = (S[s].diverge_hits >= 3);
+            bool stall_shift = (S[s].stall_hits >= 3);
             bool transfer_shift = (S[s].transfer_hits >= 2);
 
             if (diverge_shift || stall_shift || transfer_shift) {
