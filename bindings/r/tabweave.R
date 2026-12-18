@@ -680,6 +680,45 @@ tabweave_default_threads <- function() {
   stop("TabWeave model handle is NULL and no serialized raw_blob is available (train with serializable = TRUE or use tabweave_pack()).")
 }
 
+.tabweave_extra_opt_names <- c(
+  "manifold_max_support",
+  "smooth_nystrom_mult", "smooth_force_kernel", "smooth_lambda_mult", "smooth_max_pairs",
+  "slope_lr", "lambda_slope", "min_child_hess", "tree_patience", "allow_dual_stream",
+  "nn_n_layers", "nn_max_epochs", "nn_patience", "nn_batch_size", "nn_ple_bins",
+  "nn_periodic_k_freq", "nn_label_smoothing", "nn_adam_beta2", "nn_allow_cycle2", "nn_use_qnorm",
+  "glt_mode", "glt_n_landmarks", "glt_r_eval", "glt_top_k", "glt_tangent_dim",
+  "glt_emb_dim", "glt_hidden_dim", "glt_max_steps", "glt_metric_lr", "glt_weight_decay",
+  "glt_lambda_0", "glt_bw_mult", "glt_max_cliffs", "glt_n_heads",
+  "glt_use_manifold_index", "glt_manifold_max_support",
+  "refine_n_rounds", "refine_lr_mult",
+  "blend_t_mult", "blend_pen_mult", "blend_prior_mode", "blend_gate_max", "blend_w_max",
+  "cal_mode"
+)
+
+.glt_extra_opt_names <- c("r_eval", "manifold_max_support", "use_manifold_index")
+
+.tabweave_merge_extra_opts <- function(extra_opts = NULL, dots = list()) {
+  out <- list()
+  if (!is.null(extra_opts)) {
+    if (!is.list(extra_opts)) stop("extra_opts must be a named list.")
+    if (length(extra_opts) > 0L) {
+      nms <- names(extra_opts)
+      if (is.null(nms) || any(!nzchar(nms))) stop("extra_opts must have non-empty names.")
+      for (k in nms) {
+        if (!is.null(extra_opts[[k]])) out[[k]] <- extra_opts[[k]]
+      }
+    }
+  }
+  if (length(dots) > 0L) {
+    dnms <- names(dots)
+    if (is.null(dnms) || any(!nzchar(dnms))) stop("All extra named options must have non-empty names.")
+    for (k in dnms) {
+      if (!is.null(dots[[k]])) out[[k]] <- dots[[k]]
+    }
+  }
+  if (length(out) == 0L) NULL else out
+}
+
 tabweave_train <- function(X_train, y_train, X_val = NULL,
                            task = c("regression", "binary", "classification", "multiclass"),
                            stage = 5L, num_classes = 1L,
@@ -698,7 +737,8 @@ tabweave_train <- function(X_train, y_train, X_val = NULL,
                            preset = "balanced", k_folds = -1L,
                            time_limit_sec = 0.0, surrogate_mode = FALSE,
                            cat_cols = NULL, weights = NULL, serializable = TRUE,
-                           y_val = NULL, active_folds = -1L) {
+                           y_val = NULL, active_folds = -1L,
+                           extra_opts = NULL, ...) {
   load_tabweave()
   task_id <- .tabweave_task_id(task)
   use_ts <- .tabweave_resolve_use_ts(metric, task_id, use_ts_refinement = use_ts_refinement)
@@ -785,12 +825,14 @@ tabweave_train <- function(X_train, y_train, X_val = NULL,
     }
   }
 
+  merged_extra_opts <- .tabweave_merge_extra_opts(extra_opts, list(...))
   cat_arg <- if (length(cat_cols_0) > 0L) as.integer(cat_cols_0) else NULL
   raw <- .tw_call("r_tabweave_train",
                   X_tr, tgt$y_num, X_va,
                   as.integer(task_id), as.integer(stage), as.integer(nc_use),
                   as.integer(n_threads), as.integer(seed), params_vec,
-                  as.integer(verbose_int), as.integer(use_ts), w_vec, cat_arg, y_va_num)
+                  as.integer(verbose_int), as.integer(use_ts), w_vec, cat_arg, y_va_num,
+                  merged_extra_opts)
 
   imp <- as.numeric(raw$importances)
   if (!is.null(fnames) && length(fnames) == length(imp)) {
@@ -1089,6 +1131,10 @@ register_tabweave_evaluator <- function(name = "tabweave", stage = 5L,
         }
       }
       ser_flag <- if (!is.null(extra$serializable)) isTRUE(extra$serializable) else TRUE
+      tw_extra_opts <- if (is.list(extra$extra_opts)) extra$extra_opts else list()
+      for (k in .tabweave_extra_opt_names) {
+        if (!is.null(extra[[k]])) tw_extra_opts[[k]] <- extra[[k]]
+      }
       fit <- tabweave_train(
         X_train = x_train,
         y_train = y_train,
@@ -1132,7 +1178,8 @@ register_tabweave_evaluator <- function(name = "tabweave", stage = 5L,
         weights = w_val,
         serializable = ser_flag,
         y_val = extra$y_val,
-        active_folds = .tabweave_opt_num(extra$active_folds, -1.0)
+        active_folds = .tabweave_opt_num(extra$active_folds, -1.0),
+        extra_opts = if (length(tw_extra_opts) > 0L) tw_extra_opts else NULL
       )
       if (isFALSE(extra$compute_importances)) {
         fit$importances <- NULL
@@ -1211,23 +1258,39 @@ register_tabweave_evaluator <- function(name = "tabweave", stage = 5L,
     evoFE::make_tunable(
       base_model_name = name,
       param_ranges = list(
-        tree_lr            = list(type = "numeric", lower = 0.015, upper = 0.12, log = TRUE),
-        max_depth          = list(type = "integer", lower = 3L, upper = 9L),
-        max_leaves         = list(type = "integer", lower = 12L, upper = 128L),
-        lambda_level       = list(type = "numeric", lower = 0.1, upper = 8.0, log = TRUE),
-        lambda_l1          = list(type = "numeric", lower = 0.0, upper = 1.5),
-        min_split_t2       = list(type = "numeric", lower = 0.05, upper = 2.5, log = TRUE),
-        subsample          = list(type = "numeric", lower = 0.60, upper = 1.0),
-        colsample_bynode   = list(type = "numeric", lower = 0.50, upper = 1.0),
-        enable_regime_gain = list(type = "discrete", values = c(0L, 1L)),
-        regime_alpha       = list(type = "numeric", lower = 0.0, upper = 1.0),
-        nystrom_bw_mult    = list(type = "numeric", lower = 0.5, upper = 2.0, log = TRUE),
-        direct_hidden_dim  = list(type = "discrete", values = c(128L, 192L, 256L, 384L, 512L)),
-        k_pathways         = list(type = "discrete", values = c(8L, 16L, 24L, 32L)),
-        trunk_lr           = list(type = "numeric", lower = 1e-3, upper = 2.0e-2, log = TRUE),
-        nn_wd_mult         = list(type = "numeric", lower = 0.08, upper = 3.0, log = TRUE),
-        nn_dropout_mult    = list(type = "numeric", lower = 0.0, upper = 1.4),
-        obv_depth          = list(type = "integer", lower = 4L, upper = 7L)
+        nystrom_bw_mult     = list(type = "numeric", lower = 0.5, upper = 2.0, log = TRUE),
+        smooth_nystrom_mult = list(type = "discrete", values = c(0.0, 0.5, 1.0, 1.5)),
+        smooth_lambda_mult  = list(type = "numeric", lower = 0.25, upper = 4.0, log = TRUE),
+        tree_lr             = list(type = "numeric", lower = 0.015, upper = 0.12, log = TRUE),
+        max_depth           = list(type = "integer", lower = 3L, upper = 9L),
+        max_leaves          = list(type = "integer", lower = 12L, upper = 128L),
+        lambda_level        = list(type = "numeric", lower = 0.1, upper = 8.0, log = TRUE),
+        lambda_l1           = list(type = "numeric", lower = 0.0, upper = 1.5),
+        min_split_t2        = list(type = "numeric", lower = 0.05, upper = 2.5, log = TRUE),
+        min_child_hess      = list(type = "numeric", lower = 0.5, upper = 16.0, log = TRUE),
+        subsample           = list(type = "numeric", lower = 0.60, upper = 1.0),
+        colsample_bynode    = list(type = "numeric", lower = 0.50, upper = 1.0),
+        enable_regime_gain  = list(type = "discrete", values = c(0L, 1L)),
+        regime_alpha        = list(type = "numeric", lower = 0.0, upper = 1.0),
+        obv_depth           = list(type = "integer", lower = 4L, upper = 7L),
+        direct_hidden_dim   = list(type = "discrete", values = c(128L, 192L, 256L, 384L, 512L)),
+        k_pathways          = list(type = "discrete", values = c(8L, 16L, 24L, 32L)),
+        nn_n_layers         = list(type = "discrete", values = c(2L, 3L)),
+        nn_ple_bins         = list(type = "discrete", values = c(8L, 12L, 16L, 24L)),
+        nn_label_smoothing  = list(type = "discrete", values = c(0.0, 0.02, 0.05)),
+        trunk_lr            = list(type = "numeric", lower = 1e-3, upper = 2.0e-2, log = TRUE),
+        nn_wd_mult          = list(type = "numeric", lower = 0.08, upper = 3.0, log = TRUE),
+        nn_dropout_mult     = list(type = "numeric", lower = 0.0, upper = 1.4),
+        glt_r_eval          = list(type = "discrete", values = c(1024L, 2048L, 4096L, 8192L, 16384L)),
+        glt_top_k           = list(type = "discrete", values = c(16L, 32L, 64L, 96L, 128L)),
+        glt_bw_mult         = list(type = "numeric", lower = 0.5, upper = 2.0, log = TRUE),
+        glt_lambda_0        = list(type = "numeric", lower = 0.1, upper = 8.0, log = TRUE),
+        glt_tangent_dim     = list(type = "discrete", values = c(0L, 4L, 8L, 12L)),
+        refine_lr_mult      = list(type = "numeric", lower = 0.4, upper = 2.5, log = TRUE),
+        blend_t_mult        = list(type = "numeric", lower = 0.25, upper = 1.5, log = TRUE),
+        blend_pen_mult      = list(type = "numeric", lower = 0.15, upper = 4.0, log = TRUE),
+        blend_prior_mode    = list(type = "discrete", values = c(0L, 1L)),
+        blend_gate_max      = list(type = "discrete", values = c(0.0, 0.25, 0.45, 0.75))
       ),
       tuner_name = paste0(name, "_tabarena")
     )
@@ -1282,7 +1345,8 @@ glt_train <- function(X_train, y_train, X_val = NULL,
                       preset = "balanced", k_folds = -1L,
                       time_limit_sec = 0.0, surrogate_mode = FALSE,
                       cat_cols = NULL, weights = NULL, serializable = TRUE,
-                      y_val = NULL, active_folds = -1L) {
+                      y_val = NULL, active_folds = -1L,
+                      extra_opts = NULL, ...) {
   load_tabweave()
   task_id <- .tabweave_task_id(task)
   use_ts <- .tabweave_resolve_use_ts(metric, task_id, use_ts_refinement = use_ts_refinement)
@@ -1344,12 +1408,14 @@ glt_train <- function(X_train, y_train, X_val = NULL,
     if (!is.null(y_va_try) && length(y_va_try) == nrow(X_va) && all(is.finite(y_va_try))) y_va_num <- y_va_try
   }
 
+  merged_extra_opts <- .tabweave_merge_extra_opts(extra_opts, list(...))
   cat_arg <- if (length(cat_cols_0) > 0L) as.integer(cat_cols_0) else NULL
   raw <- .tw_call("r_glt_train",
                   X_tr, tgt$y_num, X_va,
                   as.integer(task_id), as.integer(nc_use),
                   as.integer(n_threads), as.integer(seed), params_vec,
-                  as.integer(verbose_int), as.integer(use_ts), w_vec, cat_arg, y_va_num)
+                  as.integer(verbose_int), as.integer(use_ts), w_vec, cat_arg, y_va_num,
+                  merged_extra_opts)
 
   imp <- as.numeric(raw$importances)
   if (!is.null(fnames) && length(fnames) == length(imp)) names(imp) <- fnames
@@ -1559,6 +1625,10 @@ register_glt_evaluator <- function(name = "glt", preset = "balanced",
         if (!is.null(extra[[wk]])) { w_val <- extra[[wk]]; break }
       }
       ser_flag <- if (!is.null(extra$serializable)) isTRUE(extra$serializable) else TRUE
+      glt_extra_opts <- if (is.list(extra$extra_opts)) extra$extra_opts else list()
+      for (k in .glt_extra_opt_names) {
+        if (!is.null(extra[[k]])) glt_extra_opts[[k]] <- extra[[k]]
+      }
       fit <- glt_train(
         X_train = x_train, y_train = y_train, X_val = x_val, task = task,
         num_classes = if (!is.null(num_class)) as.integer(num_class) else 1L,
@@ -1581,7 +1651,8 @@ register_glt_evaluator <- function(name = "glt", preset = "balanced",
         time_limit_sec = .tabweave_opt_num(extra$time_limit_sec, 0.0),
         surrogate_mode = isTRUE(extra$surrogate_mode),
         cat_cols = extra$cat_cols, weights = w_val, serializable = ser_flag, y_val = extra$y_val,
-        active_folds = .tabweave_opt_num(extra$active_folds, -1.0)
+        active_folds = .tabweave_opt_num(extra$active_folds, -1.0),
+        extra_opts = if (length(glt_extra_opts) > 0L) glt_extra_opts else NULL
       )
       if (isFALSE(extra$compute_importances)) fit$importances <- NULL
       fit
@@ -1643,16 +1714,18 @@ register_glt_evaluator <- function(name = "glt", preset = "balanced",
     evoFE::make_tunable(
       base_model_name = name,
       param_ranges = list(
-        top_k        = list(type = "integer", lower = 24L, upper = 128L),
-        tangent_dim  = list(type = "integer", lower = 0L, upper = 8L),
-        emb_dim      = list(type = "integer", lower = 4L, upper = 24L),
-        hidden_dim   = list(type = "integer", lower = 16L, upper = 64L),
-        metric_lr    = list(type = "numeric", lower = 8e-3, upper = 8e-2, log = TRUE),
-        weight_decay = list(type = "numeric", lower = 1e-5, upper = 1e-2, log = TRUE),
-        lambda_0     = list(type = "numeric", lower = 0.05, upper = 2.0, log = TRUE),
-        bw_mult      = list(type = "numeric", lower = 0.5, upper = 2.0, log = TRUE),
-        max_cliffs   = list(type = "integer", lower = 4L, upper = 32L),
-        n_heads      = list(type = "integer", lower = 1L, upper = 3L)
+        top_k                = list(type = "integer", lower = 24L, upper = 128L),
+        tangent_dim          = list(type = "integer", lower = 0L, upper = 8L),
+        emb_dim              = list(type = "integer", lower = 4L, upper = 24L),
+        hidden_dim           = list(type = "integer", lower = 16L, upper = 64L),
+        metric_lr            = list(type = "numeric", lower = 8e-3, upper = 8e-2, log = TRUE),
+        weight_decay         = list(type = "numeric", lower = 1e-5, upper = 1e-2, log = TRUE),
+        lambda_0             = list(type = "numeric", lower = 0.05, upper = 2.0, log = TRUE),
+        bw_mult              = list(type = "numeric", lower = 0.5, upper = 2.0, log = TRUE),
+        max_cliffs           = list(type = "integer", lower = 4L, upper = 32L),
+        n_heads              = list(type = "integer", lower = 1L, upper = 3L),
+        r_eval               = list(type = "discrete", values = c(1024L, 2048L, 4096L, 8192L, 16384L)),
+        manifold_max_support = list(type = "discrete", values = c(4096L, 8192L, 16384L, 32768L))
       ),
       tuner_name = paste0(name, "_tabarena")
     )

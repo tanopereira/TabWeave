@@ -3780,6 +3780,125 @@ void run_test20_manifold_genie_mst() {
                    gs_no_exp.cols[0].is_hi_card_int && !gs_no_exp.cols[1].is_hi_card_int && te_diff == 0.0,
                "Test20g hi-card int guard, ExtVal unseen-key TE filter, skew_warp <= max_bins, 1T==8T");
   }
+
+  // Test 20h: Multi-stage hyperparameter knobs, C ABI key-value setters, default invariance & 1T==4T determinism
+  {
+    std::mt19937 rng(20801);
+    std::normal_distribution<double> nd(0.0, 1.0);
+    const int N_tr = 300, N_te = 80, D = 6;
+    Eigen::MatrixXd X_tr(N_tr, D), X_te(N_te, D);
+    std::vector<double> y_tr(N_tr), yb_tr(N_tr), y_te(N_te);
+    for (int i = 0; i < N_tr; ++i) {
+      for (int j = 0; j < D; ++j) X_tr(i, j) = nd(rng);
+      double f = 1.6 * std::sin(1.2 * X_tr(i, 0)) + 0.9 * X_tr(i, 1) * X_tr(i, 2) + 0.5 * X_tr(i, 3);
+      y_tr[i] = f + 0.15 * nd(rng);
+      yb_tr[i] = (f > 0.0) ? 1.0 : 0.0;
+    }
+    for (int i = 0; i < N_te; ++i) {
+      for (int j = 0; j < D; ++j) X_te(i, j) = nd(rng);
+      y_te[i] = 1.6 * std::sin(1.2 * X_te(i, 0)) + 0.9 * X_te(i, 1) * X_te(i, 2) + 0.5 * X_te(i, 3);
+    }
+
+    // 1. Default C++ ModelConfig vs C ABI default parity (bitwise identical)
+    tabweave::ModelConfig def_cfg;
+    def_cfg.task = tabweave::TaskType::Regression;
+    def_cfg.stage = tabweave::AblationStage::Stage5_FullBlend;
+    def_cfg.n_threads = 2;
+    def_cfg.seed = 20802;
+    tabweave::TabWeaveModel m_def;
+    m_def.fit(X_tr.data(), y_tr.data(), N_tr, D, def_cfg);
+    Eigen::MatrixXd p_cpp_def = m_def.predict(X_te.data(), N_te, D);
+
+    tabweave_handle h_def = tabweave_create(0, 5, 1, 2, 20802);
+    check_cond(h_def != nullptr, "Test20h C ABI create");
+    check_cond(tabweave_set_int_option(nullptr, "blend_prior_mode", 1) == -1, "Test20h null handle int rc=-1");
+    check_cond(tabweave_set_double_option(h_def, nullptr, 1.0) == -1, "Test20h null key double rc=-1");
+    check_cond(tabweave_set_double_option(h_def, "blend_t_mult", std::numeric_limits<double>::quiet_NaN()) == -1,
+               "Test20h NaN double rc=-1");
+    check_cond(tabweave_set_int_option(h_def, "unknown_foo", 1) == -2, "Test20h unknown TW int key rc=-2");
+    check_cond(tabweave_set_double_option(h_def, "unknown_foo", 1.0) == -2, "Test20h unknown TW double key rc=-2");
+    check_cond(tabweave_fit(h_def, X_tr.data(), y_tr.data(), N_tr, D) == 0, "Test20h C ABI default fit");
+    Eigen::VectorXd p_capi_def(N_te);
+    check_cond(tabweave_predict(h_def, X_te.data(), N_te, D, p_capi_def.data()) == 0, "Test20h C ABI default predict");
+    double def_diff = (p_cpp_def.col(0) - p_capi_def).cwiseAbs().maxCoeff();
+    tabweave_destroy(h_def);
+
+    // 2. Non-default multi-stage knobs via C ABI + 1T==4T determinism
+    auto run_tuned_capi = [&](int n_threads, Eigen::VectorXd& out_preds, double& out_temp) {
+      tabweave_handle h = tabweave_create(1, 5, 1, n_threads, 20803);
+      check_cond(h != nullptr, "Test20h C ABI tuned create");
+      check_cond(tabweave_set_double_option(h, "blend_t_mult", 0.0) == 0, "set blend_t_mult");
+      check_cond(tabweave_set_double_option(h, "blend_pen_mult", 0.1) == 0, "set blend_pen_mult");
+      check_cond(tabweave_set_int_option(h, "blend_prior_mode", 1) == 0, "set blend_prior_mode");
+      check_cond(tabweave_set_int_option(h, "glt_r_eval", 128) == 0, "set glt_r_eval");
+      check_cond(tabweave_set_int_option(h, "glt_top_k", 16) == 0, "set glt_top_k");
+      check_cond(tabweave_set_double_option(h, "smooth_nystrom_mult", 0.0) == 0, "set smooth_nystrom_mult");
+      check_cond(tabweave_set_int_option(h, "nn_n_layers", 2) == 0, "set nn_n_layers");
+      check_cond(tabweave_set_int_option(h, "cal_mode", 0) == 0, "set cal_mode");
+      check_cond(tabweave_fit(h, X_tr.data(), yb_tr.data(), N_tr, D) == 0, "Test20h tuned fit");
+      out_preds.resize(N_te);
+      check_cond(tabweave_predict(h, X_te.data(), N_te, D, out_preds.data()) == 0, "Test20h tuned predict");
+      out_temp = tabweave_temp_scale(h);
+      tabweave_destroy(h);
+    };
+    Eigen::VectorXd p_t1, p_t4;
+    double temp1 = 0.0, temp4 = 0.0;
+    run_tuned_capi(1, p_t1, temp1);
+    run_tuned_capi(4, p_t4, temp4);
+    double tuned_d1v4 = (p_t1 - p_t4).cwiseAbs().maxCoeff();
+
+    // Direct C++ check on SmoothBase + Calibration behavior
+    tabweave::ModelConfig tuned_cfg;
+    tuned_cfg.task = tabweave::TaskType::Binary;
+    tuned_cfg.stage = tabweave::AblationStage::Stage5_FullBlend;
+    tuned_cfg.n_threads = 2;
+    tuned_cfg.seed = 20803;
+    tuned_cfg.smooth_nystrom_mult = 0.0;
+    tuned_cfg.nn_n_layers = 2;
+    tuned_cfg.glt_r_eval = 128;
+    tuned_cfg.glt_top_k = 16;
+    tuned_cfg.blend_t_mult = 0.0;
+    tuned_cfg.blend_pen_mult = 0.1;
+    tuned_cfg.blend_prior_mode = 1;
+    tuned_cfg.cal_mode = 0;
+    tabweave::TabWeaveModel m_tuned;
+    m_tuned.fit(X_tr.data(), yb_tr.data(), N_tr, D, tuned_cfg);
+    Eigen::MatrixXd p_tuned_cpp = m_tuned.predict(X_te.data(), N_te, D);
+    double capi_vs_cpp_tuned = (p_tuned_cpp.col(0) - p_t1).cwiseAbs().maxCoeff();
+
+    // 3. Standalone GLT C ABI setters + r_eval decoupled from n_landmarks
+    glt_handle gh = glt_create(0, 1, 2, 20804);
+    check_cond(gh != nullptr, "Test20h glt_create");
+    check_cond(glt_set_int_option(gh, "unknown_glt", 1) == -2, "Test20h unknown GLT int key rc=-2");
+    check_cond(glt_set_double_option(gh, "unknown_glt", 1.0) == -2, "Test20h unknown GLT double key rc=-2");
+    check_cond(glt_set_double_option(gh, "metric_lr", std::numeric_limits<double>::infinity()) == -1,
+               "Test20h Inf double rc=-1");
+    check_cond(glt_set_int_option(gh, "r_eval", 160) == 0, "set glt r_eval");
+    check_cond(glt_set_int_option(gh, "manifold_max_support", 256) == 0, "set glt manifold_max_support");
+    check_cond(glt_fit(gh, X_tr.data(), y_tr.data(), N_tr, D) == 0, "Test20h glt_fit");
+    Eigen::VectorXd glt_p(N_te);
+    check_cond(glt_predict(gh, X_te.data(), N_te, D, glt_p.data()) == 0, "Test20h glt_predict");
+    glt_destroy(gh);
+
+    tabweave::GLTConfig gc;
+    gc.task = tabweave::TaskType::Regression;
+    gc.n_threads = 2;
+    gc.seed = 20805;
+    gc.n_landmarks = 64;
+    gc.r_eval = 160;
+    tabweave::GeodesicTransport glt_dec;
+    glt_dec.fit(X_tr.data(), y_tr.data(), N_tr, D, gc);
+    int obs_r_eval = glt_dec.heads.empty() ? -1 : static_cast<int>(glt_dec.heads[0].Psi_lm.rows());
+
+    std::printf("  Test20h (Knobs/CABI) -> def_diff=%.1e | tuned_1v4=%.1e | capi_cpp=%.1e | nystrom_cols=%d | cal_T=%.3f beta=%d | obs_R_eval=%d\n",
+                def_diff, tuned_d1v4, capi_vs_cpp_tuned, m_tuned.anchor.n_kernel_cols,
+                temp1, m_tuned.use_beta_cal ? 1 : 0, obs_r_eval);
+    check_cond(def_diff == 0.0 && tuned_d1v4 == 0.0 && capi_vs_cpp_tuned == 0.0 &&
+                   m_tuned.anchor.n_kernel_cols == 0 && std::abs(temp1 - 1.0) < 1e-12 &&
+                   !m_tuned.use_beta_cal && obs_r_eval == 160 &&
+                   p_t4.allFinite() && glt_p.allFinite(),
+               "Test20h default invariance, key-value C ABI, knob effects, R_eval decoupling & 1T==4T");
+  }
 }
 
 void run_test21_realtabm_phase1() {
@@ -4031,6 +4150,180 @@ void run_test21_realtabm_phase1() {
   }
 }
 
+void run_test22_manifold_margin_and_rival() {
+  std::printf("\n[Test 22] Per-Row Manifold Margin, Top Rival & TWV1 v11 Round-Trip\n");
+
+  // 22a: Direct ConsensusGenieManifold LOO margin & fold-masked QueryTopology check
+  {
+    std::mt19937 rng(22001);
+    std::normal_distribution<float> nd(0.0f, 0.25f);
+    std::normal_distribution<float> nb_noise(0.0f, 0.30f);
+    std::normal_distribution<float> nq_noise(0.0f, 0.15f);
+    std::uniform_real_distribution<float> ut(0.35f, 0.65f);
+
+    // 8 cube-corner clusters (40 pts each = 320 core) + 8 adjacent corner saddle edges (4 pts each = 32 bridge)
+    // Total N = 352 => k_coarse = clamp(352 / 40, 4, 16) = 8 matching the 8 macro corners.
+    float corners[8][4];
+    for (int c = 0; c < 8; ++c) {
+      corners[c][0] = (c & 1) ? 2.5f : -2.5f;
+      corners[c][1] = (c & 2) ? 2.5f : -2.5f;
+      corners[c][2] = (c & 4) ? 2.5f : -2.5f;
+      corners[c][3] = 0.0f;
+    }
+    const int edge_pairs[8][2] = {{0, 1}, {2, 3}, {4, 5}, {6, 7}, {0, 2}, {1, 3}, {4, 6}, {5, 7}};
+
+    const int n_core = 8 * 40, n_bridge = 8 * 4;
+    const int N = n_core + n_bridge, D = 4;
+    Eigen::MatrixXf X(N, D);
+    for (int c = 0; c < 8; ++c) {
+      for (int p = 0; p < 40; ++p) {
+        const int row = c * 40 + p;
+        for (int d = 0; d < D; ++d) X(row, d) = corners[c][d] + nd(rng);
+      }
+    }
+    for (int e = 0; e < 8; ++e) {
+      const int ca = edge_pairs[e][0], cb = edge_pairs[e][1];
+      for (int p = 0; p < 4; ++p) {
+        const int row = n_core + e * 4 + p;
+        const float t = ut(rng);
+        for (int d = 0; d < D; ++d) {
+          X(row, d) = t * corners[ca][d] + (1.0f - t) * corners[cb][d] + nb_noise(rng);
+        }
+      }
+    }
+
+    std::vector<int> folds(N);
+    for (int i = 0; i < N; ++i) folds[i] = i % 5;
+
+    tabweave::manifold::ConsensusGenieManifold mf1, mf4;
+    {
+      tabweave::math::OmpThreadsGuard g1(1);
+      mf1.build(X, 14, 22001ULL, &folds, 5, 0.45f, 0, nullptr, nullptr, nullptr, false);
+    }
+    {
+      tabweave::math::OmpThreadsGuard g4(4);
+      mf4.build(X, 14, 22001ULL, &folds, 5, 0.45f, 0, nullptr, nullptr, nullptr, false);
+    }
+
+    check_cond(mf1.active && mf1.has_margin_stats() &&
+                   static_cast<int>(mf1.train_margin.size()) == N &&
+                   static_cast<int>(mf1.train_rival_fine.size()) == N,
+               "Test22a ConsensusGenieManifold builds populated train_margin and train_rival_fine");
+    check_cond(mf1.train_margin == mf4.train_margin && mf1.train_rival_fine == mf4.train_rival_fine,
+               "Test22a train_margin and train_rival_fine are bitwise identical 1T vs 4T");
+
+    bool all_valid = true;
+    double core_sum = 0.0, bridge_sum = 0.0;
+    for (int i = 0; i < n_core; ++i) {
+      float m = mf1.train_margin[i];
+      if (!std::isfinite(m) || m < -1.0001f || m > 1.0001f) all_valid = false;
+      core_sum += static_cast<double>(m);
+    }
+    for (int i = n_core; i < N; ++i) {
+      float m = mf1.train_margin[i];
+      if (!std::isfinite(m) || m < -1.0001f || m > 1.0001f) all_valid = false;
+      bridge_sum += static_cast<double>(m);
+    }
+    double core_m = core_sum / static_cast<double>(n_core);
+    double bridge_m = bridge_sum / static_cast<double>(n_bridge);
+
+    // Query corner center points (16) vs edge midpoint queries (16)
+    const int n_q_cen = 16, n_q_mid = 16;
+    Eigen::MatrixXf X_q(n_q_cen + n_q_mid, D);
+    for (int c = 0; c < 8; ++c) {
+      for (int p = 0; p < 2; ++p) {
+        const int row = c * 2 + p;
+        for (int d = 0; d < D; ++d) X_q(row, d) = corners[c][d] + nq_noise(rng);
+      }
+    }
+    for (int e = 0; e < 8; ++e) {
+      const int ca = edge_pairs[e][0], cb = edge_pairs[e][1];
+      for (int p = 0; p < 2; ++p) {
+        const int row = n_q_cen + e * 2 + p;
+        for (int d = 0; d < D; ++d) {
+          X_q(row, d) = 0.5f * (corners[ca][d] + corners[cb][d]) + nq_noise(rng);
+        }
+      }
+    }
+    std::vector<tabweave::manifold::ConsensusGenieManifold::QueryTopology> qt;
+    mf1.query_topology_batch(X_q, 10, qt);
+
+    double q_cen_m = 0.0, q_mid_m = 0.0;
+    bool all_rival_diff = true;
+    for (int i = 0; i < n_q_cen; ++i) {
+      q_cen_m += static_cast<double>(qt[i].margin);
+      if (qt[i].reg_rival_fine == qt[i].reg_fine) all_rival_diff = false;
+    }
+    for (int i = n_q_cen; i < n_q_cen + n_q_mid; ++i) {
+      q_mid_m += static_cast<double>(qt[i].margin);
+      if (qt[i].reg_rival_fine == qt[i].reg_fine) all_rival_diff = false;
+    }
+    q_cen_m /= n_q_cen;
+    q_mid_m /= n_q_mid;
+
+    std::printf("  Test22a -> train margin core=%.3f vs bridge=%.3f | query margin center=%.3f vs mid=%.3f | rival!=fine=%d\n",
+                core_m, bridge_m, q_cen_m, q_mid_m, all_rival_diff ? 1 : 0);
+    check_cond(all_valid && core_m > bridge_m + 0.15 && q_cen_m > q_mid_m + 0.10 && all_rival_diff,
+               "Test22a LOO margin & QueryTopology separate core from bridge and yield distinct reg_rival_fine");
+  }
+
+  // 22b: Full TabWeaveModel Stage-5 1T==4T determinism & TWV1 v11 serialize/deserialize round-trip
+  {
+    std::mt19937 rng(22002);
+    std::normal_distribution<double> nd(0.0, 1.0);
+    const int N_tr = 480, N_te = 120, D = 8;
+    auto gen_reg = [&](int N, std::vector<double>& X, std::vector<double>& y) {
+      X.resize(static_cast<size_t>(N) * D);
+      y.resize(N);
+      for (int i = 0; i < N; ++i) {
+        int pocket = i % 3;
+        double base = (pocket == 0) ? -2.2 : ((pocket == 1) ? 0.0 : 2.2);
+        X[0 * N + i] = base + 0.45 * nd(rng);
+        X[1 * N + i] = ((pocket == 1) ? 2.0 : -1.0) + 0.45 * nd(rng);
+        for (int j = 2; j < D; ++j) X[static_cast<size_t>(j) * N + i] = nd(rng);
+        y[i] = 2.0 * std::sin(X[0 * N + i]) + 1.2 * X[1 * N + i] + 0.5 * X[0 * N + i] * X[2 * N + i] + 0.15 * nd(rng);
+      }
+    };
+    std::vector<double> X_tr, y_tr, X_te, y_te;
+    gen_reg(N_tr, X_tr, y_tr);
+    gen_reg(N_te, X_te, y_te);
+
+    tabweave::ModelConfig mc;
+    mc.task = tabweave::TaskType::Regression;
+    mc.preset = 1; // fast preset keeps runtime brisk while exercising full Stage-5 manifold + SE
+    mc.n_threads = 1;
+    mc.seed = 22002;
+    tabweave::TabWeaveModel m1;
+    m1.fit(X_tr.data(), y_tr.data(), N_tr, D, mc);
+    Eigen::MatrixXd p1, se_p1;
+    Eigen::VectorXd se1;
+    m1.predict_with_se(X_te.data(), N_te, D, p1, se1);
+
+    mc.n_threads = 4;
+    tabweave::TabWeaveModel m4;
+    m4.fit(X_tr.data(), y_tr.data(), N_tr, D, mc);
+    Eigen::MatrixXd p4;
+    Eigen::VectorXd se4;
+    m4.predict_with_se(X_te.data(), N_te, D, p4, se4);
+
+    std::vector<uint8_t> blob = m4.serialize();
+    tabweave::TabWeaveModel mdes = tabweave::TabWeaveModel::deserialize(blob.data(), blob.size());
+    Eigen::MatrixXd pdes;
+    Eigen::VectorXd sedes;
+    mdes.predict_with_se(X_te.data(), N_te, D, pdes, sedes);
+
+    double d_pred_thr = (p1 - p4).cwiseAbs().maxCoeff();
+    double d_se_thr = (se1 - se4).cwiseAbs().maxCoeff();
+    double d_pred_ser = (p4 - pdes).cwiseAbs().maxCoeff();
+    double d_se_ser = (se4 - sedes).cwiseAbs().maxCoeff();
+    std::printf("  Test22b -> |pred 1T-4T|=%.1e, |SE 1T-4T|=%.1e, |pred ser|=%.1e, |SE ser|=%.1e (mf_act=%d, mf_marg=%d)\n",
+                d_pred_thr, d_se_thr, d_pred_ser, d_se_ser,
+                m4.manifold_index.active ? 1 : 0, m4.refine_uses_manifold_margin ? 1 : 0);
+    check_cond(d_pred_thr == 0.0 && d_se_thr == 0.0 && d_pred_ser == 0.0 && d_se_ser == 0.0,
+               "Test22b Stage-5 TabWeaveModel + manifold_margin is bitwise identical 1T==4T and across TWV1 v11 serialize/deserialize");
+  }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -4075,6 +4368,7 @@ int main(int argc, char** argv) {
   if (should_run(19, "multifidelity_and_master_weaver_v3")) run_test19_multifidelity_and_master_weaver_v3();
   if (should_run(20, "manifold_genie_mst")) run_test20_manifold_genie_mst();
   if (should_run(21, "realtabm_phase1")) run_test21_realtabm_phase1();
+  if (should_run(22, "manifold_margin_and_rival")) run_test22_manifold_margin_and_rival();
   std::printf("=== ALL TESTS PASSED ===\n");
   return 0;
 }

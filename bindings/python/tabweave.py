@@ -167,6 +167,12 @@ class _TabWeaveLib:
         self.lib.tabweave_set_active_folds.argtypes = [ctypes.c_void_p, ctypes.c_int]
         self.lib.tabweave_set_active_folds.restype = ctypes.c_int
 
+        self.lib.tabweave_set_int_option.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        self.lib.tabweave_set_int_option.restype = ctypes.c_int
+
+        self.lib.tabweave_set_double_option.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_double]
+        self.lib.tabweave_set_double_option.restype = ctypes.c_int
+
         self.lib.tabweave_set_metric.argtypes = [ctypes.c_void_p, ctypes.c_int]
         self.lib.tabweave_set_metric.restype = ctypes.c_int
 
@@ -326,6 +332,12 @@ class _TabWeaveLib:
 
         self.lib.glt_set_active_folds.argtypes = [ctypes.c_void_p, ctypes.c_int]
         self.lib.glt_set_active_folds.restype = ctypes.c_int
+
+        self.lib.glt_set_int_option.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        self.lib.glt_set_int_option.restype = ctypes.c_int
+
+        self.lib.glt_set_double_option.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_double]
+        self.lib.glt_set_double_option.restype = ctypes.c_int
 
         self.lib.glt_set_metric.argtypes = [ctypes.c_void_p, ctypes.c_int]
         self.lib.glt_set_metric.restype = ctypes.c_int
@@ -503,6 +515,63 @@ def _compute_oof_mask(oof: Any) -> Any:
     return [math.isfinite(float(v)) for v in oof]
 
 
+_TABWEAVE_EXTRA_INT_OPTS = (
+    "manifold_max_support",
+    "smooth_force_kernel",
+    "smooth_max_pairs",
+    "tree_patience",
+    "allow_dual_stream",
+    "nn_n_layers",
+    "nn_max_epochs",
+    "nn_patience",
+    "nn_batch_size",
+    "nn_ple_bins",
+    "nn_periodic_k_freq",
+    "nn_allow_cycle2",
+    "nn_use_qnorm",
+    "glt_mode",
+    "glt_n_landmarks",
+    "glt_r_eval",
+    "glt_top_k",
+    "glt_tangent_dim",
+    "glt_emb_dim",
+    "glt_hidden_dim",
+    "glt_max_steps",
+    "glt_max_cliffs",
+    "glt_n_heads",
+    "glt_use_manifold_index",
+    "glt_manifold_max_support",
+    "refine_n_rounds",
+    "blend_prior_mode",
+    "cal_mode",
+)
+
+_TABWEAVE_EXTRA_FLOAT_OPTS = (
+    "smooth_nystrom_mult",
+    "smooth_lambda_mult",
+    "slope_lr",
+    "lambda_slope",
+    "min_child_hess",
+    "nn_label_smoothing",
+    "nn_adam_beta2",
+    "glt_metric_lr",
+    "glt_weight_decay",
+    "glt_lambda_0",
+    "glt_bw_mult",
+    "refine_lr_mult",
+    "blend_t_mult",
+    "blend_pen_mult",
+    "blend_gate_max",
+    "blend_w_max",
+)
+
+_GLT_EXTRA_INT_OPTS = (
+    "r_eval",
+    "manifold_max_support",
+    "use_manifold_index",
+)
+
+
 class _BaseTabWeave(_SkBaseEstimator):
     def __init__(
         self,
@@ -541,6 +610,50 @@ class _BaseTabWeave(_SkBaseEstimator):
         surrogate_mode: bool = False,
         categorical_features: Optional[Any] = None,
         active_folds: int = -1,
+        manifold_max_support: int = -1,
+        smooth_nystrom_mult: float = -1.0,
+        smooth_force_kernel: int = -1,
+        smooth_lambda_mult: float = -1.0,
+        smooth_max_pairs: int = -1,
+        slope_lr: float = -1.0,
+        lambda_slope: float = -1.0,
+        min_child_hess: float = -1.0,
+        tree_patience: int = -1,
+        allow_dual_stream: int = -1,
+        nn_n_layers: int = -1,
+        nn_max_epochs: int = -1,
+        nn_patience: int = -1,
+        nn_batch_size: int = -1,
+        nn_ple_bins: int = -1,
+        nn_periodic_k_freq: int = -1,
+        nn_label_smoothing: float = -1.0,
+        nn_adam_beta2: float = -1.0,
+        nn_allow_cycle2: int = -1,
+        nn_use_qnorm: int = -1,
+        glt_mode: int = -1,
+        glt_n_landmarks: int = -1,
+        glt_r_eval: int = -1,
+        glt_top_k: int = -1,
+        glt_tangent_dim: int = -1,
+        glt_emb_dim: int = -1,
+        glt_hidden_dim: int = -1,
+        glt_max_steps: int = -1,
+        glt_metric_lr: float = -1.0,
+        glt_weight_decay: float = -1.0,
+        glt_lambda_0: float = -1.0,
+        glt_bw_mult: float = -1.0,
+        glt_max_cliffs: int = -1,
+        glt_n_heads: int = -1,
+        glt_use_manifold_index: int = -1,
+        glt_manifold_max_support: int = -1,
+        refine_n_rounds: int = -1,
+        refine_lr_mult: float = -1.0,
+        blend_t_mult: float = -1.0,
+        blend_pen_mult: float = -1.0,
+        blend_prior_mode: int = -1,
+        blend_gate_max: float = -1.0,
+        blend_w_max: float = -1.0,
+        cal_mode: int = -1,
     ) -> None:
         self.task_type = int(task_type)
         self.stage = stage
@@ -577,6 +690,50 @@ class _BaseTabWeave(_SkBaseEstimator):
         self.surrogate_mode = surrogate_mode
         self.categorical_features = categorical_features
         self.active_folds = active_folds
+        self.manifold_max_support = manifold_max_support
+        self.smooth_nystrom_mult = smooth_nystrom_mult
+        self.smooth_force_kernel = smooth_force_kernel
+        self.smooth_lambda_mult = smooth_lambda_mult
+        self.smooth_max_pairs = smooth_max_pairs
+        self.slope_lr = slope_lr
+        self.lambda_slope = lambda_slope
+        self.min_child_hess = min_child_hess
+        self.tree_patience = tree_patience
+        self.allow_dual_stream = allow_dual_stream
+        self.nn_n_layers = nn_n_layers
+        self.nn_max_epochs = nn_max_epochs
+        self.nn_patience = nn_patience
+        self.nn_batch_size = nn_batch_size
+        self.nn_ple_bins = nn_ple_bins
+        self.nn_periodic_k_freq = nn_periodic_k_freq
+        self.nn_label_smoothing = nn_label_smoothing
+        self.nn_adam_beta2 = nn_adam_beta2
+        self.nn_allow_cycle2 = nn_allow_cycle2
+        self.nn_use_qnorm = nn_use_qnorm
+        self.glt_mode = glt_mode
+        self.glt_n_landmarks = glt_n_landmarks
+        self.glt_r_eval = glt_r_eval
+        self.glt_top_k = glt_top_k
+        self.glt_tangent_dim = glt_tangent_dim
+        self.glt_emb_dim = glt_emb_dim
+        self.glt_hidden_dim = glt_hidden_dim
+        self.glt_max_steps = glt_max_steps
+        self.glt_metric_lr = glt_metric_lr
+        self.glt_weight_decay = glt_weight_decay
+        self.glt_lambda_0 = glt_lambda_0
+        self.glt_bw_mult = glt_bw_mult
+        self.glt_max_cliffs = glt_max_cliffs
+        self.glt_n_heads = glt_n_heads
+        self.glt_use_manifold_index = glt_use_manifold_index
+        self.glt_manifold_max_support = glt_manifold_max_support
+        self.refine_n_rounds = refine_n_rounds
+        self.refine_lr_mult = refine_lr_mult
+        self.blend_t_mult = blend_t_mult
+        self.blend_pen_mult = blend_pen_mult
+        self.blend_prior_mode = blend_prior_mode
+        self.blend_gate_max = blend_gate_max
+        self.blend_w_max = blend_w_max
+        self.cal_mode = cal_mode
         self._lib = _get_lib().lib
         self._handle: Optional[int] = None
         self.n_features_: int = 0
@@ -962,6 +1119,22 @@ class _BaseTabWeave(_SkBaseEstimator):
                 1 if self.surrogate_mode else 0,
             )
             self._lib.tabweave_set_active_folds(handle, int(self.active_folds))
+            for opt_name in _TABWEAVE_EXTRA_INT_OPTS:
+                opt_val = getattr(self, opt_name, -1)
+                if opt_val is not None:
+                    rc_opt = self._lib.tabweave_set_int_option(
+                        handle, opt_name.encode("utf-8"), int(opt_val)
+                    )
+                    if rc_opt != 0:
+                        raise ValueError(f"Invalid int option {opt_name!r}={opt_val!r} (code {rc_opt})")
+            for opt_name in _TABWEAVE_EXTRA_FLOAT_OPTS:
+                opt_val = getattr(self, opt_name, -1.0)
+                if opt_val is not None:
+                    rc_opt = self._lib.tabweave_set_double_option(
+                        handle, opt_name.encode("utf-8"), float(opt_val)
+                    )
+                    if rc_opt != 0:
+                        raise ValueError(f"Invalid float option {opt_name!r}={opt_val!r} (code {rc_opt})")
             if self.cat_col_indices_:
                 cc_arr = (ctypes.c_int * len(self.cat_col_indices_))(*self.cat_col_indices_)
                 self._lib.tabweave_set_categorical_cols(handle, cc_arr, len(self.cat_col_indices_))
@@ -1195,6 +1368,50 @@ class TabWeaveRegressor(_SkRegressorMixin, _BaseTabWeave):
         surrogate_mode: bool = False,
         categorical_features: Optional[Any] = None,
         active_folds: int = -1,
+        manifold_max_support: int = -1,
+        smooth_nystrom_mult: float = -1.0,
+        smooth_force_kernel: int = -1,
+        smooth_lambda_mult: float = -1.0,
+        smooth_max_pairs: int = -1,
+        slope_lr: float = -1.0,
+        lambda_slope: float = -1.0,
+        min_child_hess: float = -1.0,
+        tree_patience: int = -1,
+        allow_dual_stream: int = -1,
+        nn_n_layers: int = -1,
+        nn_max_epochs: int = -1,
+        nn_patience: int = -1,
+        nn_batch_size: int = -1,
+        nn_ple_bins: int = -1,
+        nn_periodic_k_freq: int = -1,
+        nn_label_smoothing: float = -1.0,
+        nn_adam_beta2: float = -1.0,
+        nn_allow_cycle2: int = -1,
+        nn_use_qnorm: int = -1,
+        glt_mode: int = -1,
+        glt_n_landmarks: int = -1,
+        glt_r_eval: int = -1,
+        glt_top_k: int = -1,
+        glt_tangent_dim: int = -1,
+        glt_emb_dim: int = -1,
+        glt_hidden_dim: int = -1,
+        glt_max_steps: int = -1,
+        glt_metric_lr: float = -1.0,
+        glt_weight_decay: float = -1.0,
+        glt_lambda_0: float = -1.0,
+        glt_bw_mult: float = -1.0,
+        glt_max_cliffs: int = -1,
+        glt_n_heads: int = -1,
+        glt_use_manifold_index: int = -1,
+        glt_manifold_max_support: int = -1,
+        refine_n_rounds: int = -1,
+        refine_lr_mult: float = -1.0,
+        blend_t_mult: float = -1.0,
+        blend_pen_mult: float = -1.0,
+        blend_prior_mode: int = -1,
+        blend_gate_max: float = -1.0,
+        blend_w_max: float = -1.0,
+        cal_mode: int = -1,
     ) -> None:
         super().__init__(
             task_type=0,
@@ -1232,6 +1449,50 @@ class TabWeaveRegressor(_SkRegressorMixin, _BaseTabWeave):
             surrogate_mode=surrogate_mode,
             categorical_features=categorical_features,
             active_folds=active_folds,
+            manifold_max_support=manifold_max_support,
+            smooth_nystrom_mult=smooth_nystrom_mult,
+            smooth_force_kernel=smooth_force_kernel,
+            smooth_lambda_mult=smooth_lambda_mult,
+            smooth_max_pairs=smooth_max_pairs,
+            slope_lr=slope_lr,
+            lambda_slope=lambda_slope,
+            min_child_hess=min_child_hess,
+            tree_patience=tree_patience,
+            allow_dual_stream=allow_dual_stream,
+            nn_n_layers=nn_n_layers,
+            nn_max_epochs=nn_max_epochs,
+            nn_patience=nn_patience,
+            nn_batch_size=nn_batch_size,
+            nn_ple_bins=nn_ple_bins,
+            nn_periodic_k_freq=nn_periodic_k_freq,
+            nn_label_smoothing=nn_label_smoothing,
+            nn_adam_beta2=nn_adam_beta2,
+            nn_allow_cycle2=nn_allow_cycle2,
+            nn_use_qnorm=nn_use_qnorm,
+            glt_mode=glt_mode,
+            glt_n_landmarks=glt_n_landmarks,
+            glt_r_eval=glt_r_eval,
+            glt_top_k=glt_top_k,
+            glt_tangent_dim=glt_tangent_dim,
+            glt_emb_dim=glt_emb_dim,
+            glt_hidden_dim=glt_hidden_dim,
+            glt_max_steps=glt_max_steps,
+            glt_metric_lr=glt_metric_lr,
+            glt_weight_decay=glt_weight_decay,
+            glt_lambda_0=glt_lambda_0,
+            glt_bw_mult=glt_bw_mult,
+            glt_max_cliffs=glt_max_cliffs,
+            glt_n_heads=glt_n_heads,
+            glt_use_manifold_index=glt_use_manifold_index,
+            glt_manifold_max_support=glt_manifold_max_support,
+            refine_n_rounds=refine_n_rounds,
+            refine_lr_mult=refine_lr_mult,
+            blend_t_mult=blend_t_mult,
+            blend_pen_mult=blend_pen_mult,
+            blend_prior_mode=blend_prior_mode,
+            blend_gate_max=blend_gate_max,
+            blend_w_max=blend_w_max,
+            cal_mode=cal_mode,
         )
 
     def fit(self, X, y, sample_weight=None, X_val=None, y_val=None) -> "TabWeaveRegressor":
@@ -1305,6 +1566,50 @@ class TabWeaveClassifier(_SkClassifierMixin, _BaseTabWeave):
         surrogate_mode: bool = False,
         categorical_features: Optional[Any] = None,
         active_folds: int = -1,
+        manifold_max_support: int = -1,
+        smooth_nystrom_mult: float = -1.0,
+        smooth_force_kernel: int = -1,
+        smooth_lambda_mult: float = -1.0,
+        smooth_max_pairs: int = -1,
+        slope_lr: float = -1.0,
+        lambda_slope: float = -1.0,
+        min_child_hess: float = -1.0,
+        tree_patience: int = -1,
+        allow_dual_stream: int = -1,
+        nn_n_layers: int = -1,
+        nn_max_epochs: int = -1,
+        nn_patience: int = -1,
+        nn_batch_size: int = -1,
+        nn_ple_bins: int = -1,
+        nn_periodic_k_freq: int = -1,
+        nn_label_smoothing: float = -1.0,
+        nn_adam_beta2: float = -1.0,
+        nn_allow_cycle2: int = -1,
+        nn_use_qnorm: int = -1,
+        glt_mode: int = -1,
+        glt_n_landmarks: int = -1,
+        glt_r_eval: int = -1,
+        glt_top_k: int = -1,
+        glt_tangent_dim: int = -1,
+        glt_emb_dim: int = -1,
+        glt_hidden_dim: int = -1,
+        glt_max_steps: int = -1,
+        glt_metric_lr: float = -1.0,
+        glt_weight_decay: float = -1.0,
+        glt_lambda_0: float = -1.0,
+        glt_bw_mult: float = -1.0,
+        glt_max_cliffs: int = -1,
+        glt_n_heads: int = -1,
+        glt_use_manifold_index: int = -1,
+        glt_manifold_max_support: int = -1,
+        refine_n_rounds: int = -1,
+        refine_lr_mult: float = -1.0,
+        blend_t_mult: float = -1.0,
+        blend_pen_mult: float = -1.0,
+        blend_prior_mode: int = -1,
+        blend_gate_max: float = -1.0,
+        blend_w_max: float = -1.0,
+        cal_mode: int = -1,
     ) -> None:
         super().__init__(
             task_type=1,
@@ -1342,6 +1647,50 @@ class TabWeaveClassifier(_SkClassifierMixin, _BaseTabWeave):
             surrogate_mode=surrogate_mode,
             categorical_features=categorical_features,
             active_folds=active_folds,
+            manifold_max_support=manifold_max_support,
+            smooth_nystrom_mult=smooth_nystrom_mult,
+            smooth_force_kernel=smooth_force_kernel,
+            smooth_lambda_mult=smooth_lambda_mult,
+            smooth_max_pairs=smooth_max_pairs,
+            slope_lr=slope_lr,
+            lambda_slope=lambda_slope,
+            min_child_hess=min_child_hess,
+            tree_patience=tree_patience,
+            allow_dual_stream=allow_dual_stream,
+            nn_n_layers=nn_n_layers,
+            nn_max_epochs=nn_max_epochs,
+            nn_patience=nn_patience,
+            nn_batch_size=nn_batch_size,
+            nn_ple_bins=nn_ple_bins,
+            nn_periodic_k_freq=nn_periodic_k_freq,
+            nn_label_smoothing=nn_label_smoothing,
+            nn_adam_beta2=nn_adam_beta2,
+            nn_allow_cycle2=nn_allow_cycle2,
+            nn_use_qnorm=nn_use_qnorm,
+            glt_mode=glt_mode,
+            glt_n_landmarks=glt_n_landmarks,
+            glt_r_eval=glt_r_eval,
+            glt_top_k=glt_top_k,
+            glt_tangent_dim=glt_tangent_dim,
+            glt_emb_dim=glt_emb_dim,
+            glt_hidden_dim=glt_hidden_dim,
+            glt_max_steps=glt_max_steps,
+            glt_metric_lr=glt_metric_lr,
+            glt_weight_decay=glt_weight_decay,
+            glt_lambda_0=glt_lambda_0,
+            glt_bw_mult=glt_bw_mult,
+            glt_max_cliffs=glt_max_cliffs,
+            glt_n_heads=glt_n_heads,
+            glt_use_manifold_index=glt_use_manifold_index,
+            glt_manifold_max_support=glt_manifold_max_support,
+            refine_n_rounds=refine_n_rounds,
+            refine_lr_mult=refine_lr_mult,
+            blend_t_mult=blend_t_mult,
+            blend_pen_mult=blend_pen_mult,
+            blend_prior_mode=blend_prior_mode,
+            blend_gate_max=blend_gate_max,
+            blend_w_max=blend_w_max,
+            cal_mode=cal_mode,
         )
         self.classes_: List[Any] = []
 
@@ -1449,25 +1798,46 @@ def tabweave_mbo_search_space() -> Dict[str, Dict[str, Any]]:
 
 
 def tabweave_tabarena_search_space() -> Dict[str, Dict[str, Any]]:
-    """Diverse 17D portfolio search space aligned with R tabweave_tabarena."""
+    """Diverse 33D multi-stage portfolio search space aligned with R tabweave_tabarena."""
     return {
+        # Stage 1: SmoothBase
+        "nystrom_bw_mult": {"type": "float", "lower": 0.5, "upper": 2.0, "log": True},
+        "smooth_nystrom_mult": {"type": "categorical", "choices": [0.0, 0.5, 1.0, 1.5]},
+        "smooth_lambda_mult": {"type": "float", "lower": 0.25, "upper": 4.0, "log": True},
+        # Stage 2: Wave 1 Trees
         "tree_lr": {"type": "float", "lower": 0.015, "upper": 0.12, "log": True},
         "max_depth": {"type": "int", "lower": 3, "upper": 9},
         "max_leaves": {"type": "int", "lower": 12, "upper": 128},
         "lambda_level": {"type": "float", "lower": 0.1, "upper": 8.0, "log": True},
         "lambda_l1": {"type": "float", "lower": 0.0, "upper": 1.5, "log": False},
         "min_split_t2": {"type": "float", "lower": 0.05, "upper": 2.5, "log": True},
+        "min_child_hess": {"type": "float", "lower": 0.5, "upper": 16.0, "log": True},
         "subsample": {"type": "float", "lower": 0.60, "upper": 1.0, "log": False},
         "colsample_bynode": {"type": "float", "lower": 0.50, "upper": 1.0, "log": False},
         "enable_regime_gain": {"type": "categorical", "choices": [0, 1]},
         "regime_alpha": {"type": "float", "lower": 0.0, "upper": 1.0, "log": False},
-        "nystrom_bw_mult": {"type": "float", "lower": 0.5, "upper": 2.0, "log": True},
+        "obv_depth": {"type": "int", "lower": 4, "upper": 7},
+        # Stage 3: Neural Trunks
         "direct_hidden_dim": {"type": "categorical", "choices": [128, 192, 256, 384, 512]},
         "k_pathways": {"type": "categorical", "choices": [8, 16, 24, 32]},
+        "nn_n_layers": {"type": "categorical", "choices": [2, 3]},
+        "nn_ple_bins": {"type": "categorical", "choices": [8, 12, 16, 24]},
+        "nn_label_smoothing": {"type": "categorical", "choices": [0.0, 0.02, 0.05]},
         "trunk_lr": {"type": "float", "lower": 1e-3, "upper": 2.0e-2, "log": True},
         "nn_wd_mult": {"type": "float", "lower": 0.08, "upper": 3.0, "log": True},
         "nn_dropout_mult": {"type": "float", "lower": 0.0, "upper": 1.4, "log": False},
-        "obv_depth": {"type": "int", "lower": 4, "upper": 7},
+        # Stage 4a: Embedded GLT
+        "glt_r_eval": {"type": "categorical", "choices": [1024, 2048, 4096, 8192, 16384]},
+        "glt_top_k": {"type": "categorical", "choices": [16, 32, 64, 96, 128]},
+        "glt_bw_mult": {"type": "float", "lower": 0.5, "upper": 2.0, "log": True},
+        "glt_lambda_0": {"type": "float", "lower": 0.1, "upper": 8.0, "log": True},
+        "glt_tangent_dim": {"type": "categorical", "choices": [0, 4, 8, 12]},
+        # Stage 4b: RefineTrees & FinalBlend
+        "refine_lr_mult": {"type": "float", "lower": 0.4, "upper": 2.5, "log": True},
+        "blend_t_mult": {"type": "float", "lower": 0.25, "upper": 1.5, "log": True},
+        "blend_pen_mult": {"type": "float", "lower": 0.15, "upper": 4.0, "log": True},
+        "blend_prior_mode": {"type": "categorical", "choices": [0, 1]},
+        "blend_gate_max": {"type": "categorical", "choices": [0.0, 0.25, 0.45, 0.75]},
     }
 
 
@@ -1573,7 +1943,8 @@ def _smoke_test() -> None:
 
     # Wave 6A/6B checks: get_params / set_params / search spaces / explicit categorical_features
     assert set(tabweave_mbo_search_space().keys()) and len(tabweave_mbo_search_space()) == 10
-    assert len(tabweave_tabarena_search_space()) == 17
+    assert len(tabweave_tabarena_search_space()) == 33
+    assert len(glt_tabarena_search_space()) == 12
     params_check = reg.get_params()
     assert "colsample_bynode" in params_check and "categorical_features" in params_check
     reg_cfg = TabWeaveRegressor(stage=5, n_threads=2, seed=42, colsample_bynode=0.75, obv_rounds=0)
@@ -1767,6 +2138,9 @@ class _BaseGLT(_SkBaseEstimator):
         surrogate_mode: bool = False,
         categorical_features: Optional[Any] = None,
         active_folds: int = -1,
+        r_eval: int = -1,
+        manifold_max_support: int = -1,
+        use_manifold_index: int = -1,
     ) -> None:
         self.task_type = task_type
         self.n_threads = n_threads
@@ -1791,6 +2165,9 @@ class _BaseGLT(_SkBaseEstimator):
         self.surrogate_mode = surrogate_mode
         self.categorical_features = categorical_features
         self.active_folds = active_folds
+        self.r_eval = r_eval
+        self.manifold_max_support = manifold_max_support
+        self.use_manifold_index = use_manifold_index
         self._lib = _get_lib().lib
         self._handle: Optional[int] = None
         self.n_features_: int = 0
@@ -1984,6 +2361,14 @@ class _BaseGLT(_SkBaseEstimator):
                 float(self.time_limit_sec), 1 if self.surrogate_mode else 0,
             )
             self._lib.glt_set_active_folds(handle, int(self.active_folds))
+            for opt_name in _GLT_EXTRA_INT_OPTS:
+                opt_val = getattr(self, opt_name, -1)
+                if opt_val is not None:
+                    rc_opt = self._lib.glt_set_int_option(
+                        handle, opt_name.encode("utf-8"), int(opt_val)
+                    )
+                    if rc_opt != 0:
+                        raise ValueError(f"Invalid GLT int option {opt_name!r}={opt_val!r} (code {rc_opt})")
             if self.cat_col_indices_:
                 cc_arr = (ctypes.c_int * len(self.cat_col_indices_))(*self.cat_col_indices_)
                 self._lib.glt_set_categorical_cols(handle, cc_arr, len(self.cat_col_indices_))
@@ -2123,6 +2508,9 @@ class GLTRegressor(_SkRegressorMixin, _BaseGLT):
         surrogate_mode: bool = False,
         categorical_features: Optional[Any] = None,
         active_folds: int = -1,
+        r_eval: int = -1,
+        manifold_max_support: int = -1,
+        use_manifold_index: int = -1,
     ) -> None:
         super().__init__(
             task_type=0,
@@ -2148,6 +2536,9 @@ class GLTRegressor(_SkRegressorMixin, _BaseGLT):
             surrogate_mode=surrogate_mode,
             categorical_features=categorical_features,
             active_folds=active_folds,
+            r_eval=r_eval,
+            manifold_max_support=manifold_max_support,
+            use_manifold_index=use_manifold_index,
         )
 
     def fit(self, X, y, sample_weight=None, X_val=None, y_val=None) -> "GLTRegressor":
@@ -2206,6 +2597,9 @@ class GLTClassifier(_SkClassifierMixin, _BaseGLT):
         surrogate_mode: bool = False,
         categorical_features: Optional[Any] = None,
         active_folds: int = -1,
+        r_eval: int = -1,
+        manifold_max_support: int = -1,
+        use_manifold_index: int = -1,
     ) -> None:
         super().__init__(
             task_type=1,
@@ -2231,6 +2625,9 @@ class GLTClassifier(_SkClassifierMixin, _BaseGLT):
             surrogate_mode=surrogate_mode,
             categorical_features=categorical_features,
             active_folds=active_folds,
+            r_eval=r_eval,
+            manifold_max_support=manifold_max_support,
+            use_manifold_index=use_manifold_index,
         )
         self.classes_ = []
 
@@ -2310,10 +2707,12 @@ def glt_mbo_search_space() -> Dict[str, Dict[str, Any]]:
 
 
 def glt_tabarena_search_space() -> Dict[str, Dict[str, Any]]:
-    """Diverse 10D portfolio search space aligned with R glt_tabarena."""
+    """Diverse 12D portfolio search space aligned with R glt_tabarena."""
     sp = glt_mbo_search_space()
     sp["weight_decay"] = {"type": "float", "lower": 1e-5, "upper": 1e-2, "log": True}
     sp["n_heads"] = {"type": "int", "lower": 1, "upper": 3}
+    sp["r_eval"] = {"type": "categorical", "choices": [1024, 2048, 4096, 8192, 16384]}
+    sp["manifold_max_support"] = {"type": "categorical", "choices": [4096, 8192, 16384, 32768]}
     return sp
 
 

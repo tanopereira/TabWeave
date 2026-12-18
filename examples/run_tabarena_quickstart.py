@@ -239,7 +239,17 @@ def _fmt_metric(val: Any) -> str:
         fv = float(val)
     except (TypeError, ValueError):
         return "n/a"
-    return f"{fv:.5f}"
+    return f"{fv:.6f}"
+
+
+def _style_highlight(text: str, stream: TextIO, ansi_code: str = "1;92") -> str:
+    try:
+        is_tty = bool(stream.isatty())
+    except Exception:
+        is_tty = False
+    if is_tty and not os.environ.get("NO_COLOR"):
+        return f"\033[{ansi_code}m{text}\033[0m"
+    return text
 
 
 def _job_cache_exists(results_dir: Path, exp_name: str, dataset: str, repeat: int, fold: int) -> bool:
@@ -480,7 +490,15 @@ def main() -> None:
                     train_s = float(res.get("time_train_s", wall_s) or wall_s)
                     done_msg = f"{metric_name:<8s} | val={val_str} | test={test_str} | {train_s:5.1f}s"
                     if args.tabweave_verbose > 0 and not was_cached:
-                        print(f"  -> {prefix} | {done_msg}", file=orig_stdout, flush=True)
+                        bar = "=" * 96
+                        res_line = f">>> RESULT {prefix} | {done_msg}"
+                        print(
+                            f"\n{_style_highlight(bar, orig_stdout, '1;92')}\n"
+                            f"{_style_highlight(res_line, orig_stdout, '1;92')}\n"
+                            f"{_style_highlight(bar, orig_stdout, '1;92')}\n",
+                            file=orig_stdout,
+                            flush=True,
+                        )
                     else:
                         print(done_msg, file=orig_stdout, flush=True)
 
@@ -502,13 +520,20 @@ def main() -> None:
                             else s_res[0]
                         )
                         best_test = min(s_res, key=lambda r: float(r["metric_error"]))
-                        print(
-                            f"  -> {ds_short} r{repeat}f{fold} summary ({len(s_res)} cfgs): "
+                        sbar = "*" * 96
+                        sum_line = (
+                            f"*** SUMMARY {ds_short} r{repeat}f{fold} ({len(s_res)} cfgs): "
                             f"default={_fmt_metric(def_item.get('metric_error'))} | "
                             f"best_val={_short_method_name(str(best_val.get('framework', '?')))} "
                             f"(val={_fmt_metric(best_val.get('metric_error_val'))}, "
                             f"test={_fmt_metric(best_val.get('metric_error'))}) | "
-                            f"best_test={_fmt_metric(best_test.get('metric_error'))}",
+                            f"best_test={_short_method_name(str(best_test.get('framework', '?')))}="
+                            f"{_fmt_metric(best_test.get('metric_error'))}"
+                        )
+                        print(
+                            f"{_style_highlight(sbar, orig_stdout, '1;96')}\n"
+                            f"{_style_highlight(sum_line, orig_stdout, '1;96')}\n"
+                            f"{_style_highlight(sbar, orig_stdout, '1;96')}\n",
                             file=orig_stdout,
                             flush=True,
                         )

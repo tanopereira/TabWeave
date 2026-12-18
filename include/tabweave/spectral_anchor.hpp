@@ -391,7 +391,9 @@ public:
            bool use_ts_refinement = true, const double* sample_weight = nullptr,
            double nystrom_bw_mult = 1.0, bool force_kernel = false,
            const std::vector<int>* ext_shared_fold = nullptr, int ext_k_cv = -1,
-           const EncodedGrid* val_grid = nullptr) {
+           const EncodedGrid* val_grid = nullptr,
+           double nystrom_mult = -1.0, int force_kernel_mode = -1,
+           double lambda_mult = -1.0, int max_pairs_override = -1) {
     task = task_type;
     n_cols = grid.n_cols;
     n_miss_cols = grid.n_miss_cols;
@@ -516,10 +518,11 @@ public:
           y_work.data(), task, N, k_cv_anchor, static_cast<uint64_t>(seed) + 17ULL);
     }
     disc_te.fit(feature_grid, grid, y_work, task, out_dim, &shared_fold, k_cv_anchor, sample_weight, val_grid);
-    screen_features_and_pairs(feature_grid, grid, y_work, seed);
+    screen_features_and_pairs(feature_grid, grid, y_work, seed, max_pairs_override);
 
     // 3. Construct adaptive basis specs (poly, multi-scale Nystrom, hinges, interactions)
-    build_basis_specs(feature_grid, grid, seed, nystrom_bw_mult);
+    const double eff_nystrom_mult = (force_kernel_mode == 0) ? 0.0 : nystrom_mult;
+    build_basis_specs(feature_grid, grid, seed, nystrom_bw_mult, eff_nystrom_mult);
 
     // 4. Cache OOF TE once and stream standardization + OOF-gated Nystrom vs Lean Newton Solver (P10 + F6)
     Eigen::MatrixXf TE_cached;
@@ -540,7 +543,7 @@ public:
       int off_k = n_cols + n_miss_cols + disc_te.n_te_cols + 2 * n_poly;
       for (int c = 0; c < off_k; ++c) col_penalty_mult(c) = saved_pen(c);
       for (int c = off_k; c < p_total; ++c) col_penalty_mult(c) = saved_pen(c + saved_nk);
-      solve_gcv_newton_streaming(grid, TE_cached, y_work, use_ts_refinement, &shared_fold, k_cv_anchor, sample_weight);
+      solve_gcv_newton_streaming(grid, TE_cached, y_work, use_ts_refinement, &shared_fold, k_cv_anchor, sample_weight, lambda_mult);
       double lean_oob = math::compute_eval_metric(task, N, out_dim, train_loo_eta.data(), y_train, use_ts_refinement, sample_weight);
       auto lean_pen = std::move(col_penalty_mult);
       auto lean_W = std::move(W_anchor);
@@ -555,16 +558,18 @@ public:
       n_kernel_cols = saved_nk;
       p_total = saved_pt;
       col_penalty_mult = std::move(saved_pen);
-      solve_gcv_newton_streaming(grid, TE_cached, y_work, use_ts_refinement, &shared_fold, k_cv_anchor, sample_weight);
+      solve_gcv_newton_streaming(grid, TE_cached, y_work, use_ts_refinement, &shared_fold, k_cv_anchor, sample_weight, lambda_mult);
       double kern_oob = math::compute_eval_metric(task, N, out_dim, train_loo_eta.data(), y_train, use_ts_refinement, sample_weight);
 
       double t_sa = std::clamp((std::log(static_cast<double>(std::max(16, N))) - std::log(400.0)) /
                                (std::log(8000.0) - std::log(400.0)),
                                0.0, 1.0);
       double req_rel = 0.042 - 0.017 * (t_sa * t_sa * (3.0 - 2.0 * t_sa));
-      bool keep_kernel = force_kernel
-                             ? (std::isfinite(kern_oob) && kern_oob <= lean_oob * 1.02)
-                             : (std::isfinite(kern_oob) && kern_oob < lean_oob * (1.0 - req_rel));
+      bool keep_kernel = (force_kernel_mode == 1)
+                             ? std::isfinite(kern_oob)
+                             : (force_kernel
+                                    ? (std::isfinite(kern_oob) && kern_oob <= lean_oob * 1.02)
+                                    : (std::isfinite(kern_oob) && kern_oob < lean_oob * (1.0 - req_rel)));
       if (!keep_kernel) {
         nystrom_blocks.clear();
         n_kernel_cols = 0;
@@ -578,7 +583,7 @@ public:
         selected_lam_rel = lean_lam_rel;
       }
     } else {
-      solve_gcv_newton_streaming(grid, TE_cached, y_work, use_ts_refinement, &shared_fold, k_cv_anchor, sample_weight);
+      solve_gcv_newton_streaming(grid, TE_cached, y_work, use_ts_refinement, &shared_fold, k_cv_anchor, sample_weight, lambda_mult);
     }
 
     // 5. Build and calibrate latent space psi(X) from strictly OOF anchor logits
@@ -623,7 +628,8 @@ public:
 
 private:
   void screen_features_and_pairs(const DualFeatureGrid& feature_grid, const EncodedGrid& grid,
-                                 const std::vector<double>& y_work, int seed) {
+                                 const std::vector<double>& y_work, int seed,
+                                 int max_pairs_override = -1) {
     int N = grid.n_rows;
     feat_scores.assign(n_cols, 0.0);
     feat_bin_scores.assign(n_cols, 0.0);
@@ -946,7 +952,11 @@ private:
         if (a.score != b.score) return a.score > b.score;
         return (a.j1 != b.j1) ? (a.j1 < b.j1) : (a.j2 < b.j2);
       });
-      int max_pairs = std::min({24, std::max(4, N / 25), static_cast<int>(pairs.size())});
+      int max_pairs = (max_pairs_override == 0)
+                          ? 0
+                          : ((max_pairs_override > 0)
+                                 ? std::min(std::clamp(max_pairs_override, 0, 128), static_cast<int>(pairs.size()))
+                                 : std::min({24, std::max(4, N / 25), static_cast<int>(pairs.size())}));
       pairs.resize(max_pairs);
     }
 
@@ -1176,7 +1186,7 @@ private:
   }
 
   void build_basis_specs(const DualFeatureGrid& feature_grid, const EncodedGrid& grid, int seed,
-                         double nystrom_bw_mult = 1.0) {
+                         double nystrom_bw_mult = 1.0, double nystrom_mult = -1.0) {
     int N = grid.n_rows;
     poly_cols.clear();
     nystrom_blocks.clear();
@@ -1239,6 +1249,18 @@ private:
       m_mat = 36;
       m_rbf = 24;
       m_sub = (sub_cols.size() >= 2) ? 16 : 0;
+    }
+    if (std::isfinite(nystrom_mult) && nystrom_mult >= 0.0) {
+      if (nystrom_mult == 0.0) {
+        m_mat = 0;
+        m_rbf = 0;
+        m_sub = 0;
+      } else {
+        double nm = std::clamp(nystrom_mult, 0.0, 4.0);
+        if (m_mat > 0) m_mat = std::min(N, std::max(1, static_cast<int>(std::lround(m_mat * nm))));
+        if (m_rbf > 0) m_rbf = std::min(N, std::max(1, static_cast<int>(std::lround(m_rbf * nm))));
+        if (m_sub > 0) m_sub = std::min(N, std::max(1, static_cast<int>(std::lround(m_sub * nm))));
+      }
     }
 
     if (!kern_cols.empty() && N >= 2) {
@@ -1355,7 +1377,8 @@ private:
                                   bool use_ts_refinement,
                                   const std::vector<int>* shared_fold = nullptr,
                                   int shared_k = 0,
-                                  const double* sample_weight = nullptr) {
+                                  const double* sample_weight = nullptr,
+                                  double lambda_mult = -1.0) {
     int N = grid.n_rows;
     int P = p_total;
     W_anchor = Eigen::MatrixXd::Zero(P, out_dim);
@@ -1566,7 +1589,11 @@ private:
       }
     }
 
-    const double lam_rel_grid[9] = {2.5e-4, 1e-3, 4e-3, 1.5e-2, 6e-2, 0.25, 1.0, 4.0, 16.0};
+    double lam_rel_grid[9] = {2.5e-4, 1e-3, 4e-3, 1.5e-2, 6e-2, 0.25, 1.0, 4.0, 16.0};
+    if (std::isfinite(lambda_mult) && lambda_mult > 0.0) {
+      const double lm = std::clamp(lambda_mult, 0.05, 20.0);
+      for (int li = 0; li < 9; ++li) lam_rel_grid[li] *= lm;
+    }
     const int n_lam = 9;
     const double alpha_grid[5] = {0.0, 0.25, 0.5, 0.75, 1.0};
 

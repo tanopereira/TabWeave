@@ -24,7 +24,7 @@ class TabWeaveModel;
 
 namespace detail {
 
-constexpr uint32_t kSerializationVersion = 10u;
+constexpr uint32_t kSerializationVersion = 11u;
 constexpr uint8_t kSerializationMagic[4] = {'T', 'W', 'V', '1'};
 
 inline uint64_t fnv1a_64(const uint8_t* data, size_t len) noexcept {
@@ -1305,7 +1305,7 @@ inline std::vector<uint8_t> serialize_model(const ModelT& m) {
     w.write_pod_vec(glt_blob);
   }
 
-  // TWV1 v8: Shared ConsensusGenieManifold topology index
+  // TWV1 v8 + v11: Shared ConsensusGenieManifold topology index + per-row LOO margin
   w.write_bool(m.refine_uses_manifold);
   w.write_bool(m.manifold_uses_psi_nn);
   w.write_i32(m.manifold_psi_nn_src);
@@ -1314,7 +1314,8 @@ inline std::vector<uint8_t> serialize_model(const ModelT& m) {
   w.write_pod_vec(m.manifold_raw_cols);
   w.write_pod_vec(m.manifold_col_weights);
   w.write_pod_vec(m.manifold_basin_res);
-  m.manifold_index.serialize_to(w);
+  m.manifold_index.serialize_to(w, true);
+  w.write_bool(m.refine_uses_manifold_margin);
 
   uint64_t crc = detail::fnv1a_64(w.buf.data(), w.buf.size());
   w.write_u64(crc);
@@ -1474,7 +1475,8 @@ inline ModelT deserialize_model(const uint8_t* data, size_t len) {
     r.read_pod_vec(m.manifold_raw_cols);
     r.read_pod_vec(m.manifold_col_weights);
     r.read_pod_vec(m.manifold_basin_res);
-    m.manifold_index.deserialize_from(r);
+    m.manifold_index.deserialize_from(r, ver >= 11u);
+    m.refine_uses_manifold_margin = (ver >= 11u) ? r.read_bool() : false;
   } else {
     m.refine_uses_manifold = false;
     m.manifold_uses_psi_nn = false;
@@ -1485,6 +1487,7 @@ inline ModelT deserialize_model(const uint8_t* data, size_t len) {
     m.manifold_col_weights.clear();
     m.manifold_basin_res.clear();
     m.manifold_index.reset();
+    m.refine_uses_manifold_margin = false;
   }
 
   if (r.pos() != r.end()) {

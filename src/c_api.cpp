@@ -165,6 +165,89 @@ int tabweave_set_active_folds(tabweave_handle handle, int active_folds) {
   return 0;
 }
 
+int tabweave_set_int_option(tabweave_handle handle, const char* key, int value) {
+  if (!handle || !key) return -1;
+  auto* w = static_cast<TabWeaveWrapper*>(handle);
+  auto& c = w->cfg;
+  if (std::strcmp(key, "max_depth") == 0) c.max_depth = value;
+  else if (std::strcmp(key, "max_leaves") == 0) c.max_leaves = value;
+  else if (std::strcmp(key, "n_rounds") == 0) c.n_rounds = value;
+  else if (std::strcmp(key, "hidden_dim") == 0) c.hidden_dim = value;
+  else if (std::strcmp(key, "min_child_cnt") == 0) c.min_child_cnt = value;
+  else if (std::strcmp(key, "enable_regime_gain") == 0) c.enable_regime_gain = value;
+  else if (std::strcmp(key, "direct_hidden_dim") == 0) c.direct_hidden_dim = value;
+  else if (std::strcmp(key, "k_pathways") == 0) c.k_pathways = value;
+  else if (std::strcmp(key, "obv_depth") == 0) c.obv_depth = value;
+  else if (std::strcmp(key, "obv_rounds") == 0) c.obv_rounds = value;
+  else if (std::strcmp(key, "manifold_max_support") == 0) c.manifold_max_support = (value > 0) ? value : 65536;
+  else if (std::strcmp(key, "smooth_force_kernel") == 0) c.smooth_force_kernel = value;
+  else if (std::strcmp(key, "smooth_max_pairs") == 0) c.smooth_max_pairs = value;
+  else if (std::strcmp(key, "tree_patience") == 0) c.tree_patience = value;
+  else if (std::strcmp(key, "allow_dual_stream") == 0) c.allow_dual_stream = value;
+  else if (std::strcmp(key, "nn_n_layers") == 0) c.nn_n_layers = value;
+  else if (std::strcmp(key, "nn_max_epochs") == 0) c.nn_max_epochs = value;
+  else if (std::strcmp(key, "nn_patience") == 0) c.nn_patience = value;
+  else if (std::strcmp(key, "nn_batch_size") == 0) c.nn_batch_size = value;
+  else if (std::strcmp(key, "nn_ple_bins") == 0) c.nn_ple_bins = value;
+  else if (std::strcmp(key, "nn_periodic_k_freq") == 0) c.nn_periodic_k_freq = value;
+  else if (std::strcmp(key, "nn_allow_cycle2") == 0) c.nn_allow_cycle2 = value;
+  else if (std::strcmp(key, "nn_use_qnorm") == 0) c.nn_use_qnorm = value;
+  else if (std::strcmp(key, "glt_mode") == 0) c.glt_mode = value;
+  else if (std::strcmp(key, "glt_n_landmarks") == 0) c.glt_n_landmarks = value;
+  else if (std::strcmp(key, "glt_r_eval") == 0) c.glt_r_eval = value;
+  else if (std::strcmp(key, "glt_top_k") == 0) c.glt_top_k = value;
+  else if (std::strcmp(key, "glt_tangent_dim") == 0) c.glt_tangent_dim = value;
+  else if (std::strcmp(key, "glt_emb_dim") == 0) c.glt_emb_dim = value;
+  else if (std::strcmp(key, "glt_hidden_dim") == 0) c.glt_hidden_dim = value;
+  else if (std::strcmp(key, "glt_max_steps") == 0) c.glt_max_steps = value;
+  else if (std::strcmp(key, "glt_max_cliffs") == 0) c.glt_max_cliffs = value;
+  else if (std::strcmp(key, "glt_n_heads") == 0) c.glt_n_heads = value;
+  else if (std::strcmp(key, "glt_use_manifold_index") == 0) c.glt_use_manifold_index = value;
+  else if (std::strcmp(key, "glt_manifold_max_support") == 0) c.glt_manifold_max_support = value;
+  else if (std::strcmp(key, "refine_n_rounds") == 0) c.refine_n_rounds = value;
+  else if (std::strcmp(key, "blend_prior_mode") == 0) c.blend_prior_mode = value;
+  else if (std::strcmp(key, "cal_mode") == 0) c.cal_mode = value;
+  else return -2;
+  return 0;
+}
+
+int tabweave_set_double_option(tabweave_handle handle, const char* key, double value) {
+  if (!handle || !key || !std::isfinite(value)) return -1;
+  auto* w = static_cast<TabWeaveWrapper*>(handle);
+  auto& c = w->cfg;
+  if (std::strcmp(key, "tree_lr") == 0) c.tree_lr = value;
+  else if (std::strcmp(key, "lambda_level") == 0) c.lambda_level = value;
+  else if (std::strcmp(key, "subsample") == 0) c.subsample = value;
+  else if (std::strcmp(key, "colsample") == 0) c.colsample = value;
+  else if (std::strcmp(key, "trunk_lr") == 0) c.trunk_lr = value;
+  else if (std::strcmp(key, "weight_decay") == 0) c.weight_decay = value;
+  else if (std::strcmp(key, "regime_alpha") == 0) c.regime_alpha = value;
+  else if (std::strcmp(key, "lambda_l1") == 0) c.lambda_l1 = value;
+  else if (std::strcmp(key, "min_split_t2") == 0) c.min_split_t2 = value;
+  else if (std::strcmp(key, "colsample_bynode") == 0) c.colsample_bynode = value;
+  else if (std::strcmp(key, "nystrom_bw_mult") == 0) c.nystrom_bw_mult = value;
+  else if (std::strcmp(key, "nn_wd_mult") == 0) c.nn_wd_mult = value;
+  else if (std::strcmp(key, "nn_dropout_mult") == 0) c.nn_dropout_mult = value;
+  else if (std::strcmp(key, "smooth_nystrom_mult") == 0) c.smooth_nystrom_mult = value;
+  else if (std::strcmp(key, "smooth_lambda_mult") == 0) c.smooth_lambda_mult = value;
+  else if (std::strcmp(key, "slope_lr") == 0) c.slope_lr = value;
+  else if (std::strcmp(key, "lambda_slope") == 0) c.lambda_slope = value;
+  else if (std::strcmp(key, "min_child_hess") == 0) c.min_child_hess = value;
+  else if (std::strcmp(key, "nn_label_smoothing") == 0) c.nn_label_smoothing = value;
+  else if (std::strcmp(key, "nn_adam_beta2") == 0) c.nn_adam_beta2 = value;
+  else if (std::strcmp(key, "glt_metric_lr") == 0) c.glt_metric_lr = value;
+  else if (std::strcmp(key, "glt_weight_decay") == 0) c.glt_weight_decay = value;
+  else if (std::strcmp(key, "glt_lambda_0") == 0) c.glt_lambda_0 = value;
+  else if (std::strcmp(key, "glt_bw_mult") == 0) c.glt_bw_mult = value;
+  else if (std::strcmp(key, "refine_lr_mult") == 0) c.refine_lr_mult = value;
+  else if (std::strcmp(key, "blend_t_mult") == 0) c.blend_t_mult = value;
+  else if (std::strcmp(key, "blend_pen_mult") == 0) c.blend_pen_mult = value;
+  else if (std::strcmp(key, "blend_gate_max") == 0) c.blend_gate_max = value;
+  else if (std::strcmp(key, "blend_w_max") == 0) c.blend_w_max = value;
+  else return -2;
+  return 0;
+}
+
 int tabweave_set_metric(tabweave_handle handle, int use_ts_refinement) {
   if (!handle) return -1;
   auto* w = static_cast<TabWeaveWrapper*>(handle);
@@ -477,6 +560,39 @@ int glt_set_active_folds(glt_handle handle, int active_folds) {
   if (!handle) return -1;
   GLTWrapper* w = static_cast<GLTWrapper*>(handle);
   w->cfg.active_folds = (active_folds > 0) ? active_folds : -1;
+  return 0;
+}
+
+int glt_set_int_option(glt_handle handle, const char* key, int value) {
+  if (!handle || !key) return -1;
+  auto* w = static_cast<GLTWrapper*>(handle);
+  auto& c = w->cfg;
+  if (std::strcmp(key, "n_landmarks") == 0) c.n_landmarks = value;
+  else if (std::strcmp(key, "r_eval") == 0) c.r_eval = value;
+  else if (std::strcmp(key, "top_k") == 0) c.top_k = value;
+  else if (std::strcmp(key, "tangent_dim") == 0) c.tangent_dim = value;
+  else if (std::strcmp(key, "emb_dim") == 0) c.emb_dim = value;
+  else if (std::strcmp(key, "hidden_dim") == 0) c.hidden_dim = value;
+  else if (std::strcmp(key, "max_steps") == 0) c.max_steps = value;
+  else if (std::strcmp(key, "max_cliffs") == 0) c.max_cliffs = value;
+  else if (std::strcmp(key, "n_heads") == 0) c.n_heads = value;
+  else if (std::strcmp(key, "use_manifold_index") == 0) {
+    if (value >= 0) c.use_manifold_index = (value != 0);
+  }
+  else if (std::strcmp(key, "manifold_max_support") == 0) c.manifold_max_support = (value > 0) ? value : 16384;
+  else return -2;
+  return 0;
+}
+
+int glt_set_double_option(glt_handle handle, const char* key, double value) {
+  if (!handle || !key || !std::isfinite(value)) return -1;
+  auto* w = static_cast<GLTWrapper*>(handle);
+  auto& c = w->cfg;
+  if (std::strcmp(key, "metric_lr") == 0) c.metric_lr = value;
+  else if (std::strcmp(key, "weight_decay") == 0) c.weight_decay = value;
+  else if (std::strcmp(key, "lambda_0") == 0) c.lambda_0 = value;
+  else if (std::strcmp(key, "bw_mult") == 0) c.bw_mult = value;
+  else return -2;
   return 0;
 }
 

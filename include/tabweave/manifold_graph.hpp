@@ -1334,9 +1334,17 @@ public:
   std::vector<uint8_t> regime_fine;   // n_rows in [0, k_fine)
   std::vector<float> train_log_core;  // n_rows
   std::vector<float> train_bridge;    // n_rows
+  std::vector<float> train_margin;          // n_rows in [-1, 1]
+  std::vector<uint8_t> train_rival_fine;    // n_rows in [0, k_fine)
 
   // Optional compact LCA tree for O(log N) Genie barrier queries inside GLT transport
   GenieMST consensus_mst;
+
+  inline bool has_margin_stats() const noexcept {
+    return active &&
+           static_cast<int>(train_margin.size()) == n_rows &&
+           static_cast<int>(train_rival_fine.size()) == n_rows;
+  }
 
   void reset() {
     active = false;
@@ -1355,6 +1363,8 @@ public:
     regime_fine.clear();
     train_log_core.clear();
     train_bridge.clear();
+    train_margin.clear();
+    train_rival_fine.clear();
     consensus_mst.reset();
   }
 
@@ -1405,6 +1415,10 @@ public:
     // Run B replicate Genie-MSTs (parallelizable across replicates cleanly since each writes its own vector)
     std::vector<std::vector<uint8_t>> rep_both(B);
     std::vector<std::vector<uint8_t>> rep_same(B);
+    std::vector<std::vector<int32_t>> rep_global_lab(B);
+    std::vector<int> rep_k_sub(B, 0);
+    std::vector<std::vector<int32_t>> rep_global_lab_c(B);
+    std::vector<int> rep_k_sub_c(B, 0);
 
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if (!math::is_omp_disabled() && B >= 2 && n_rows >= 256)
@@ -1442,6 +1456,20 @@ public:
       sub_mst.build_from_edges(n_sub, std::move(sub_edges), gini_threshold, &space, l2g.data(), false);
       const int k_sub = std::clamp(k_fine, 4, std::max(4, n_sub / 4));
       std::vector<int32_t> sub_lab = sub_mst.cut_clusters(k_sub);
+
+      rep_k_sub[b] = k_sub;
+      rep_global_lab[b].assign(n_rows, -1);
+      for (int li = 0; li < n_sub; ++li) {
+        rep_global_lab[b][l2g[li]] = sub_lab[li];
+      }
+
+      const int k_sub_c = std::clamp(k_coarse, 2, std::max(2, n_sub / 8));
+      std::vector<int32_t> sub_lab_c = sub_mst.cut_clusters(k_sub_c);
+      rep_k_sub_c[b] = k_sub_c;
+      rep_global_lab_c[b].assign(n_rows, -1);
+      for (int li = 0; li < n_sub; ++li) {
+        rep_global_lab_c[b][l2g[li]] = sub_lab_c[li];
+      }
 
       rep_both[b].assign(n_edges, 0u);
       rep_same[b].assign(n_edges, 0u);
@@ -1485,6 +1513,139 @@ public:
     for (int i = 0; i < n_rows; ++i) {
       regime_coarse[i] = static_cast<uint8_t>(std::clamp(lab_c[i], 0, 250));
       regime_fine[i] = static_cast<uint8_t>(std::clamp(lab_f[i], 0, 250));
+    }
+
+    // Row-local replicate co-association + coarse-regime k-NN stability margin,
+    // and local/LOO fine top rival regime.
+    {
+      const int kc_use = std::min(std::max(1, k_coarse), 64);
+      const int kf_use = std::min(std::max(1, k_fine), 64);
+
+      std::vector<std::vector<int32_t>> cnt_br_fine(B);
+      std::vector<std::vector<int32_t>> tot_b_fine(B);
+      for (int b = 0; b < B; ++b) {
+        if (rep_global_lab[b].empty() || rep_k_sub[b] <= 0) continue;
+        cnt_br_fine[b].assign(static_cast<size_t>(rep_k_sub[b]) * static_cast<size_t>(kf_use), 0);
+        tot_b_fine[b].assign(static_cast<size_t>(kf_use), 0);
+        for (int i = 0; i < n_rows; ++i) {
+          const int r = rep_global_lab[b][i];
+          const int c = static_cast<int>(regime_fine[i]);
+          if (r >= 0 && r < rep_k_sub[b] && c >= 0 && c < kf_use) {
+            cnt_br_fine[b][static_cast<size_t>(r) * static_cast<size_t>(kf_use) + static_cast<size_t>(c)]++;
+            tot_b_fine[b][static_cast<size_t>(c)]++;
+          }
+        }
+      }
+
+      train_margin.assign(n_rows, 1.0f);
+      train_rival_fine.assign(n_rows, 0u);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (!math::is_omp_disabled() && n_rows >= 256)
+#endif
+      for (int i = 0; i < n_rows; ++i) {
+        // 1. Row-local replicate co-association + local coarse-regime k-NN margin
+        const size_t base = static_cast<size_t>(i) * static_cast<size_t>(nn.k_nbrs);
+        float d0 = std::numeric_limits<float>::infinity();
+        for (int t = 0; t < nn.k_nbrs; ++t) {
+          const int32_t j = nn.knn_ids[base + static_cast<size_t>(t)];
+          if (j < 0 || j >= n_rows || j == i) continue;
+          const float dt = std::sqrt(std::max(0.0f, nn.knn_d2[base + static_cast<size_t>(t)]));
+          if (dt < d0) d0 = dt;
+        }
+        if (!std::isfinite(d0)) d0 = 0.0f;
+        const float local_scale = std::max({1e-5f, core_dist[i], 0.25f * median_core});
+
+        double w_tot = 0.0;
+        double w_co_tot = 0.0;
+        double w_co_same = 0.0;
+        double reg_w_c[64] = {0.0};
+        double reg_w_f[64] = {0.0};
+        for (int t = 0; t < nn.k_nbrs; ++t) {
+          const int32_t j = nn.knn_ids[base + static_cast<size_t>(t)];
+          if (j < 0 || j >= n_rows || j == i) continue;
+          const float dt = std::sqrt(std::max(0.0f, nn.knn_d2[base + static_cast<size_t>(t)]));
+          const double wt = std::exp(-static_cast<double>(std::max(0.0f, dt - d0)) /
+                                     static_cast<double>(local_scale));
+          w_tot += wt;
+          const int rc_j = static_cast<int>(regime_coarse[j]);
+          if (rc_j >= 0 && rc_j < kc_use) reg_w_c[rc_j] += wt;
+          const int rf_j = static_cast<int>(regime_fine[j]);
+          if (rf_j >= 0 && rf_j < kf_use) reg_w_f[rf_j] += wt;
+
+          int both = 0;
+          int same = 0;
+          for (int b = 0; b < B; ++b) {
+            if (rep_global_lab_c[b].empty()) continue;
+            const int ri = rep_global_lab_c[b][i];
+            const int rj = rep_global_lab_c[b][j];
+            if (ri >= 0 && rj >= 0) {
+              ++both;
+              if (ri == rj) ++same;
+            }
+          }
+          if (both > 0) {
+            w_co_tot += wt;
+            w_co_same += wt * (static_cast<double>(same) / static_cast<double>(both));
+          }
+        }
+
+        const int ci = static_cast<int>(regime_coarse[i]);
+        const double w_own_c = (ci >= 0 && ci < kc_use) ? reg_w_c[ci] : w_tot;
+        double w_riv_c = 0.0;
+        for (int c = 0; c < kc_use; ++c) {
+          if (c != ci && reg_w_c[c] > w_riv_c) w_riv_c = reg_w_c[c];
+        }
+        const double knn_margin = (w_tot > 1e-12) ? std::clamp((w_own_c - w_riv_c) / w_tot, -1.0, 1.0) : 1.0;
+        const double boot_local_margin =
+            (w_co_tot > 1e-12) ? std::clamp(2.0 * (w_co_same / w_co_tot) - 1.0, -1.0, 1.0) : knn_margin;
+        train_margin[i] = static_cast<float>(std::clamp(0.5 * boot_local_margin + 0.5 * knn_margin, -1.0, 1.0));
+
+        // 2. Top rival fine regime: geometrically adjacent neighbor weight first, then LOO fine fallback
+        const int fi = static_cast<int>(regime_fine[i]);
+        int best_rf = -1;
+        double w_riv_f = 0.0;
+        for (int c = 0; c < kf_use; ++c) {
+          if (c != fi && reg_w_f[c] > w_riv_f) {
+            w_riv_f = reg_w_f[c];
+            best_rf = c;
+          }
+        }
+        if (best_rf < 0) {
+          double aff_sum_f[64] = {0.0};
+          int aff_cnt_f[64] = {0};
+          for (int b = 0; b < B; ++b) {
+            if (rep_global_lab[b].empty() || rep_k_sub[b] <= 0) continue;
+            const int r = rep_global_lab[b][i];
+            if (r < 0 || r >= rep_k_sub[b]) continue;
+            const size_t row_off = static_cast<size_t>(r) * static_cast<size_t>(kf_use);
+            for (int c = 0; c < kf_use; ++c) {
+              int same = cnt_br_fine[b][row_off + static_cast<size_t>(c)];
+              int denom = tot_b_fine[b][static_cast<size_t>(c)];
+              if (c == fi) {
+                --same;
+                --denom;
+              }
+              if (denom > 0) {
+                aff_sum_f[c] += static_cast<double>(same) / static_cast<double>(denom);
+                aff_cnt_f[c]++;
+              }
+            }
+          }
+          double best_raf = 0.0;
+          for (int c = 0; c < kf_use; ++c) {
+            if (c == fi) continue;
+            const double ac = (aff_cnt_f[c] > 0) ? (aff_sum_f[c] / static_cast<double>(aff_cnt_f[c])) : 0.0;
+            if (ac > best_raf) {
+              best_rf = c;
+              best_raf = ac;
+            }
+          }
+        }
+        if (best_rf < 0) {
+          best_rf = (kf_use >= 2) ? ((fi == 0) ? 1 : 0) : fi;
+        }
+        train_rival_fine[i] = static_cast<uint8_t>(std::clamp(best_rf, 0, 250));
+      }
     }
 
     // Precompute OOF-safe continuous manifold scalars for training rows
@@ -1547,6 +1708,8 @@ public:
     float bridge_score = 0.0f;
     int32_t nearest_id = -1;
     float nearest_d2 = 0.0f;
+    uint8_t reg_rival_fine = 0u;
+    float margin = 1.0f;
   };
 
   void query_topology_batch(const Eigen::MatrixXf& Xq_col_major,
@@ -1604,6 +1767,58 @@ public:
         qt.log_core_dist = std::log1p(dm / std::max(1e-5f, median_core));
         const float local_scale = std::max({1e-5f, core_dist[nn0], 0.25f * median_core});
         qt.bridge_score = std::log1p(d0 / local_scale);
+
+        // Strictly fold-masked neighbor-aggregated bootstrap stability margin (macro coarse)
+        // & top rival regime (micro fine)
+        const bool has_tm = (static_cast<int>(train_margin.size()) == n_rows);
+        const bool has_tr = (static_cast<int>(train_rival_fine.size()) == n_rows);
+        double w_tot = 0.0;
+        double w_boot_m = 0.0;
+        double reg_w_c[64] = {0.0};
+        double reg_w_f[64] = {0.0};
+        const int kc_cap = std::min(std::max(1, k_coarse), 64);
+        const int kf_cap = std::min(std::max(1, k_fine), 64);
+        for (size_t t = 0; t < nbrs.size(); ++t) {
+          const int32_t nid = nbrs[t].id;
+          const float dt = std::sqrt(std::max(0.0f, nbrs[t].dist));
+          const double wt = std::exp(-static_cast<double>(std::max(0.0f, dt - d0)) /
+                                     static_cast<double>(local_scale));
+          w_tot += wt;
+          if (has_tm) w_boot_m += wt * static_cast<double>(train_margin[nid]);
+          const int rc = static_cast<int>(regime_coarse[nid]);
+          if (rc >= 0 && rc < kc_cap) reg_w_c[rc] += wt;
+          const int rf = static_cast<int>(regime_fine[nid]);
+          if (rf >= 0 && rf < kf_cap) reg_w_f[rf] += wt;
+        }
+        const int rc0 = static_cast<int>(qt.reg_coarse);
+        const double w_own_c = (rc0 >= 0 && rc0 < kc_cap) ? reg_w_c[rc0] : w_tot;
+        double w_riv_c = 0.0;
+        for (int c = 0; c < kc_cap; ++c) {
+          if (c == rc0) continue;
+          if (reg_w_c[c] > w_riv_c) w_riv_c = reg_w_c[c];
+        }
+        const double knn_margin = (w_tot > 1e-12) ? std::clamp((w_own_c - w_riv_c) / w_tot, -1.0, 1.0) : 1.0;
+        const double boot_margin = (has_tm && w_tot > 1e-12) ? std::clamp(w_boot_m / w_tot, -1.0, 1.0) : knn_margin;
+        qt.margin = static_cast<float>(std::clamp(0.5 * boot_margin + 0.5 * knn_margin, -1.0, 1.0));
+
+        const int rf0 = static_cast<int>(qt.reg_fine);
+        double w_riv_f = 0.0;
+        int best_riv_f = -1;
+        for (int c = 0; c < kf_cap; ++c) {
+          if (c == rf0) continue;
+          if (reg_w_f[c] > w_riv_f) {
+            w_riv_f = reg_w_f[c];
+            best_riv_f = c;
+          }
+        }
+        if (best_riv_f >= 0) {
+          qt.reg_rival_fine = static_cast<uint8_t>(best_riv_f);
+        } else if (has_tr) {
+          qt.reg_rival_fine = train_rival_fine[nn0];
+        } else {
+          qt.reg_rival_fine = qt.reg_fine;
+        }
+
         out_topo[i] = qt;
         if (out_nbrs) (*out_nbrs)[i] = std::move(nbrs);
       }
@@ -1612,7 +1827,7 @@ public:
 
   // Binary serialization helpers (templated on WriterT / ReaderT matching BinWriter / BufWriter)
   template <typename WriterT>
-  void serialize_to(WriterT& w) const {
+  void serialize_to(WriterT& w, bool include_margin = false) const {
     w.write_bool(active);
     if (!active) return;
     w.write_i32(n_rows);
@@ -1659,10 +1874,14 @@ public:
       w.write_pod_vec(mw);
       w.write_pod_vec(ms);
     }
+    if (include_margin) {
+      w.write_pod_vec(train_margin);
+      w.write_pod_vec(train_rival_fine);
+    }
   }
 
   template <typename ReaderT>
-  void deserialize_from(ReaderT& r) {
+  void deserialize_from(ReaderT& r, bool include_margin = false) {
     reset();
     active = r.read_bool();
     if (!active) return;
@@ -1711,6 +1930,10 @@ public:
         consensus_mst.merges[i] = GenieMST::MergeStep{ml[i], mr[i], mw[i], ms[i]};
       }
       consensus_mst.build_lca_table();
+    }
+    if (include_margin) {
+      r.read_pod_vec(train_margin);
+      r.read_pod_vec(train_rival_fine);
     }
   }
 };

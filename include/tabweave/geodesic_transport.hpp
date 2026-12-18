@@ -40,6 +40,7 @@ struct GLTConfig {
 
   // Optional tunable hyperparameter overrides (< 0 preserves scale-adaptive defaults)
   int n_landmarks = -1;
+  int r_eval = -1;
   int top_k = -1;
   int tangent_dim = -1;
   int emb_dim = -1;
@@ -1932,7 +1933,7 @@ public:
                       (t_shift > 3.5 && med_d2_val > 1.15 * std::max(1e-3, med_d2_oof));
       if (non_iid_shift && cfg.verbose >= 1) {
         math::log_line(cfg.log_fn,
-                       "    [GLT ExtVal] Detected non-IID shift (d2_val=%.3f vs d2_oof=%.3f, loss_val=%.4f vs loss_oof=%.4f) -> enabling ExtVal guard\n",
+                       "    [GLT ExtVal] Detected non-IID shift (d2_val=%.3f vs d2_oof=%.3f, loss_val=%.6f vs loss_oof=%.6f) -> enabling ExtVal guard\n",
                        med_d2_val, med_d2_oof, val_macro_loss, oof_macro_loss);
       }
     }
@@ -2067,7 +2068,7 @@ public:
       for (size_t h = 0; h < heads.size(); ++h) w_str += ", h" + std::to_string(h) + "=" + fmt2(head_weights[h + 1]);
       w_str += "]";
       math::log_line(cfg.log_fn,
-                     "    [GLT C++ %s] Fit %d rows x %d cols (P=%d, TE=%d, cliffs=%d, nom=%d, folds=%d/%d, R_eval=%d) | weights=%s | OOF %s: %.4f (%.2fs)\n",
+                     "    [GLT C++ %s] Fit %d rows x %d cols (P=%d, TE=%d, cliffs=%d, nom=%d, folds=%d/%d, R_eval=%d) | weights=%s | OOF %s: %.6f (%.2fs)\n",
                      tname, n_train, d_cols, P_cont, D_te, M_cliff, C_nom, K_act, K_cv, R_eval, w_str.c_str(),
                      mname, final_m, elapsed_s(Clock::now()));
     }
@@ -2087,7 +2088,8 @@ public:
                                     int verbose = 0, math::LogFn log_fn = nullptr,
                                     const Eigen::MatrixXd* val_anchor_eta_ptr = nullptr,
                                     double step3_ref_metric = -1.0,
-                                    const Eigen::MatrixXd* step3_oof_eta_ptr = nullptr) {
+                                    const Eigen::MatrixXd* step3_oof_eta_ptr = nullptr,
+                                    const GLTConfig* overrides = nullptr) {
     using Clock = std::chrono::steady_clock;
     const auto t_start = Clock::now();
     auto elapsed_s = [&](Clock::time_point now) { return std::chrono::duration<double>(now - t_start).count(); };
@@ -2112,6 +2114,23 @@ public:
     cfg.verbose = verbose;
     cfg.log_fn = log_fn;
     cfg.use_ts_refinement = true;
+    if (overrides) {
+      cfg.n_landmarks = overrides->n_landmarks;
+      cfg.r_eval = overrides->r_eval;
+      cfg.top_k = overrides->top_k;
+      cfg.tangent_dim = overrides->tangent_dim;
+      cfg.emb_dim = overrides->emb_dim;
+      cfg.hidden_dim = overrides->hidden_dim;
+      cfg.max_steps = overrides->max_steps;
+      cfg.metric_lr = overrides->metric_lr;
+      cfg.weight_decay = overrides->weight_decay;
+      cfg.lambda_0 = overrides->lambda_0;
+      cfg.bw_mult = overrides->bw_mult;
+      cfg.max_cliffs = overrides->max_cliffs;
+      cfg.n_heads = overrides->n_heads;
+      cfg.use_manifold_index = overrides->use_manifold_index;
+      cfg.manifold_max_support = overrides->manifold_max_support;
+    }
 
     n_features = shared_grid_spec.n_cols;
     out_dim = (cfg.task == TaskType::Multiclass) ? std::max(2, cfg.num_classes) : 1;
@@ -2272,7 +2291,7 @@ public:
       if (std::isfinite(macro_m) && macro_m > max_ratio * step3_ref_metric) {
         if (cfg.verbose >= 2) {
           math::log_line(cfg.log_fn,
-                         "    [GLT Specialist] Macro OOF %.4f > %.2fx Step3 %.4f -> skipping transport cascade (%.2fs)\n",
+                         "    [GLT Specialist] Macro OOF %.6f > %.2fx Step3 %.6f -> skipping transport cascade (%.2fs)\n",
                          macro_m, max_ratio, step3_ref_metric, elapsed_s(Clock::now()));
         }
         reset();
@@ -4227,8 +4246,12 @@ private:
                                      : (fast_mode ? 384 : (best_mode ? 1024 : 768));
     const int def_R_ev = is_embedded ? (fast_mode ? 2048 : (best_mode ? 6144 : 4096))
                                      : (fast_mode ? 2048 : (best_mode ? 12288 : 12288));
-    const int R_train = std::min(n_train, (cfg.n_landmarks > 0) ? cfg.n_landmarks : def_R_tr);
-    const int R_eval = std::min(n_train, (cfg.n_landmarks > 0) ? std::max(cfg.n_landmarks, R_train) : def_R_ev);
+    int R_eval = std::min(n_train, (cfg.r_eval > 0) ? std::max(64, cfg.r_eval) : def_R_ev);
+    int R_train = std::min(n_train, (cfg.n_landmarks > 0) ? std::max(32, cfg.n_landmarks) : def_R_tr);
+    if (R_train > R_eval) {
+      if (cfg.r_eval > 0 && cfg.n_landmarks <= 0) R_train = R_eval;
+      else R_eval = R_train;
+    }
     R_eval_out = R_eval;
     std::vector<int> lm_train_idx = select_landmarks(R_train);
     std::vector<int> lm_eval_idx = select_landmarks(R_eval);
@@ -4534,7 +4557,7 @@ private:
                                               cfg.use_ts_refinement && cfg.task != TaskType::Regression, sw_ev_ptr);
         Eigen::VectorXd neff_ev(N_ev);
         for (int k = 0; k < N_ev; ++k) neff_ev(k) = neff_oof(eval_rows[k]);
-        math::log_line(cfg.log_fn, "      [GLT Stage %d] r_tang=%d, R_ev=%d, k=%d, s0=%.2f | alpha=%.3f (t=%.2f) | OOF=%.4f | med_Neff=%.1f\n",
+        math::log_line(cfg.log_fn, "      [GLT Stage %d] r_tang=%d, R_ev=%d, k=%d, s0=%.2f | alpha=%.3f (t=%.2f) | OOF=%.6f | med_Neff=%.1f\n",
                        stage_id, r_tang_s, R_eval, top_k_s, s_init_stage, alpha_final, t_stat, hm, median_vec(neff_ev));
       }
 
@@ -4692,7 +4715,7 @@ private:
                                               cfg.use_ts_refinement && cfg.task != TaskType::Regression, sw_ev_ptr);
         Eigen::VectorXd neff_ev(N_ev);
         for (int k = 0; k < N_ev; ++k) neff_ev(k) = neff_oof(eval_rows[k]);
-        math::log_line(cfg.log_fn, "      [GLT Stage 2] pocket r_tang=0, k=%d | alpha=%.3f (t=%.2f) | OOF=%.4f | med_Neff=%.1f\n",
+        math::log_line(cfg.log_fn, "      [GLT Stage 2] pocket r_tang=0, k=%d | alpha=%.3f (t=%.2f) | OOF=%.6f | med_Neff=%.1f\n",
                        std::min(16, std::max(6, R_eval / 8)), alpha3, t3, hm, median_vec(neff_ev));
       }
       if (alpha3 >= 0.01) {

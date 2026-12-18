@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include "tabweave/c_api.h"
 
@@ -48,6 +49,75 @@ void r_tabweave_log_cb(const char* msg) {
     Rprintf("%s", msg);
     R_FlushConsole();
   }
+}
+
+bool apply_extra_options(SEXP s_extra_opts, bool is_glt, void* h, char* err_buf, size_t err_cap) {
+  if (s_extra_opts == R_NilValue) return true;
+  if (TYPEOF(s_extra_opts) != VECSXP) {
+    std::snprintf(err_buf, err_cap, "extra_opts must be a named list.");
+    return false;
+  }
+  int n = LENGTH(s_extra_opts);
+  if (n == 0) return true;
+  SEXP s_names = getAttrib(s_extra_opts, R_NamesSymbol);
+  if (s_names == R_NilValue || LENGTH(s_names) != n) {
+    std::snprintf(err_buf, err_cap, "extra_opts must be a named list with non-empty names.");
+    return false;
+  }
+  for (int i = 0; i < n; ++i) {
+    SEXP s_key = STRING_ELT(s_names, i);
+    const char* key = (s_key == NA_STRING) ? "" : CHAR(s_key);
+    if (!key || !*key) {
+      std::snprintf(err_buf, err_cap, "extra_opts entry %d has an empty name.", i + 1);
+      return false;
+    }
+    SEXP val = VECTOR_ELT(s_extra_opts, i);
+    if (val == R_NilValue || LENGTH(val) == 0) continue;
+    if (LENGTH(val) != 1) {
+      std::snprintf(err_buf, err_cap, "extra_opts$%s must be a scalar.", key);
+      return false;
+    }
+    int tp = TYPEOF(val);
+    if (tp == INTSXP || tp == LGLSXP) {
+      int iv = (tp == INTSXP) ? INTEGER(val)[0] : LOGICAL(val)[0];
+      if (iv == NA_INTEGER || iv == NA_LOGICAL) continue;
+      int rc = is_glt ? glt_set_int_option(static_cast<glt_handle>(h), key, iv)
+                      : tabweave_set_int_option(static_cast<tabweave_handle>(h), key, iv);
+      if (rc == -2) {
+        rc = is_glt ? glt_set_double_option(static_cast<glt_handle>(h), key, static_cast<double>(iv))
+                    : tabweave_set_double_option(static_cast<tabweave_handle>(h), key, static_cast<double>(iv));
+      }
+      if (rc != 0) {
+        std::snprintf(err_buf, err_cap, "Invalid option extra_opts$%s (code %d).", key, rc);
+        return false;
+      }
+    } else if (tp == REALSXP) {
+      double dv = REAL(val)[0];
+      if (ISNA(dv) || !std::isfinite(dv)) {
+        std::snprintf(err_buf, err_cap, "extra_opts$%s must be finite.", key);
+        return false;
+      }
+      int rc = is_glt ? glt_set_double_option(static_cast<glt_handle>(h), key, dv)
+                      : tabweave_set_double_option(static_cast<tabweave_handle>(h), key, dv);
+      if (rc == -2) {
+        if (dv < -2e9 || dv > 2e9) {
+          std::snprintf(err_buf, err_cap, "extra_opts$%s integer value out of range.", key);
+          return false;
+        }
+        int iv = static_cast<int>(std::llround(dv));
+        rc = is_glt ? glt_set_int_option(static_cast<glt_handle>(h), key, iv)
+                    : tabweave_set_int_option(static_cast<tabweave_handle>(h), key, iv);
+      }
+      if (rc != 0) {
+        std::snprintf(err_buf, err_cap, "Invalid option extra_opts$%s (code %d).", key, rc);
+        return false;
+      }
+    } else {
+      std::snprintf(err_buf, err_cap, "extra_opts$%s must be numeric, integer, or logical.", key);
+      return false;
+    }
+  }
+  return true;
 }
 
 } // namespace
@@ -122,7 +192,7 @@ SEXP r_tabweave_train(SEXP s_x_train, SEXP s_y_train, SEXP s_x_val,
                       SEXP s_task, SEXP s_stage, SEXP s_num_classes,
                       SEXP s_n_threads, SEXP s_seed, SEXP s_params,
                       SEXP s_verbose, SEXP s_use_ts, SEXP s_weights,
-                      SEXP s_cat_cols, SEXP s_y_val) {
+                      SEXP s_cat_cols, SEXP s_y_val, SEXP s_extra_opts) {
   if (!isMatrix(s_x_train) || TYPEOF(s_x_train) != REALSXP) {
     error("X_train must be a numeric double matrix.");
   }
@@ -244,6 +314,13 @@ SEXP r_tabweave_train(SEXP s_x_train, SEXP s_y_train, SEXP s_x_val,
   }
   tabweave_set_metric(h, use_ts);
   tabweave_set_verbose(h, verbose_val, (verbose_val > 0) ? r_tabweave_log_cb : nullptr);
+  {
+    char err_buf[256] = {};
+    if (!apply_extra_options(s_extra_opts, false, h, err_buf, sizeof(err_buf))) {
+      UNPROTECT(3);
+      error("%s", err_buf);
+    }
+  }
 
   const double* w_ptr = (s_w != R_NilValue) ? REAL(s_w) : nullptr;
   int rc_fit = 0;
@@ -584,7 +661,7 @@ SEXP r_glt_train(SEXP s_x_train, SEXP s_y_train, SEXP s_x_val,
                  SEXP s_task, SEXP s_num_classes,
                  SEXP s_n_threads, SEXP s_seed, SEXP s_params,
                  SEXP s_verbose, SEXP s_use_ts, SEXP s_weights,
-                 SEXP s_cat_cols, SEXP s_y_val) {
+                 SEXP s_cat_cols, SEXP s_y_val, SEXP s_extra_opts) {
   if (!isMatrix(s_x_train) || TYPEOF(s_x_train) != REALSXP) {
     error("X_train must be a numeric double matrix.");
   }
@@ -673,6 +750,13 @@ SEXP r_glt_train(SEXP s_x_train, SEXP s_y_train, SEXP s_x_val,
   }
   glt_set_metric(h, use_ts);
   glt_set_verbose(h, verbose_val, (verbose_val > 0) ? r_tabweave_log_cb : nullptr);
+  {
+    char err_buf[256] = {};
+    if (!apply_extra_options(s_extra_opts, true, h, err_buf, sizeof(err_buf))) {
+      UNPROTECT(3);
+      error("%s", err_buf);
+    }
+  }
 
   const double* w_ptr = (s_w != R_NilValue) ? REAL(s_w) : nullptr;
   int rc_fit = 0;

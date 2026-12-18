@@ -69,6 +69,59 @@ struct ModelConfig {
   double time_limit_sec = 0.0; // <= 0 = unlimited
   bool surrogate_mode = false;
   int manifold_max_support = 65536; // Max indexed rows for shared ConsensusGenieManifold (subsampled above this)
+
+  // Stage 1 (SmoothBase) overrides (< 0 preserves defaults)
+  double smooth_nystrom_mult = -1.0;
+  int smooth_force_kernel = -1; // -1 = auto, 0 = off, 1 = force on
+  double smooth_lambda_mult = -1.0;
+  int smooth_max_pairs = -1;
+
+  // Stage 2 (Wave 1 Trees) overrides (< 0 preserves defaults)
+  double slope_lr = -1.0;
+  double lambda_slope = -1.0;
+  double min_child_hess = -1.0;
+  int tree_patience = -1;
+  int allow_dual_stream = -1; // -1 = auto, 0 = off, 1 = on
+
+  // Stage 3 (Neural Trunks) overrides (< 0 preserves defaults)
+  int nn_n_layers = -1;
+  int nn_max_epochs = -1;
+  int nn_patience = -1;
+  int nn_batch_size = -1;
+  int nn_ple_bins = -1;
+  int nn_periodic_k_freq = -1;
+  double nn_label_smoothing = -1.0;
+  double nn_adam_beta2 = -1.0;
+  int nn_allow_cycle2 = -1; // -1 = auto, 0 = off, 1 = on
+  int nn_use_qnorm = -1;    // -1 = auto, 0 = off, 1 = on
+
+  // Stage 4a (Embedded GLT) overrides (< 0 preserves defaults)
+  int glt_mode = -1; // -1 = auto, 0 = off, 1 = fast, 2 = full
+  int glt_n_landmarks = -1;
+  int glt_r_eval = -1;
+  int glt_top_k = -1;
+  int glt_tangent_dim = -1;
+  int glt_emb_dim = -1;
+  int glt_hidden_dim = -1;
+  int glt_max_steps = -1;
+  double glt_metric_lr = -1.0;
+  double glt_weight_decay = -1.0;
+  double glt_lambda_0 = -1.0;
+  double glt_bw_mult = -1.0;
+  int glt_max_cliffs = -1;
+  int glt_n_heads = -1;
+  int glt_use_manifold_index = -1; // -1 = auto (on), 0 = off, 1 = on
+  int glt_manifold_max_support = -1;
+
+  // Stage 4b (Wave 2 Refine, FinalBlend & Calibration) overrides (< 0 preserves defaults)
+  int refine_n_rounds = -1;
+  double refine_lr_mult = -1.0;
+  double blend_t_mult = -1.0;
+  double blend_pen_mult = -1.0;
+  int blend_prior_mode = -1; // -1/0 = sequential w_prior, 1 = unanchored (shrink toward 0)
+  double blend_gate_max = -1.0;
+  double blend_w_max = -1.0;
+  int cal_mode = -1; // -1 = auto, 0 = off, 1 = temp-scale only, 2 = allow affine/beta cal
 };
 
 class TabWeaveModel {
@@ -94,6 +147,7 @@ public:
   bool refine_uses_sigma_dir = false;
   bool refine_uses_glt = false;
   bool refine_uses_manifold = false;
+  bool refine_uses_manifold_margin = false;
   bool manifold_uses_psi_nn = false;
   int manifold_psi_nn_src = 0;
   int manifold_psi_cols = 0;
@@ -243,6 +297,7 @@ public:
     refine_uses_sigma_dir = false;
     refine_uses_glt = false;
     refine_uses_manifold = false;
+    refine_uses_manifold_margin = false;
     manifold_uses_psi_nn = false;
     manifold_psi_nn_src = 0;
     manifold_psi_cols = 0;
@@ -373,7 +428,9 @@ public:
     const bool force_kern_surr = cfg.surrogate_mode && (cfg.task == TaskType::Regression);
     anchor.fit(grid_spec, train_grid, y_train, cfg.task, out_dim, cfg.seed, use_ts, w_ptr, nys_bw, force_kern_surr,
                dup_clustered ? &shared_fold_of : nullptr, dup_clustered ? k_cv_shared : -1,
-               has_ext_val ? &val_grid : nullptr);
+               has_ext_val ? &val_grid : nullptr,
+               cfg.smooth_nystrom_mult, cfg.smooth_force_kernel,
+               cfg.smooth_lambda_mult, cfg.smooth_max_pairs);
     if (dup_clustered && cfg.verbose >= 1) {
       math::log_line(cfg.log_fn,
                      "    [TabWeave C++ %s] Detected near-duplicate entity clusters -> using grouped %d-fold CV (%d/%d rows in %d groups)\n",
@@ -403,7 +460,7 @@ public:
     if (cfg.verbose >= 1) {
       double s1_m = math::compute_eval_metric(cfg.task, n_train, out_dim, anchor.train_loo_eta.data(), y_train, use_ts, w_ptr);
       math::log_line(cfg.log_fn,
-                     "    [TabWeave C++ %s] Step 1/%d (SmoothBase) | basis=%d (kern=%d, pairs=%d) | OOB %s: %.4f (%.3fs)\n",
+                     "    [TabWeave C++ %s] Step 1/%d (SmoothBase) | basis=%d (kern=%d, pairs=%d) | OOB %s: %.6f (%.3fs)\n",
                      tname, total_steps, anchor.p_total, anchor.n_kernel_cols,
                      static_cast<int>(anchor.pairs.size()), mname, s1_m, t_anchor);
     }
@@ -569,6 +626,21 @@ public:
     if (std::isfinite(cfg.regime_alpha) && cfg.regime_alpha >= 0.0) {
       leaf_cfg.regime_alpha = std::clamp(cfg.regime_alpha, 0.0, 2.0);
     }
+    if (std::isfinite(cfg.slope_lr) && cfg.slope_lr > 0.0) {
+      leaf_cfg.slope_lr = std::clamp(cfg.slope_lr, 1e-4, 1.0);
+    }
+    if (std::isfinite(cfg.lambda_slope) && cfg.lambda_slope > 0.0) {
+      leaf_cfg.lambda_slope = std::clamp(cfg.lambda_slope, 1e-3, 1e4);
+    }
+    if (std::isfinite(cfg.min_child_hess) && cfg.min_child_hess > 0.0) {
+      leaf_cfg.min_child_hess = std::clamp(cfg.min_child_hess, 1e-3, 1e4);
+    }
+    if (cfg.tree_patience > 0) {
+      leaf_cfg.patience = std::clamp(cfg.tree_patience, 2, 200);
+    }
+    if (cfg.allow_dual_stream >= 0) {
+      leaf_cfg.allow_dual_stream = (cfg.allow_dual_stream != 0);
+    }
 
     // Preset v0.2 ablation: Plain Scalar Histogram Trees
     if (cfg.stage == AblationStage::Stage2_PlainTrees) {
@@ -595,7 +667,7 @@ public:
       if (cfg.verbose >= 1) {
         double s2_m = math::compute_eval_metric(cfg.task, n_train, out_dim, w1.train_oob_eta.data(), y_train, use_ts, w_ptr);
         math::log_line(cfg.log_fn,
-                       "    [TabWeave C++ %s] Step 2/2 (PlainTrees) | rounds=%d | blend=[base=%.2f, res=%.2f, dir=%.2f] | OOB %s: %.4f (%.3fs)\n",
+                       "    [TabWeave C++ %s] Step 2/2 (PlainTrees) | rounds=%d | blend=[base=%.2f, res=%.2f, dir=%.2f] | OOB %s: %.6f (%.3fs)\n",
                        tname, w1.best_rounds, wave1_leaf.w_base, wave1_leaf.w_A, wave1_leaf.w_B,
                        mname, s2_m, t_for);
       }
@@ -645,13 +717,13 @@ public:
       if (non_iid_shift) {
         double s3_v = math::compute_eval_metric(cfg.task, n_val, out_dim, w1.val_eta.data(), y_val, use_ts, nullptr);
         math::log_line(cfg.log_fn,
-                       "    [TabWeave C++ %s] Step 2/%d (SlopeTrees [ExtVal]) | rounds=%d | blend=[base=%.2f, res=%.2f, dir=%.2f] | ExtVal %s: %.4f (%.3fs)\n",
+                       "    [TabWeave C++ %s] Step 2/%d (SlopeTrees [ExtVal]) | rounds=%d | blend=[base=%.2f, res=%.2f, dir=%.2f] | ExtVal %s: %.6f (%.3fs)\n",
                        tname, total_steps, w1.best_rounds, wave1_leaf.w_base, wave1_leaf.w_A, wave1_leaf.w_B,
                        mname, s3_v, t_for);
       } else {
         double s3_m = math::compute_eval_metric(cfg.task, n_train, out_dim, w1.train_oob_eta.data(), y_train, use_ts, w_ptr);
         math::log_line(cfg.log_fn,
-                       "    [TabWeave C++ %s] Step 2/%d (SlopeTrees) | rounds=%d | blend=[base=%.2f, res=%.2f, dir=%.2f] | OOB %s: %.4f (%.3fs)\n",
+                       "    [TabWeave C++ %s] Step 2/%d (SlopeTrees) | rounds=%d | blend=[base=%.2f, res=%.2f, dir=%.2f] | OOB %s: %.6f (%.3fs)\n",
                        tname, total_steps, w1.best_rounds, wave1_leaf.w_base, wave1_leaf.w_A, wave1_leaf.w_B,
                        mname, s3_m, t_for);
       }
@@ -878,6 +950,47 @@ public:
       t_cfg.dropout_mult = dm;
       dt_cfg.dropout_mult = dm;
     }
+    if (cfg.nn_n_layers > 0) {
+      int nl = std::clamp(cfg.nn_n_layers, 1, 4);
+      t_cfg.n_layers = nl;
+      dt_cfg.n_layers = nl;
+    }
+    if (cfg.nn_allow_cycle2 >= 0) {
+      dt_cfg.allow_cycle2 = (cfg.nn_allow_cycle2 != 0);
+    }
+    if (cfg.nn_max_epochs > 0) {
+      int ep = std::clamp(cfg.nn_max_epochs, 4, 400);
+      t_cfg.max_epochs = ep;
+      dt_cfg.max_epochs = ep;
+      dt_cfg.cycle1_epochs_cfg = dt_cfg.allow_cycle2 ? std::max(4, (ep * 2 + 1) / 3) : ep;
+    }
+    if (cfg.nn_patience > 0) {
+      int pat = std::clamp(cfg.nn_patience, 2, 400);
+      t_cfg.patience = pat;
+      dt_cfg.patience = pat;
+    }
+    if (cfg.nn_batch_size > 0) {
+      int bs = std::clamp(cfg.nn_batch_size, 16, 4096);
+      t_cfg.batch_size = bs;
+      dt_cfg.batch_size = bs;
+    }
+    if (cfg.nn_ple_bins > 0) {
+      dt_cfg.ple_bins = std::clamp(cfg.nn_ple_bins, 2, 64);
+    }
+    if (cfg.nn_periodic_k_freq > 0) {
+      dt_cfg.periodic_k_freq = std::clamp(cfg.nn_periodic_k_freq, 2, 32);
+    }
+    if (std::isfinite(cfg.nn_label_smoothing) && cfg.nn_label_smoothing >= 0.0) {
+      dt_cfg.label_smoothing = std::clamp(cfg.nn_label_smoothing, 0.0, 0.25);
+    }
+    if (std::isfinite(cfg.nn_adam_beta2) && cfg.nn_adam_beta2 > 0.0) {
+      double b2 = std::clamp(cfg.nn_adam_beta2, 0.8, 0.9999);
+      t_cfg.adam_beta2 = b2;
+      dt_cfg.adam_beta2 = b2;
+    }
+    if (cfg.nn_use_qnorm >= 0) {
+      dt_cfg.use_qnorm = (cfg.nn_use_qnorm != 0);
+    }
 
     TrunkFitResult tr_res, dir_res;
     Eigen::MatrixXd eta_s3_combined = w1_aligned_oob;
@@ -967,6 +1080,12 @@ public:
         out_obv_cfg.learning_rate = 0.035;
         out_obv_cfg.lambda_level = std::max(out_obv_cfg.lambda_level, 5.0);
         out_obv_cfg.patience = 28;
+      }
+      if (cfg.tree_patience > 0) {
+        out_obv_cfg.patience = std::clamp(cfg.tree_patience, 2, 200);
+      }
+      if (cfg.allow_dual_stream >= 0) {
+        out_obv_cfg.allow_dual_stream = (cfg.allow_dual_stream != 0);
       }
       if (has_ext_val) {
         out_obv_ext.grid = &val_grid;
@@ -1153,15 +1272,17 @@ public:
       const char* eval_lbl = non_iid_shift ? "ExtVal" : "OOB";
       if (s2_saturated) {
         math::log_line(cfg.log_fn,
-                       "    [TabWeave C++ %s] Step 3/%d (TabM-Dual) | skipped-saturated | %s %s: %.4f (%.3fs)\n",
+                       "    [TabWeave C++ %s] Step 3/%d (TabM-Dual) | skipped-saturated | %s %s: %.6f (%.3fs)\n",
                        tname, total_steps, eval_lbl, mname, s4_m, t_trunk);
       } else {
         const char* mtl_tag = (tr_res.used_metal || dir_res.used_metal) ? " [Metal]" : "";
+        const int res_max_ep = (tr_res.max_epochs > 0) ? tr_res.max_epochs : t_cfg.max_epochs;
+        const int dir_max_ep = (dir_res.max_epochs > 0) ? dir_res.max_epochs : dt_cfg.max_epochs;
         math::log_line(cfg.log_fn,
-                       "    [TabWeave C++ %s] Step 3/%d (TabM-Dual%s) | res=%d/%d(ep=%d), dir=%d/%d(ep=%d, w_dir=%.2f), d_in=%d/%d, H=%d/%d | %s %s: %.4f (%.3fs)\n",
+                       "    [TabWeave C++ %s] Step 3/%d (TabM-Dual%s) | res=%d/%d(ep=%d/%d/%d), dir=%d/%d(ep=%d/%d/%d, w_dir=%.2f), d_in=%d/%d, H=%d/%d | %s %s: %.6f (%.3fs)\n",
                        tname, total_steps, mtl_tag,
-                       tr_res.active_folds, trunk.k_folds, tr_res.avg_best_epoch,
-                       dir_res.active_folds, direct_trunk.k_folds, dir_res.avg_best_epoch,
+                       tr_res.active_folds, trunk.k_folds, tr_res.avg_best_epoch, tr_res.avg_ran_epochs, res_max_ep,
+                       dir_res.active_folds, direct_trunk.k_folds, dir_res.avg_best_epoch, dir_res.avg_ran_epochs, dir_max_ep,
                        s3_dir_blend, trunk.d_in, direct_trunk.d_in, trunk.H, direct_trunk.H, eval_lbl, mname, s4_m, t_trunk);
       }
     }
@@ -1170,7 +1291,7 @@ public:
                          ? math::compute_eval_metric(cfg.task, n_val, out_dim, val_dir_eta.data(), y_val, use_ts, nullptr)
                          : eval_active_metric(dir_res.train_oob_eta);
       math::log_line(cfg.log_fn,
-                     "      [TabM-Dual] DirectTabM standalone %s %s: %.4f | paired-t blend gate: w_dir=%.2f (%s)\n",
+                     "      [TabM-Dual] DirectTabM standalone %s %s: %.6f | paired-t blend gate: w_dir=%.2f (%s)\n",
                      non_iid_shift ? "ExtVal" : "OOB", mname, dir_m, s3_dir_blend, (s3_dir_blend > 1e-9) ? "accepted" : "rejected");
     }
     auto compute_blended_nn_std = [&](double w_r, double w_d) -> Eigen::VectorXd {
@@ -1241,19 +1362,45 @@ public:
 
     const bool large_fast_glt = (n_train > 25000 &&
                                  (cfg.task != TaskType::Multiclass || out_dim <= 32) && eff_preset != 1);
-    const bool try_glt = (!s2_saturated) && (!time_expired()) && (n_train >= 40) &&
-                         ((n_train <= 25000 && !(eff_preset == 1 && n_train > 8000)) || large_fast_glt);
+    bool try_glt = (!s2_saturated) && (!time_expired()) && (n_train >= 40) &&
+                   ((n_train <= 25000 && !(eff_preset == 1 && n_train > 8000)) || large_fast_glt);
+    int glt_preset = large_fast_glt ? 1 : eff_preset;
+    if (cfg.glt_mode == 0) {
+      try_glt = false;
+    } else if (cfg.glt_mode == 1) {
+      try_glt = (!s2_saturated) && (!time_expired()) && (n_train >= 40);
+      glt_preset = 1;
+    } else if (cfg.glt_mode == 2) {
+      try_glt = (!s2_saturated) && (!time_expired()) && (n_train >= 40);
+      glt_preset = (eff_preset == 2) ? 2 : 0;
+    }
     if (try_glt) {
       double glt_rem_sec = has_deadline ? std::max(0.1, std::chrono::duration<double>(deadline - Clock::now()).count()) : 0.0;
       double glt_budget = has_deadline ? std::max(0.1, std::min(15.0, glt_rem_sec * 0.35)) : 0.0;
-      const int glt_preset = large_fast_glt ? 1 : eff_preset;
       const double step3_glt_ref = (n_train >= 4000 && !non_iid_shift) ? eval_active_metric(eta_s3_combined) : -1.0;
+      GLTConfig glt_ov;
+      glt_ov.n_landmarks = cfg.glt_n_landmarks;
+      glt_ov.r_eval = cfg.glt_r_eval;
+      glt_ov.top_k = cfg.glt_top_k;
+      glt_ov.tangent_dim = cfg.glt_tangent_dim;
+      glt_ov.emb_dim = cfg.glt_emb_dim;
+      glt_ov.hidden_dim = cfg.glt_hidden_dim;
+      glt_ov.max_steps = cfg.glt_max_steps;
+      glt_ov.metric_lr = cfg.glt_metric_lr;
+      glt_ov.weight_decay = cfg.glt_weight_decay;
+      glt_ov.lambda_0 = cfg.glt_lambda_0;
+      glt_ov.bw_mult = cfg.glt_bw_mult;
+      glt_ov.max_cliffs = cfg.glt_max_cliffs;
+      glt_ov.n_heads = cfg.glt_n_heads;
+      glt_ov.use_manifold_index = (cfg.glt_use_manifold_index < 0) ? true : (cfg.glt_use_manifold_index != 0);
+      glt_ov.manifold_max_support = (cfg.glt_manifold_max_support > 0) ? cfg.glt_manifold_max_support : 16384;
       glt_res = glt_specialist.fit_embedded(
           cfg.task, out_dim, active_threads, cfg.seed + 41, glt_preset,
           grid_spec, train_grid, y_train, n_train,
           shared_fold_of, k_cv_shared, K_act, anchor.train_loo_eta, w_ptr,
           has_ext_val ? &val_grid : nullptr, glt_budget, cfg.verbose, cfg.log_fn,
-          has_ext_val ? &val_base_eta : nullptr, step3_glt_ref, &eta_s3_combined);
+          has_ext_val ? &val_base_eta : nullptr, step3_glt_ref, &eta_s3_combined,
+          &glt_ov);
       if (glt_res.active || glt_res.res_active) {
         const bool compact_glt = (!non_iid_shift) && (K_act < k_cv_shared) && !eval_rows_act.empty();
         const int gN = non_iid_shift ? n_val : (compact_glt ? static_cast<int>(eval_rows_act.size()) : n_train);
@@ -1457,8 +1604,8 @@ public:
         }
       }
 
-      if (time_expired()) {
-        stopped_early_by_time_limit = true;
+      if (time_expired() || cfg.refine_n_rounds == 0) {
+        if (time_expired()) stopped_early_by_time_limit = true;
         wave2_rounds = 0;
         refine_n_cols = 0;
         refine_lat_cols = 0;
@@ -1506,7 +1653,7 @@ public:
                                                       : ((refine_psi_nn_src == 2) ? &dir_res.train_psi_nn : nullptr);
 
         // Build shared supervised-denoised ConsensusGenieManifold for RefineTrees & UncertaintyHead
-        Eigen::VectorXd mf_log_core_tr, mf_bridge_tr, mf_bres_tr;
+        Eigen::VectorXd mf_log_core_tr, mf_bridge_tr, mf_bres_tr, mf_margin_tr, mf_rival_bres_tr;
         std::vector<uint8_t> mf_reg_c_tr, mf_reg_f_tr;
         const int eff_n_mf = dup_clustered ? dup_n_groups : n_train;
         const bool try_manifold = (!dup_clustered) && (eff_n_mf >= 300) &&
@@ -1606,6 +1753,8 @@ public:
               mf_log_core_tr.resize(n_train);
               mf_bridge_tr.resize(n_train);
               mf_bres_tr.resize(n_train);
+              mf_margin_tr.resize(n_train);
+              mf_rival_bres_tr.resize(n_train);
               mf_ood_tr.resize(n_train);
               mf_reg_c_tr.resize(n_train);
               mf_reg_f_tr.resize(n_train);
@@ -1613,7 +1762,13 @@ public:
                 const auto& qt = topo_tr[i];
                 mf_log_core_tr(i) = static_cast<double>(qt.log_core_dist);
                 mf_bridge_tr(i) = static_cast<double>(qt.bridge_score);
-                mf_ood_tr(i) = static_cast<double>(qt.bridge_score) + 0.35 * static_cast<double>(qt.log_core_dist);
+                mf_margin_tr(i) = static_cast<double>(qt.margin);
+                const double amb = manifold_index.has_margin_stats()
+                                       ? std::clamp(1.0 - static_cast<double>(qt.margin), 0.0, 2.0)
+                                       : 0.0;
+                mf_ood_tr(i) = static_cast<double>(qt.bridge_score) +
+                               0.35 * static_cast<double>(qt.log_core_dist) +
+                               0.50 * amb;
                 mf_reg_c_tr[i] = qt.reg_coarse;
                 mf_reg_f_tr[i] = qt.reg_fine;
                 int f = shared_fold_of[i];
@@ -1624,6 +1779,14 @@ public:
                   mf_bres_tr(i) = s_oof / (c_oof + 8.0);
                 } else {
                   mf_bres_tr(i) = 0.0;
+                }
+                int rb = static_cast<int>(qt.reg_rival_fine);
+                if (rb >= 0 && rb < kf && f >= 0 && f < k_cv_shared) {
+                  double s_oof = tot_r_sum[rb] - fold_r_sum[f][rb];
+                  double c_oof = std::max(0.0, tot_r_cnt[rb] - fold_r_cnt[f][rb]);
+                  mf_rival_bres_tr(i) = s_oof / (c_oof + 8.0);
+                } else {
+                  mf_rival_bres_tr(i) = 0.0;
                 }
               }
               // OOF basin-signal gate: only inject Genie micro-regimes into RefineTrees when
@@ -1685,6 +1848,7 @@ public:
               const double mf_t_req = (cfg.task == TaskType::Multiclass) ? 1.10 : 1.35;
               if (mf_t_stat >= mf_t_req) {
                 refine_uses_manifold = true;
+                refine_uses_manifold_margin = manifold_index.has_margin_stats();
               }
               if (cfg.verbose >= 2) {
                 math::log_line(cfg.log_fn,
@@ -1706,7 +1870,9 @@ public:
             &refine_lat_cols,
             refine_uses_manifold ? &mf_log_core_tr : nullptr,
             refine_uses_manifold ? &mf_bridge_tr : nullptr,
-            refine_uses_manifold ? &mf_bres_tr : nullptr);
+            refine_uses_manifold ? &mf_bres_tr : nullptr,
+            (refine_uses_manifold && refine_uses_manifold_margin) ? &mf_margin_tr : nullptr,
+            (refine_uses_manifold && refine_uses_manifold_margin) ? &mf_rival_bres_tr : nullptr);
         refine_lat_spec.fit_subsampled(X_lat_tr.data(), n_train, refine_lat_cols, 128, 65536);
         EncodedGrid refine_train_grid = assemble_refine_grid(
             train_grid, X_lat_tr, n_train, refine_grid_spec,
@@ -1743,6 +1909,14 @@ public:
         w2_cfg.lambda_level = lerp_d(10.0, 6.0, std::min(1.0, u_log * 4.0));
         w2_cfg.lambda_slope = lerp_d(24.0, 16.0, std::min(1.0, u_log * 4.0));
         w2_cfg.patience = static_cast<int>(std::lround(lerp_d(14.0, 18.0, std::min(1.0, u_log * 1.75))));
+        if (cfg.refine_n_rounds > 0) {
+          w2_cfg.n_rounds = std::clamp(cfg.refine_n_rounds, 10, 2000);
+        }
+        if (std::isfinite(cfg.refine_lr_mult) && cfg.refine_lr_mult > 0.0) {
+          const double rlm = std::clamp(cfg.refine_lr_mult, 0.1, 10.0);
+          w2_cfg.learning_rate = std::clamp(w2_cfg.learning_rate * rlm, 1e-4, 0.5);
+          w2_cfg.slope_lr = std::clamp(w2_cfg.slope_lr * rlm, 1e-4, 0.5);
+        }
         if (has_deadline) {
           w2_cfg.has_deadline = true;
           w2_cfg.deadline = deadline;
@@ -1757,11 +1931,13 @@ public:
           val_psi_w2 = refine_psi_nn_v ? refine_psi_nn_v : &val_psi;
           Eigen::MatrixXd vd_glt_rel;
           if (refine_uses_glt) vd_glt_rel = (val_base_eta + d_glt_val) - w1_aligned_val;
-          Eigen::VectorXd mf_lc_va, mf_br_va, mf_bres_va;
+          Eigen::VectorXd mf_lc_va, mf_br_va, mf_bres_va, mf_marg_va, mf_rbres_va;
           std::vector<uint8_t> mf_rc_va, mf_rf_va;
           if (refine_uses_manifold && manifold_index.active) {
             query_manifold_features_for_grid(val_grid, n_val, refine_psi_nn_v,
-                                             &mf_lc_va, &mf_br_va, &mf_bres_va, &mf_rc_va, &mf_rf_va, nullptr);
+                                             &mf_lc_va, &mf_br_va, &mf_bres_va, &mf_rc_va, &mf_rf_va, nullptr,
+                                             refine_uses_manifold_margin ? &mf_marg_va : nullptr,
+                                             refine_uses_manifold_margin ? &mf_rbres_va : nullptr);
           }
           std::vector<double> X_lat_va = build_refine_latent_matrix(
               n_val, val_psi, refine_psi_nn_v, w1_val_u, w1_val_std,
@@ -1772,7 +1948,9 @@ public:
               nullptr,
               refine_uses_manifold ? &mf_lc_va : nullptr,
               refine_uses_manifold ? &mf_br_va : nullptr,
-              refine_uses_manifold ? &mf_bres_va : nullptr);
+              refine_uses_manifold ? &mf_bres_va : nullptr,
+              (refine_uses_manifold && refine_uses_manifold_margin) ? &mf_marg_va : nullptr,
+              (refine_uses_manifold && refine_uses_manifold_margin) ? &mf_rbres_va : nullptr);
           DualFeatureGrid dummy_ref_spec;
           refine_val_grid = assemble_refine_grid(val_grid, X_lat_va, n_val, dummy_ref_spec,
                                                  refine_uses_manifold ? &mf_rc_va : nullptr,
@@ -1858,7 +2036,7 @@ public:
                         ? math::compute_eval_metric(cfg.task, n_val, out_dim, cons_val_eta.data(), y_val, use_ts, nullptr)
                         : eval_active_metric(cons_oob_eta);
       math::log_line(cfg.log_fn,
-                     "    [TabWeave C++ %s] Step 4/4 (FinalBlend) | refine=(obv=%d,ref=%d,glt=%d,rglt=%d), w=[%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,glt=%.2f,rglt=%.2f], gate=%+.2f, ngate=%+.2f | %s %s: %.4f (%.3fs)\n",
+                     "    [TabWeave C++ %s] Step 4/4 (FinalBlend) | refine=(obv=%d,ref=%d,glt=%d,rglt=%d), w=[%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,glt=%.2f,rglt=%.2f], gate=%+.2f, ngate=%+.2f | %s %s: %.6f (%.3fs)\n",
                      tname, wave1_obv_rounds, wave2_rounds, glt_specialist_active ? 1 : 0, glt_res_active ? 1 : 0,
                      cons_w[0], cons_w[1], cons_w[2], cons_w[3], cons_w[4], cons_w[5], cons_w_glt, cons_w_glt_res,
                      cons_w_gate, cons_w_neff_gate,
@@ -1880,6 +2058,7 @@ public:
       if (!keep_mf_w2 && !keep_mf_unc) {
         manifold_index.reset();
         refine_uses_manifold = false;
+        refine_uses_manifold_margin = false;
         manifold_uses_psi_nn = false;
         manifold_psi_nn_src = 0;
         manifold_psi_cols = 0;
@@ -2283,13 +2462,17 @@ private:
                                         Eigen::VectorXd* out_basin_res,
                                         std::vector<uint8_t>* out_reg_c,
                                         std::vector<uint8_t>* out_reg_f,
-                                        Eigen::VectorXd* out_ood) const {
+                                        Eigen::VectorXd* out_ood,
+                                        Eigen::VectorXd* out_margin = nullptr,
+                                        Eigen::VectorXd* out_rival_basin_res = nullptr) const {
     if (out_log_core) out_log_core->setZero(N);
     if (out_bridge) out_bridge->setZero(N);
     if (out_basin_res) out_basin_res->setZero(N);
     if (out_reg_c) out_reg_c->assign(N, 0u);
     if (out_reg_f) out_reg_f->assign(N, 0u);
     if (out_ood) out_ood->setZero(N);
+    if (out_margin) out_margin->setZero(N);
+    if (out_rival_basin_res) out_rival_basin_res->setZero(N);
     if (!manifold_index.active || N <= 0) return;
 
     Eigen::MatrixXf X_mf = build_manifold_coords(src_grid, N, psi_nn_mat);
@@ -2302,12 +2485,24 @@ private:
       const auto& qt = topo[i];
       if (out_log_core) (*out_log_core)(i) = static_cast<double>(qt.log_core_dist);
       if (out_bridge) (*out_bridge)(i) = static_cast<double>(qt.bridge_score);
-      if (out_ood) (*out_ood)(i) = static_cast<double>(qt.bridge_score) + 0.35 * static_cast<double>(qt.log_core_dist);
+      if (out_ood) {
+        const double amb = manifold_index.has_margin_stats()
+                               ? std::clamp(1.0 - static_cast<double>(qt.margin), 0.0, 2.0)
+                               : 0.0;
+        (*out_ood)(i) = static_cast<double>(qt.bridge_score) +
+                        0.35 * static_cast<double>(qt.log_core_dist) +
+                        0.50 * amb;
+      }
       if (out_reg_c) (*out_reg_c)[i] = qt.reg_coarse;
       if (out_reg_f) (*out_reg_f)[i] = qt.reg_fine;
       if (out_basin_res) {
         int b = static_cast<int>(qt.reg_fine);
         (*out_basin_res)(i) = (b >= 0 && b < kf) ? manifold_basin_res[b] : 0.0;
+      }
+      if (out_margin) (*out_margin)(i) = static_cast<double>(qt.margin);
+      if (out_rival_basin_res) {
+        int rb = static_cast<int>(qt.reg_rival_fine);
+        (*out_rival_basin_res)(i) = (rb >= 0 && rb < kf) ? manifold_basin_res[rb] : 0.0;
       }
     }
   }
@@ -2324,7 +2519,9 @@ private:
                                                  int* out_n_lat = nullptr,
                                                  const Eigen::VectorXd* mf_log_core_vec = nullptr,
                                                  const Eigen::VectorXd* mf_bridge_vec = nullptr,
-                                                 const Eigen::VectorXd* mf_basin_res_vec = nullptr) const {
+                                                 const Eigen::VectorXd* mf_basin_res_vec = nullptr,
+                                                 const Eigen::VectorXd* mf_margin_vec = nullptr,
+                                                 const Eigen::VectorXd* mf_rival_bres_vec = nullptr) const {
     int q0 = static_cast<int>(psi0_mat.cols());
     int qn = (refine_uses_psi_nn && psi_nn_mat) ? static_cast<int>(psi_nn_mat->cols()) : 0;
     int qu = static_cast<int>(u_mat.cols());
@@ -2339,7 +2536,12 @@ private:
                mf_log_core_vec->size() == N && mf_bridge_vec->size() == N && mf_basin_res_vec->size() == N)
                   ? 3
                   : 0;
-    int lat_cols = q0 + qn + qu + qs + qsr + qsd + qglt + qmf;
+    int qmf_m = (refine_uses_manifold && refine_uses_manifold_margin &&
+                 mf_margin_vec && mf_rival_bres_vec &&
+                 mf_margin_vec->size() == N && mf_rival_bres_vec->size() == N)
+                    ? 2
+                    : 0;
+    int lat_cols = q0 + qn + qu + qs + qsr + qsd + qglt + qmf + qmf_m;
     if (out_n_lat) *out_n_lat = lat_cols;
     std::vector<double> buf(static_cast<size_t>(N) * static_cast<size_t>(std::max(1, lat_cols)), 0.0);
     if (N <= 0 || lat_cols <= 0) return buf;
@@ -2392,6 +2594,15 @@ private:
         dst_rs[i] = std::isfinite((*mf_basin_res_vec)(i)) ? (*mf_basin_res_vec)(i) : 0.0;
       }
       col += 3;
+    }
+    if (qmf_m == 2) {
+      double* dst_mg = buf.data() + static_cast<size_t>(col) * N;
+      double* dst_rr = buf.data() + static_cast<size_t>(col + 1) * N;
+      for (int i = 0; i < N; ++i) {
+        dst_mg[i] = std::isfinite((*mf_margin_vec)(i)) ? (*mf_margin_vec)(i) : 1.0;
+        dst_rr[i] = std::isfinite((*mf_rival_bres_vec)(i)) ? (*mf_rival_bres_vec)(i) : 0.0;
+      }
+      col += 2;
     }
     return buf;
   }
@@ -2732,7 +2943,7 @@ private:
       }
     }
 
-    Eigen::VectorXd mf_lc_te, mf_br_te, mf_bres_te;
+    Eigen::VectorXd mf_lc_te, mf_br_te, mf_bres_te, mf_marg_te, mf_rbres_te;
     std::vector<uint8_t> mf_rc_te, mf_rf_te;
     if (need_mf_s5) {
       const Eigen::MatrixXd* mf_psi_ptr = (manifold_uses_psi_nn && manifold_psi_nn_src == 1)
@@ -2745,7 +2956,9 @@ private:
           (run_w2 && refine_uses_manifold) ? &mf_bres_te : nullptr,
           (run_w2 && refine_uses_manifold) ? &mf_rc_te : nullptr,
           (run_w2 && refine_uses_manifold) ? &mf_rf_te : nullptr,
-          out_mf_ood);
+          out_mf_ood,
+          (run_w2 && refine_uses_manifold && refine_uses_manifold_margin) ? &mf_marg_te : nullptr,
+          (run_w2 && refine_uses_manifold && refine_uses_manifold_margin) ? &mf_rbres_te : nullptr);
     } else if (out_mf_ood) {
       out_mf_ood->setZero(n_test);
     }
@@ -2765,7 +2978,9 @@ private:
           nullptr,
           refine_uses_manifold ? &mf_lc_te : nullptr,
           refine_uses_manifold ? &mf_br_te : nullptr,
-          refine_uses_manifold ? &mf_bres_te : nullptr);
+          refine_uses_manifold ? &mf_bres_te : nullptr,
+          (refine_uses_manifold && refine_uses_manifold_margin) ? &mf_marg_te : nullptr,
+          (refine_uses_manifold && refine_uses_manifold_margin) ? &mf_rbres_te : nullptr);
       DualFeatureGrid dummy_spec_unused;
       EncodedGrid refine_test_grid = assemble_refine_grid(
           test_grid, X_lat_te, n_test, dummy_spec_unused,
@@ -2870,7 +3085,9 @@ private:
     cal_beta_a = 1.0;
     cal_beta_b = 1.0;
     cal_bias.assign(out_dim, 0.0);
-    if (!cfg.use_ts_refinement || cfg.task == TaskType::Regression || n_train < 40) return;
+    if (!cfg.use_ts_refinement || cfg.task == TaskType::Regression || n_train < 40 || cfg.cal_mode == 0) return;
+    if (cfg.cal_mode == 1) temp_scale_only = true;
+    else if (cfg.cal_mode == 2) temp_scale_only = false;
 
     if (temp_scale_only) {
       constexpr int kFolds = 5;
@@ -2911,7 +3128,7 @@ private:
       }
       if (cfg.verbose >= 1) {
         math::log_line(cfg.log_fn,
-                       "    [TabWeave C++ %s] Calibration (TempScale [ExtVal]) | T=%.3f (scale=%.3f) | CV ExtVal %s: %.4f -> %.4f\n",
+                       "    [TabWeave C++ %s] Calibration (TempScale [ExtVal]) | T=%.3f (scale=%.3f) | CV ExtVal %s: %.6f -> %.6f\n",
                        tname, 1.0 / temp_scale, temp_scale,
                        math::loss_metric_name(cfg.task, false), raw_l, cal_l);
       }
@@ -2932,14 +3149,14 @@ private:
       if (use_beta_cal) {
         double c_b = cal_bias.empty() ? 0.0 : cal_bias[0];
         math::log_line(cfg.log_fn,
-                       "    [TabWeave C++ %s] Calibration (BetaCal) | a=%.3f, b=%.3f, c=%+.3f | CV OOB %s: %.4f -> %.4f\n",
+                       "    [TabWeave C++ %s] Calibration (BetaCal) | a=%.3f, b=%.3f, c=%+.3f | CV OOB %s: %.6f -> %.6f\n",
                        tname, cal_beta_a, cal_beta_b, c_b,
                        math::loss_metric_name(cfg.task, false), cal.raw_cv_loss, cal.cal_cv_loss);
       } else {
         double disp_T = 1.0 / temp_scale;
         const char* mode_str = cal.affine_used ? "AffineTS" : "TempScale";
         math::log_line(cfg.log_fn,
-                       "    [TabWeave C++ %s] Calibration (%s) | T=%.3f (scale=%.3f) | CV OOB %s: %.4f -> %.4f\n",
+                       "    [TabWeave C++ %s] Calibration (%s) | T=%.3f (scale=%.3f) | CV OOB %s: %.6f -> %.6f\n",
                        tname, mode_str, disp_T, temp_scale,
                        math::loss_metric_name(cfg.task, false), cal.raw_cv_loss, cal.cal_cv_loss);
       }
@@ -3118,8 +3335,11 @@ private:
     double best_beta = base_beta;
     double best_cv_loss = base_loss;
 
-    const double prior_t_min = ((N < 600) ? 1.65 : ((N < 2000) ? 1.45 : ((N < 10000) ? 1.35 : 1.25))) +
-                               (conservative_ext_val ? 0.35 : 0.0);
+    const double bt_mult = (std::isfinite(cfg.blend_t_mult) && cfg.blend_t_mult >= 0.0)
+                               ? std::clamp(cfg.blend_t_mult, 0.0, 3.0)
+                               : 1.0;
+    const double prior_t_min = (((N < 600) ? 1.65 : ((N < 2000) ? 1.45 : ((N < 10000) ? 1.35 : 1.25))) +
+                                (conservative_ext_val ? 0.35 : 0.0)) * bt_mult;
     const double min_rel_imp = std::max(1e-12, 1e-5 * std::abs(base_loss));
     auto try_prior_cand = [&](const double cand_w[8], double extra_t = 0.0) {
       Eigen::MatrixXd cand_ep = make_prefix_ep(cand_w);
@@ -3318,14 +3538,25 @@ private:
       }
     }
 
-    const double pen_grid[4] = {1.0, 4.0, 16.0, 64.0};
-    const double qp_t_min = (N < 600) ? 2.00 : ((N < 2000) ? 1.65 : ((N < 10000) ? 1.45 : 1.28));
+    double pen_grid[4] = {1.0, 4.0, 16.0, 64.0};
+    if (std::isfinite(cfg.blend_pen_mult) && cfg.blend_pen_mult > 0.0) {
+      const double bp_mult = std::clamp(cfg.blend_pen_mult, 0.05, 10.0);
+      for (int pi = 0; pi < 4; ++pi) pen_grid[pi] *= bp_mult;
+    }
+    const double qp_t_min = ((N < 600) ? 2.00 : ((N < 2000) ? 1.65 : ((N < 10000) ? 1.45 : 1.28))) * bt_mult;
     const double b_lo = (cfg.task == TaskType::Regression) ? -1.0 : ((cfg.task == TaskType::Binary) ? -2.0 : 0.0);
     const double b_hi = (cfg.task == TaskType::Regression) ? 1.0 : ((cfg.task == TaskType::Binary) ? 2.0 : 0.0);
-    const double w_hi = 2.0;
-    const double g_lim = 0.45;
+    const double w_hi = (std::isfinite(cfg.blend_w_max) && cfg.blend_w_max > 0.0)
+                            ? std::clamp(cfg.blend_w_max, 0.5, 4.0)
+                            : 2.0;
+    const double w8_hi = (std::isfinite(cfg.blend_w_max) && cfg.blend_w_max > 0.0)
+                             ? std::clamp(0.75 * w_hi, 0.5, 3.0)
+                             : 1.5;
+    const double g_lim = (std::isfinite(cfg.blend_gate_max) && cfg.blend_gate_max >= 0.0)
+                             ? std::clamp(cfg.blend_gate_max, 0.0, 1.5)
+                             : 0.45;
     const double lo[11] = {b_lo, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -g_lim, -g_lim};
-    const double hi[11] = {b_hi, w_hi, w_hi, w_hi, w_hi, w_hi, w_hi, w_hi, 1.5, g_lim, g_lim};
+    const double hi[11] = {b_hi, w_hi, w_hi, w_hi, w_hi, w_hi, w_hi, w_hi, w8_hi, g_lim, g_lim};
 
     auto solve_reg_from_gram = [&](const Eigen::Matrix<double, 11, 11>& H_base,
                                    const Eigen::Matrix<double, 11, 1>& g_base,
@@ -3363,7 +3594,8 @@ private:
         g_vec(0) += 0.05 * lam0 * w[0];
         for (int a = 1; a <= 8; ++a) {
           double lam_a = pen_rel * std::max(H_base(a, a), 1e-4 * nr_d) / denom_n;
-          g_vec(a) += lam_a * (w[a] - w_prior[a - 1]);
+          double w_tgt = (cfg.blend_prior_mode == 1) ? 0.0 : w_prior[a - 1];
+          g_vec(a) += lam_a * (w[a] - w_tgt);
         }
         g_vec(9) += 2.0 * lam9 * w[9];
         g_vec(10) += 2.0 * lam10 * w[10];
@@ -3645,8 +3877,9 @@ private:
         }
         for (int a = 1; a <= 8; ++a) {
           double lam_a = pen_rel * std::max(H_mat(a, a), lam_floor) / denom_n;
+          double w_tgt = (cfg.blend_prior_mode == 1) ? 0.0 : w_prior[a - 1];
           H_mat(a, a) += lam_a;
-          g_vec(a) += lam_a * (w[a] - w_prior[a - 1]);
+          g_vec(a) += lam_a * (w[a] - w_tgt);
         }
         for (int a = 9; a <= 10; ++a) {
           double lam_g = pen_rel * std::max(H_mat(a, a), lam_floor) / denom_n;

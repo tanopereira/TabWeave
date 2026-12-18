@@ -1972,7 +1972,7 @@ private:
               if (cfg.verbose >= 1) {
                 const char* reason = diverge_shift ? "diverge" : (stall_shift ? "oob-stall" : "transfer-gap");
                 math::log_line(cfg.log_fn,
-                               "      [%s | %s] Non-IID shift (%s) at rnd %d (OOB %s=%.4f vs %.4f@best, ExtVal=%.4f, t_val=%+.2f, t_oob=%+.2f, z_tr=%.2f) -> switching ES to ExtVal (best_rnd=%d)\n",
+                               "      [%s | %s] Non-IID shift (%s) at rnd %d (OOB %s=%.6f vs %.6f@best, ExtVal=%.6f, t_val=%+.2f, t_oob=%+.2f, z_tr=%.2f) -> switching ES to ExtVal (best_rnd=%d)\n",
                                cfg.log_label, s_lbl, reason, cur_rnd, metric_lbl,
                                oob_d, oob_at_vb_d, val_d, t_val_worse, t_oob_better, z_transfer, S[s].best_round);
               }
@@ -2028,7 +2028,7 @@ private:
         int disp_max_rnd = S[s].in_cooldown ? total_max_rnd : cfg.n_rounds;
         bool log_now = (cfg.verbose >= 3 && (cur_rnd == 1 || cur_rnd % 10 == 0 || cur_rnd == disp_max_rnd));
         if (log_now) {
-          math::log_line(cfg.log_fn, "      [%s | %s] Round %3d/%d | %s %s: %.4f (best: %.4f%s)\n",
+          math::log_line(cfg.log_fn, "      [%s | %s] Round %3d/%d | %s %s: %.6f (best: %.6f%s)\n",
                          cfg.log_label, s_lbl, cur_rnd, disp_max_rnd,
                          S[s].use_ext_val_es ? "ExtVal" : "OOB", metric_lbl,
                          to_raw_metric(tracked_loss), to_raw_metric(S[s].best_loss), improved ? "*" : "");
@@ -2082,14 +2082,14 @@ private:
               S[s].stale_rounds = 0;
               if (cfg.verbose >= 2) {
                 math::log_line(cfg.log_fn,
-                               "      [%s | %s] Plateau at rnd %d -> 0.35x LR cooldown from best_rnd=%d (OOB %s=%.4f)\n",
+                               "      [%s | %s] Plateau at rnd %d -> 0.35x LR cooldown from best_rnd=%d (OOB %s=%.6f)\n",
                                cfg.log_label, s_lbl, cur_rnd, S[s].best_round, metric_lbl,
                                to_raw_metric(S[s].best_loss));
               }
             } else {
               S[s].active = false;
               if (cfg.verbose >= 2) {
-                math::log_line(cfg.log_fn, "      [%s | %s] Early stop at round %d (best round=%d, OOB %s=%.4f)\n",
+                math::log_line(cfg.log_fn, "      [%s | %s] Early stop at round %d (best round=%d, OOB %s=%.6f)\n",
                                cfg.log_label, s_lbl, cur_rnd, S[s].best_round, metric_lbl,
                                to_raw_metric(S[s].best_loss));
               }
@@ -2100,7 +2100,7 @@ private:
           if (S[s].stale_rounds >= 10 || S[s].cooldown_left <= 0) {
             S[s].active = false;
             if (cfg.verbose >= 2) {
-              math::log_line(cfg.log_fn, "      [%s | %s] Cooldown stop at round %d (best round=%d, OOB %s=%.4f)\n",
+              math::log_line(cfg.log_fn, "      [%s | %s] Cooldown stop at round %d (best round=%d, OOB %s=%.6f)\n",
                              cfg.log_label, s_lbl, cur_rnd, S[s].best_round, metric_lbl,
                              to_raw_metric(S[s].best_loss));
             }
@@ -2215,7 +2215,7 @@ private:
         if (cfg.verbose >= 1 && trig_s >= 0) {
           const char* s_lbl = (trig_s < static_cast<int>(stream_names.size())) ? stream_names[trig_s] : "Residual";
           math::log_line(cfg.log_fn,
-                         "      [%s | %s] Non-IID shift (post-fit-gap) (OOB %s=%.4f, ExtVal=%.4f, ratio=%.2fx, z=%.2f) -> switching to ExtVal (best_rnd=%d)\n",
+                         "      [%s | %s] Non-IID shift (post-fit-gap) (OOB %s=%.6f, ExtVal=%.6f, ratio=%.2fx, z=%.2f) -> switching to ExtVal (best_rnd=%d)\n",
                          cfg.log_label, s_lbl, metric_lbl, trig_oob_raw, trig_val_raw, trig_ratio, trig_z, S[trig_s].best_round);
         }
       }

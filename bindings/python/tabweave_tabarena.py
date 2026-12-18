@@ -111,6 +111,36 @@ _INT_HP_KEYS = frozenset(
         "max_steps",
         "max_cliffs",
         "n_heads",
+        "manifold_max_support",
+        "smooth_force_kernel",
+        "smooth_max_pairs",
+        "tree_patience",
+        "allow_dual_stream",
+        "nn_n_layers",
+        "nn_max_epochs",
+        "nn_patience",
+        "nn_batch_size",
+        "nn_ple_bins",
+        "nn_periodic_k_freq",
+        "nn_allow_cycle2",
+        "nn_use_qnorm",
+        "glt_mode",
+        "glt_n_landmarks",
+        "glt_r_eval",
+        "glt_top_k",
+        "glt_tangent_dim",
+        "glt_emb_dim",
+        "glt_hidden_dim",
+        "glt_max_steps",
+        "glt_max_cliffs",
+        "glt_n_heads",
+        "glt_use_manifold_index",
+        "glt_manifold_max_support",
+        "refine_n_rounds",
+        "blend_prior_mode",
+        "cal_mode",
+        "r_eval",
+        "use_manifold_index",
     }
 )
 
@@ -142,7 +172,7 @@ def _build_ag_config_generator(cls, raw_space: Dict[str, Dict[str, Any]], manual
 
 
 def get_glt_search_space() -> Dict[str, Dict[str, Any]]:
-    """Return the 10D TabArena hyperparameter search space for standalone GLT."""
+    """Return the 12D TabArena hyperparameter search space for standalone GLT."""
     return glt_tabarena_search_space()
 
 
@@ -192,7 +222,7 @@ def get_glt_portfolio_configs(
 
 
 def get_tabarena_search_space() -> Dict[str, Dict[str, Any]]:
-    """Return the 17D TabArena hyperparameter search space for TabWeave."""
+    """Return the 33D TabArena hyperparameter search space for TabWeave."""
     return tabweave_tabarena_search_space()
 
 
@@ -293,7 +323,7 @@ class TabWeaveTabArenaModel(_AGAbstractModel):
 
     @classmethod
     def config_generator(cls, manual_configs: Optional[List[Dict[str, Any]]] = None):
-        """Return TabArena ConfigGenerator wrapping the 17D TabWeave search space."""
+        """Return TabArena ConfigGenerator wrapping the 33D TabWeave search space."""
         return _build_ag_config_generator(cls, tabweave_tabarena_search_space(), manual_configs)
 
     def _set_default_params(self) -> None:
@@ -408,7 +438,7 @@ class GLTTabArenaModel(TabWeaveTabArenaModel):
 
     @classmethod
     def config_generator(cls, manual_configs: Optional[List[Dict[str, Any]]] = None):
-        """Return TabArena ConfigGenerator wrapping the 10D GLT search space."""
+        """Return TabArena ConfigGenerator wrapping the 12D GLT search space."""
         return _build_ag_config_generator(cls, glt_tabarena_search_space(), manual_configs)
 
     def _set_default_params(self) -> None:

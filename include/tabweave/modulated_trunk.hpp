@@ -2236,6 +2236,8 @@ struct TrunkFitResult {
   double best_oob_loss = 0.0;
   int active_folds = 0;
   int avg_best_epoch = 0;
+  int avg_ran_epochs = 0;
+  int max_epochs = 0;
   bool improved = false;
   bool used_metal = false;
 };
@@ -2278,6 +2280,7 @@ struct SubTrunk {
   bool active = false;
   bool used_metal_fit = false;
   int best_epoch = 0;
+  int ran_epochs = 0;
   double best_alpha = 0.0;
   double fold_base_val_loss = 0.0;
   double fold_best_val_loss = 0.0;
@@ -2706,6 +2709,7 @@ struct SubTrunk {
     out_dim = std::max(1, out_d);
     active = false;
     best_epoch = 0;
+    ran_epochs = 0;
     used_metal_fit = false;
     best_alpha = 0.0;
     fold_base_val_loss = 0.0;
@@ -4508,6 +4512,7 @@ struct SubTrunk {
     Eigen::MatrixXd best_va_delta = Eigen::MatrixXd::Zero(n_va, out_dim);
     int c1_best_epoch = 0;
     best_epoch = 0;
+    ran_epochs = 0;
 
     Eigen::MatrixXd va_delta(n_va, out_dim), va_eta(n_va, out_dim);
     std::vector<int> perm = tr_rows;
@@ -4661,6 +4666,7 @@ struct SubTrunk {
         std::vector<metal_backend::MetalEpochBatchSchedule> batches(n_batches);
         for (int ep = 0; ep < cfg.max_epochs; ++ep) {
           if (cfg.has_deadline && ep > 0 && std::chrono::steady_clock::now() >= cfg.deadline) break;
+          ran_epochs = ep + 1;
           std::shuffle(perm.begin(), perm.end(), rng);
           for (int b_idx = 0; b_idx < n_batches; ++b_idx) {
             const int st = b_idx * eff_batch;
@@ -4753,7 +4759,7 @@ struct SubTrunk {
             double b_disp = (task == TaskType::Regression) ? (std::sqrt(std::max(0.0, 2.0 * best_val_loss)) * y_scale) : best_val_loss;
             char lbuf[256];
             std::snprintf(lbuf, sizeof(lbuf),
-                          "      [%s Fold %d] Epoch %2d/%d (a=%.2f) | Val %s: %.4f (best: %.4f%s)\n",
+                          "      [%s Fold %d] Epoch %2d/%d (a=%.2f) | Val %s: %.6f (best: %.6f%s)\n",
                           cfg.log_label ? cfg.log_label : "ResidualMLP",
                           fold_idx + 1, ep + 1, cfg.max_epochs, ep_alpha, metric_lbl,
                           v_disp, b_disp, improved ? "*" : "");
@@ -4782,7 +4788,7 @@ struct SubTrunk {
                                     ? (std::sqrt(std::max(0.0, 2.0 * best_val_loss)) * y_scale)
                                     : best_val_loss;
                 math::log_line(cfg.log_fn,
-                               "      [%s Fold %d] Cycle 1 done (best_ep=%d, Val=%.4f) -> starting Cycle 2 polish (%d ep)\n",
+                               "      [%s Fold %d] Cycle 1 done (best_ep=%d, Val=%.6f) -> starting Cycle 2 polish (%d ep)\n",
                                cfg.log_label ? cfg.log_label : "DirectTabM",
                                fold_idx + 1, best_epoch, b_disp, dir_c2_epochs);
               }
@@ -5022,6 +5028,7 @@ struct SubTrunk {
 
     for (int ep = 0; ep < cfg.max_epochs; ++ep) {
       if (cfg.has_deadline && ep > 0 && std::chrono::steady_clock::now() >= cfg.deadline) break;
+      ran_epochs = ep + 1;
       std::shuffle(perm.begin(), perm.end(), rng);
       const int n_batches = (n_tr + eff_batch - 1) / eff_batch;
 
@@ -6056,7 +6063,7 @@ struct SubTrunk {
         double b_disp = (task == TaskType::Regression) ? (std::sqrt(std::max(0.0, 2.0 * best_val_loss)) * y_scale) : best_val_loss;
         char lbuf[256];
         std::snprintf(lbuf, sizeof(lbuf),
-                      "      [%s Fold %d] Epoch %2d/%d (a=%.2f) | Val %s: %.4f (best: %.4f%s)\n",
+                      "      [%s Fold %d] Epoch %2d/%d (a=%.2f) | Val %s: %.6f (best: %.6f%s)\n",
                       cfg.log_label ? cfg.log_label : "ResidualMLP",
                       fold_idx + 1, ep + 1, cfg.max_epochs, ep_alpha, metric_lbl,
                       v_disp, b_disp, improved ? "*" : "");
@@ -6089,7 +6096,7 @@ struct SubTrunk {
 #pragma omp critical(tw_log)
 #endif
             math::log_line(cfg.log_fn,
-                           "      [%s Fold %d] Cycle 1 done (best_ep=%d, Val=%.4f) -> starting Cycle 2 polish (%d ep)\n",
+                           "      [%s Fold %d] Cycle 1 done (best_ep=%d, Val=%.6f) -> starting Cycle 2 polish (%d ep)\n",
                            cfg.log_label ? cfg.log_label : "DirectTabM",
                            fold_idx + 1, best_epoch, b_disp, dir_c2_epochs);
           }
@@ -7562,6 +7569,9 @@ public:
     }
 
     int sum_ep = 0;
+    int sum_ran_act = 0;
+    int sum_ran_all = 0;
+    int n_ran_folds = 0;
     bool any_metal = false;
     auto to_raw_metric = [&](double l) -> double {
       return (task == TaskType::Regression) ? (std::sqrt(std::max(0.0, 2.0 * l)) * y_std) : l;
@@ -7569,7 +7579,14 @@ public:
     const char* metric_lbl = math::loss_metric_name(task, use_ts);
     for (int f = 0; f < k_folds; ++f) {
       if (fold_trunks[f].used_metal_fit) any_metal = true;
-      if (fold_trunks[f].active) sum_ep += fold_trunks[f].best_epoch;
+      if (fold_trunks[f].ran_epochs > 0) {
+        sum_ran_all += fold_trunks[f].ran_epochs;
+        ++n_ran_folds;
+      }
+      if (fold_trunks[f].active) {
+        sum_ep += fold_trunks[f].best_epoch;
+        sum_ran_act += fold_trunks[f].ran_epochs;
+      }
       if (cfg.verbose >= 3) {
         for (const auto& line : fold_trunks[f].epoch_logs) {
           math::log_line(cfg.log_fn, "%s", line.c_str());
@@ -7579,9 +7596,9 @@ public:
         const char* status_str = fold_trunks[f].active ? "active"
                                                        : (orig_active[f] ? "rejected-global" : "damped=0");
         math::log_line(cfg.log_fn,
-                       "      [%s Fold %d/%d] best_ep=%2d | alpha=%.2f | Val %s=%.4f -> %.4f (%s)\n",
+                       "      [%s Fold %d/%d] best_ep=%d/%d/%d | alpha=%.2f | Val %s=%.6f -> %.6f (%s)\n",
                        cfg.log_label ? cfg.log_label : "ResidualMLP",
-                       f + 1, k_folds, orig_ep[f], orig_alpha[f],
+                       f + 1, k_folds, orig_ep[f], fold_trunks[f].ran_epochs, cfg.max_epochs, orig_alpha[f],
                        metric_lbl,
                        to_raw_metric(fold_trunks[f].fold_base_val_loss),
                        to_raw_metric(fold_trunks[f].fold_best_val_loss),
@@ -7594,6 +7611,9 @@ public:
     TrunkFitResult res;
     res.active_folds = n_active;
     res.avg_best_epoch = (n_active > 0) ? (sum_ep / n_active) : 0;
+    res.avg_ran_epochs = (n_active > 0) ? (sum_ran_act / n_active)
+                                        : ((n_ran_folds > 0) ? (sum_ran_all / n_ran_folds) : 0);
+    res.max_epochs = cfg.max_epochs;
     res.best_oob_loss = final_oob_loss;
     res.improved = active_model;
     res.used_metal = any_metal;
@@ -7872,9 +7892,10 @@ public:
                              ? (std::sqrt(std::max(0.0, 2.0 * tr.fold_trunks[f].fold_best_val_loss)) * tr.y_std)
                              : tr.fold_trunks[f].fold_best_val_loss;
           math::log_line(st.cfg.log_fn,
-                         "      [%s Fold %d/%d] live done (%.1fs) | best_ep=%d | active=%d | Val=%.4f\n",
+                         "      [%s Fold %d/%d] live done (%.1fs) | best_ep=%d/%d/%d | active=%d | Val=%.6f\n",
                          st.cfg.log_label ? st.cfg.log_label : "ResidualMLP",
                          f + 1, tr.k_folds, f_sec, tr.fold_trunks[f].best_epoch,
+                         tr.fold_trunks[f].ran_epochs, st.cfg.max_epochs,
                          tr.fold_trunks[f].active ? 1 : 0, f_val);
         }
         if (tr.fold_trunks[f].active) n_act_so_far++;
@@ -8029,9 +8050,10 @@ public:
                              ? (std::sqrt(std::max(0.0, 2.0 * tr.fold_trunks[f].fold_best_val_loss)) * tr.y_std)
                              : tr.fold_trunks[f].fold_best_val_loss;
           math::log_line(fold_cfg.log_fn,
-                         "      [%s Fold %d/%d] live done (%.1fs) | best_ep=%d | active=%d | Val=%.4f\n",
+                         "      [%s Fold %d/%d] live done (%.1fs) | best_ep=%d/%d/%d | active=%d | Val=%.6f\n",
                          fold_cfg.log_label ? fold_cfg.log_label : "ResidualMLP",
                          f + 1, tr.k_folds, f_sec, tr.fold_trunks[f].best_epoch,
+                         tr.fold_trunks[f].ran_epochs, fold_cfg.max_epochs,
                          tr.fold_trunks[f].active ? 1 : 0, f_val);
         }
       };
