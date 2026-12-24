@@ -126,7 +126,7 @@ struct ModelConfig {
   int eval_metric_code = 0; // 0 = auto, 1 = roc_auc/rank, 2 = log_loss, 3 = rmse, 4 = mae
   double nn_plr_sigma = -1.0; // <0 keeps default PBLD/PLR sigma
   int target_transform_mode = -1; // -1 = auto (OOF-verified Yeo-Johnson on right-skewed regression), 0 = off, 1 = force on
-  int nn_arch_mode = 0; // 0 = RealTabM-v2 default, 1 = TabGLU gated bilinear on DirectTabM, 2 = TabGLU on both trunks
+  int nn_arch_mode = -1; // -1 = auto (anchor.pairs-verified TabGLU on DirectTabM), 0 = off, 1 = force DirectTabM, 2 = both trunks
 };
 
 class TabWeaveModel {
@@ -1051,7 +1051,7 @@ public:
     dt_cfg.eval_metric_code = cfg.eval_metric_code;
     t_cfg.is_final_stage5 = (cfg.stage == AblationStage::Stage5_FullBlend);
     dt_cfg.is_final_stage5 = (cfg.stage == AblationStage::Stage5_FullBlend);
-    dt_cfg.nn_arch_mode = (cfg.nn_arch_mode >= 1) ? 1 : 0;
+    dt_cfg.nn_arch_mode = (cfg.nn_arch_mode < 0) ? -1 : ((cfg.nn_arch_mode >= 1) ? 1 : 0);
     t_cfg.nn_arch_mode = (cfg.nn_arch_mode >= 2) ? 1 : 0;
     const bool skip_res_large_n = (eff_preset == 1 && n_train >= 60000);
 

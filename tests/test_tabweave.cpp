@@ -5036,11 +5036,22 @@ void run_test26_wave4_frontier_upgrades() {
     double r2 = 1.0 - sse / std::max(1e-12, sst);
     double d_1v4 = (p1 - p4).cwiseAbs().maxCoeff();
     double d_ser = (p4 - pd).cwiseAbs().maxCoeff();
-    std::printf("  Test26d (TabGLU) -> pairs=%zu R2=%.4f | |1-4|=%.1e |ser|=%.1e\n",
-                m4.direct_trunk.tabglu_a.size(), r2, d_1v4, d_ser);
-    check_cond(!m4.direct_trunk.tabglu_a.empty() && r2 > 0.85 &&
+    tabweave::ModelConfig mc_auto;
+    mc_auto.task = tabweave::TaskType::Regression;
+    mc_auto.stage = tabweave::AblationStage::Stage5_FullBlend;
+    mc_auto.target_transform_mode = 0;
+    mc_auto.seed = 26004;
+    mc_auto.n_threads = 4;
+    tabweave::TabWeaveModel m_auto;
+    m_auto.fit(X_tr.data(), y_tr.data(), N_tr, D, mc_auto);
+    const size_t n_auto_glu = m_auto.direct_trunk.tabglu_a.size();
+
+    std::printf("  Test26d (TabGLU) -> auto_pairs=%zu forced_pairs=%zu R2=%.4f | |1-4|=%.1e |ser|=%.1e\n",
+                n_auto_glu, m4.direct_trunk.tabglu_a.size(), r2, d_1v4, d_ser);
+    check_cond(n_auto_glu >= 1 && n_auto_glu < 14 &&
+                   m4.direct_trunk.tabglu_a.size() == 14 && r2 > 0.85 &&
                    d_1v4 == 0.0 && d_ser == 0.0,
-               "Test26d TabGLU populates gated pairs, R2>0.85, 1T==4T (0.0), TWV1 v14 ser (0.0)");
+               "Test26d TabGLU auto screens verified pairs & forced=14, R2>0.85, 1T==4T (0.0), TWV1 v14 ser (0.0)");
   }
 }
 

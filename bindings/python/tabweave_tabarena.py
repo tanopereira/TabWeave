@@ -225,7 +225,7 @@ def generate_single_config_tabweave(rng) -> Dict[str, Any]:
         "nn_ple_bins": int(rng.choice([8, 12, 16, 24])),
         "nn_label_smoothing": float(rng.choice([-1.0, 0.0])),
         "nn_use_qnorm": int(rng.choice([0, 1])),
-        "nn_arch_mode": int(rng.choice([0, 1])),
+        "nn_arch_mode": int(rng.choice([-1, 0, 1])),
         "nn_plr_sigma": float(math.exp(rng.uniform(math.log(0.03), math.log(1.5)))),
         "trunk_lr": trunk_lr,
         "nn_wd_mult": float(math.exp(rng.uniform(math.log(0.15), math.log(3.0)))),

@@ -2247,7 +2247,7 @@ struct TrunkConfig {
   double plr_sigma = -1.0;       // <0 uses RealMLP default 0.15
   int eval_metric_code = 0;      // 0=auto, 1=roc_auc, 2=log_loss, 3=rmse, 4=mae
   bool is_final_stage5 = false;  // When true, relax per-model ResidualMLP gating so FinalBlend decides weight
-  int nn_arch_mode = 0;          // 0=RealTabM-v2 default, 1=TabGLU gated bilinear features
+  int nn_arch_mode = 0;          // -1=auto (anchor.pairs-screened TabGLU), 0=off, 1=force TabGLU
 };
 
 struct TrunkFitResult {
@@ -7046,24 +7046,51 @@ public:
         }
       }
 
-      // TabGLU: select up to 14 top continuous feature pairs for bilinear + SwiGLU gated inputs
-      if (cfg.nn_arch_mode >= 1 && N >= 64) {
-        std::vector<int> top_c;
-        top_c.reserve(7);
-        for (int u = 0; u < b.n_cols && static_cast<int>(top_c.size()) < 7; ++u) {
-          int j = order[u];
-          if (j >= 0 && j < static_cast<int>(feature_grid.cols.size())) {
-            const ColumnSummary& cs = feature_grid.cols[j];
-            if (!cs.is_constant && !cs.is_categorical && !is_nom_cat(j) && cs.n_bins > 2) {
-              top_c.push_back(j);
+      // TabGLU: select up to 14 continuous feature pairs for bilinear + SwiGLU gated inputs.
+      // nn_arch_mode < 0 (auto default): strictly noise-floor-verified pairs from anchor.pairs.
+      // nn_arch_mode >= 1 (forced): anchor.pairs first, topped up from top-7 supervised features.
+      if (cfg.nn_arch_mode != 0 && N >= 64) {
+        const int max_glu_pairs = std::min(14, std::max(3, N / 32));
+        const double auto_min_excess = 1.5 / static_cast<double>(std::max(64, N));
+        auto is_cont_glu_col = [&](int j) -> bool {
+          if (j < 0 || j >= b.n_cols || j >= static_cast<int>(feature_grid.cols.size())) return false;
+          const ColumnSummary& cs = feature_grid.cols[j];
+          return !cs.is_constant && !cs.is_categorical && !is_nom_cat(j) && cs.n_bins > 2;
+        };
+        auto has_glu_pair = [&](int u, int v) -> bool {
+          for (size_t k = 0; k < b.tabglu_a.size(); ++k) {
+            if ((b.tabglu_a[k] == u && b.tabglu_b[k] == v) ||
+                (b.tabglu_a[k] == v && b.tabglu_b[k] == u)) {
+              return true;
             }
           }
+          return false;
+        };
+        for (const auto& pr : anchor.pairs) {
+          if (static_cast<int>(b.tabglu_a.size()) >= max_glu_pairs) break;
+          if (cfg.nn_arch_mode < 0 && pr.score < auto_min_excess) continue;
+          if (!is_cont_glu_col(pr.j1) || !is_cont_glu_col(pr.j2) || pr.j1 == pr.j2) continue;
+          int ja = (comb_imp[pr.j1] >= comb_imp[pr.j2]) ? pr.j1 : pr.j2;
+          int jb = (ja == pr.j1) ? pr.j2 : pr.j1;
+          if (!has_glu_pair(ja, jb)) {
+            b.tabglu_a.push_back(ja);
+            b.tabglu_b.push_back(jb);
+          }
         }
-        const int max_glu_pairs = std::min(14, std::max(3, N / 32));
-        for (size_t u = 0; u < top_c.size() && static_cast<int>(b.tabglu_a.size()) < max_glu_pairs; ++u) {
-          for (size_t v = u + 1; v < top_c.size() && static_cast<int>(b.tabglu_a.size()) < max_glu_pairs; ++v) {
-            b.tabglu_a.push_back(top_c[u]);
-            b.tabglu_b.push_back(top_c[v]);
+        if (cfg.nn_arch_mode >= 1 && static_cast<int>(b.tabglu_a.size()) < max_glu_pairs) {
+          std::vector<int> top_c;
+          top_c.reserve(7);
+          for (int u = 0; u < b.n_cols && static_cast<int>(top_c.size()) < 7; ++u) {
+            int j = order[u];
+            if (is_cont_glu_col(j)) top_c.push_back(j);
+          }
+          for (size_t u = 0; u < top_c.size() && static_cast<int>(b.tabglu_a.size()) < max_glu_pairs; ++u) {
+            for (size_t v = u + 1; v < top_c.size() && static_cast<int>(b.tabglu_a.size()) < max_glu_pairs; ++v) {
+              if (!has_glu_pair(top_c[u], top_c[v])) {
+                b.tabglu_a.push_back(top_c[u]);
+                b.tabglu_b.push_back(top_c[v]);
+              }
+            }
           }
         }
       }

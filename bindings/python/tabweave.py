@@ -686,7 +686,7 @@ class _BaseTabWeave(_SkBaseEstimator):
         eval_metric_code: int = 0,
         nn_plr_sigma: float = -1.0,
         target_transform_mode: int = -1,
-        nn_arch_mode: int = 0,
+        nn_arch_mode: int = -1,
     ) -> None:
         self.task_type = int(task_type)
         self.stage = stage
@@ -1493,7 +1493,7 @@ class TabWeaveRegressor(_SkRegressorMixin, _BaseTabWeave):
         eval_metric_code: int = 0,
         nn_plr_sigma: float = -1.0,
         target_transform_mode: int = -1,
-        nn_arch_mode: int = 0,
+        nn_arch_mode: int = -1,
     ) -> None:
         super().__init__(
             task_type=0,
@@ -1714,7 +1714,7 @@ class TabWeaveClassifier(_SkClassifierMixin, _BaseTabWeave):
         eval_metric_code: int = 0,
         nn_plr_sigma: float = -1.0,
         target_transform_mode: int = -1,
-        nn_arch_mode: int = 0,
+        nn_arch_mode: int = -1,
     ) -> None:
         super().__init__(
             task_type=1,
