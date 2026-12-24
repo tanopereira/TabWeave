@@ -13,6 +13,12 @@
 
 namespace {
 
+thread_local std::string g_last_error;
+
+void set_last_error(const char* msg) {
+  g_last_error = msg ? msg : "";
+}
+
 struct TabWeaveWrapper {
   tabweave::ModelConfig cfg;
   tabweave::TabWeaveModel model;
@@ -56,7 +62,7 @@ tabweave_handle tabweave_create(int task_type, int ablation_stage, int num_class
     w->cfg.task = parse_task(task_type);
     w->cfg.stage = parse_stage(ablation_stage);
     w->cfg.num_classes = (w->cfg.task == tabweave::TaskType::Multiclass) ? num_classes : 1;
-    w->cfg.n_threads = n_threads;
+    w->cfg.n_threads = (n_threads > 0) ? n_threads : 4;
     w->cfg.seed = seed;
     w->cfg.use_ts_refinement = (w->cfg.task != tabweave::TaskType::Regression);
     w->is_fitted = false;
@@ -207,6 +213,9 @@ int tabweave_set_int_option(tabweave_handle handle, const char* key, int value) 
   else if (std::strcmp(key, "refine_n_rounds") == 0) c.refine_n_rounds = value;
   else if (std::strcmp(key, "blend_prior_mode") == 0) c.blend_prior_mode = value;
   else if (std::strcmp(key, "cal_mode") == 0) c.cal_mode = value;
+  else if (std::strcmp(key, "eval_metric_code") == 0) c.eval_metric_code = value;
+  else if (std::strcmp(key, "target_transform_mode") == 0) c.target_transform_mode = value;
+  else if (std::strcmp(key, "nn_arch_mode") == 0) c.nn_arch_mode = value;
   else return -2;
   return 0;
 }
@@ -244,6 +253,7 @@ int tabweave_set_double_option(tabweave_handle handle, const char* key, double v
   else if (std::strcmp(key, "blend_pen_mult") == 0) c.blend_pen_mult = value;
   else if (std::strcmp(key, "blend_gate_max") == 0) c.blend_gate_max = value;
   else if (std::strcmp(key, "blend_w_max") == 0) c.blend_w_max = value;
+  else if (std::strcmp(key, "nn_plr_sigma") == 0) c.nn_plr_sigma = value;
   else return -2;
   return 0;
 }
@@ -300,9 +310,14 @@ int tabweave_fit_with_val(tabweave_handle handle, const double* X_train_col_majo
     w->model = std::move(tmp);
     w->is_fitted = true;
     return 0;
-  } catch (const std::invalid_argument&) {
+  } catch (const std::invalid_argument& e) {
+    set_last_error(e.what());
     return -1;
+  } catch (const std::exception& e) {
+    set_last_error(e.what());
+    return -2;
   } catch (...) {
+    set_last_error("Unknown C++ exception");
     return -2;
   }
 }
@@ -318,9 +333,14 @@ int tabweave_predict(tabweave_handle handle, const double* X_test_col_major,
     std::memcpy(preds_out_col_major, preds.data(),
                 static_cast<size_t>(preds.size()) * sizeof(double));
     return 0;
-  } catch (const std::invalid_argument&) {
+  } catch (const std::invalid_argument& e) {
+    set_last_error(e.what());
     return -1;
+  } catch (const std::exception& e) {
+    set_last_error(e.what());
+    return -2;
   } catch (...) {
+    set_last_error("Unknown C++ exception");
     return -2;
   }
 }
@@ -345,9 +365,14 @@ int tabweave_predict_uncertainty(tabweave_handle handle, const double* X_test_co
       std::memcpy(nn_std_out, nstd.data(), static_cast<size_t>(n_test) * sizeof(double));
     }
     return 0;
-  } catch (const std::invalid_argument&) {
+  } catch (const std::invalid_argument& e) {
+    set_last_error(e.what());
     return -1;
+  } catch (const std::exception& e) {
+    set_last_error(e.what());
+    return -2;
   } catch (...) {
+    set_last_error("Unknown C++ exception");
     return -2;
   }
 }
@@ -371,9 +396,14 @@ int tabweave_predict_se(tabweave_handle handle, const double* X_test_col_major,
       std::memcpy(se_out, se.data(), static_cast<size_t>(n_test) * sizeof(double));
     }
     return 0;
-  } catch (const std::invalid_argument&) {
+  } catch (const std::invalid_argument& e) {
+    set_last_error(e.what());
     return -1;
+  } catch (const std::exception& e) {
+    set_last_error(e.what());
+    return -2;
   } catch (...) {
+    set_last_error("Unknown C++ exception");
     return -2;
   }
 }
@@ -410,6 +440,19 @@ int tabweave_blend_weights(tabweave_handle handle, double* weights_out_8) {
   std::array<double, 8> bw = w->model.blend_weights();
   for (int i = 0; i < 8; ++i) weights_out_8[i] = bw[i];
   return 0;
+}
+
+int tabweave_blend_weights_ex(tabweave_handle handle, double* weights_out_11) {
+  if (!handle || !weights_out_11) return -1;
+  auto* w = static_cast<TabWeaveWrapper*>(handle);
+  if (!w->is_fitted) return -1;
+  std::array<double, 11> bw = w->model.blend_weights_ex();
+  for (int i = 0; i < 11; ++i) weights_out_11[i] = bw[i];
+  return 0;
+}
+
+const char* tabweave_last_error(void) {
+  return g_last_error.c_str();
 }
 
 int tabweave_importances(tabweave_handle handle, double* imp_out, int d_cols) {
@@ -493,7 +536,7 @@ glt_handle glt_create(int task_type, int num_classes, int n_threads, int seed) {
     auto* w = new GLTWrapper();
     w->cfg.task = parse_task(task_type);
     w->cfg.num_classes = (w->cfg.task == tabweave::TaskType::Multiclass) ? num_classes : 1;
-    w->cfg.n_threads = n_threads;
+    w->cfg.n_threads = (n_threads > 0) ? n_threads : 4;
     w->cfg.seed = seed;
     w->cfg.use_ts_refinement = (w->cfg.task != tabweave::TaskType::Regression);
     w->is_fitted = false;

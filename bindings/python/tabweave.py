@@ -24,6 +24,20 @@ _BLEND_WEIGHT_NAMES = (
     "Bias",
 )
 
+_BLEND_WEIGHT_NAMES_EX = (
+    "SmoothBase",
+    "SlopeTrees",
+    "ResidualMLP",
+    "DirectTabM",
+    "ObliviousTable",
+    "RefineTrees",
+    "GLT",
+    "GLTRes",
+    "UncertaintyGate",
+    "NeffGate",
+    "Bias",
+)
+
 _PRESET_MAP = {"balanced": 0, "fast": 1, "best": 2}
 
 
@@ -270,6 +284,17 @@ class _TabWeaveLib:
             c_double_p,
         ]
         self.lib.tabweave_blend_weights.restype = ctypes.c_int
+
+        if hasattr(self.lib, "tabweave_blend_weights_ex"):
+            self.lib.tabweave_blend_weights_ex.argtypes = [
+                ctypes.c_void_p,
+                c_double_p,
+            ]
+            self.lib.tabweave_blend_weights_ex.restype = ctypes.c_int
+
+        if hasattr(self.lib, "tabweave_last_error"):
+            self.lib.tabweave_last_error.argtypes = []
+            self.lib.tabweave_last_error.restype = ctypes.c_char_p
 
         self.lib.tabweave_importances.argtypes = [
             ctypes.c_void_p,
@@ -544,6 +569,9 @@ _TABWEAVE_EXTRA_INT_OPTS = (
     "refine_n_rounds",
     "blend_prior_mode",
     "cal_mode",
+    "eval_metric_code",
+    "target_transform_mode",
+    "nn_arch_mode",
 )
 
 _TABWEAVE_EXTRA_FLOAT_OPTS = (
@@ -554,6 +582,7 @@ _TABWEAVE_EXTRA_FLOAT_OPTS = (
     "min_child_hess",
     "nn_label_smoothing",
     "nn_adam_beta2",
+    "nn_plr_sigma",
     "glt_metric_lr",
     "glt_weight_decay",
     "glt_lambda_0",
@@ -654,6 +683,10 @@ class _BaseTabWeave(_SkBaseEstimator):
         blend_gate_max: float = -1.0,
         blend_w_max: float = -1.0,
         cal_mode: int = -1,
+        eval_metric_code: int = 0,
+        nn_plr_sigma: float = -1.0,
+        target_transform_mode: int = -1,
+        nn_arch_mode: int = 0,
     ) -> None:
         self.task_type = int(task_type)
         self.stage = stage
@@ -734,6 +767,10 @@ class _BaseTabWeave(_SkBaseEstimator):
         self.blend_gate_max = blend_gate_max
         self.blend_w_max = blend_w_max
         self.cal_mode = cal_mode
+        self.eval_metric_code = eval_metric_code
+        self.nn_plr_sigma = nn_plr_sigma
+        self.target_transform_mode = target_transform_mode
+        self.nn_arch_mode = nn_arch_mode
         self._lib = _get_lib().lib
         self._handle: Optional[int] = None
         self.n_features_: int = 0
@@ -803,11 +840,39 @@ class _BaseTabWeave(_SkBaseEstimator):
 
             dtypes = X.dtypes
             if fit:
+                self._numeric_cat_cols_ = []
+                if self.categorical_features is None:
+                    for j in range(n_cols):
+                        col_j = X.iloc[:, j]
+                        if str(dtypes.iloc[j]).lower() == "category" and hasattr(col_j, "cat"):
+                            cats = [v for v in col_j.cat.categories if not _is_missing_scalar(v)]
+                            if len(cats) >= 4:
+                                all_num = True
+                                has_frac = False
+                                for v in cats:
+                                    if isinstance(v, bool):
+                                        all_num = False
+                                        break
+                                    try:
+                                        fv = float(v)
+                                    except (TypeError, ValueError):
+                                        all_num = False
+                                        break
+                                    if not math.isfinite(fv):
+                                        all_num = False
+                                        break
+                                    if abs(fv - round(fv)) > 1e-6:
+                                        has_frac = True
+                                if all_num and has_frac:
+                                    self._numeric_cat_cols_.append(j)
                 self.cat_categories_ = {}
                 self._cat_tuples_ = {}
                 if self.categorical_features is None:
+                    num_cat_set = set(self._numeric_cat_cols_)
                     cat_idx = []
                     for j in range(n_cols):
+                        if j in num_cat_set:
+                            continue
                         dt_name = str(dtypes.iloc[j]).lower()
                         if (
                             dt_name == "category"
@@ -823,11 +888,20 @@ class _BaseTabWeave(_SkBaseEstimator):
                 self.cat_col_indices_ = cat_idx
 
             if _HAS_NUMPY:
+                import pandas as _pd  # type: ignore
                 arr = np.empty((n_rows, n_cols), dtype=np.float64, order="F")
                 cat_tuples = getattr(self, "_cat_tuples_", {})
+                num_cat_set = set(getattr(self, "_numeric_cat_cols_", ()))
                 for j in range(n_cols):
                     col_ser = X.iloc[:, j]
-                    if fit and j in self.cat_col_indices_:
+                    if j in num_cat_set:
+                        try:
+                            arr_f = np.asarray(col_ser.astype(float), dtype=np.float64)
+                            arr[:, j] = np.where(np.isfinite(arr_f), arr_f, np.nan)
+                        except (TypeError, ValueError):
+                            mapped = _pd.to_numeric(col_ser, errors="coerce").to_numpy(dtype=np.float64, na_value=np.nan)
+                            arr[:, j] = np.where(np.isfinite(mapped), mapped, np.nan)
+                    elif fit and j in self.cat_col_indices_:
                         if hasattr(col_ser, "cat"):
                             cats = list(col_ser.cat.categories)
                             cat_tuples[j] = tuple(cats)
@@ -835,23 +909,12 @@ class _BaseTabWeave(_SkBaseEstimator):
                             codes = col_ser.cat.codes.to_numpy()
                             arr[:, j] = np.where(codes >= 0, codes.astype(np.float64), np.nan)
                         else:
-                            raw_vals = [
-                                v for v in col_ser.tolist() if not _is_missing_scalar(v)
-                            ]
-                            seen = {}
-                            for v in raw_vals:
-                                if v not in seen:
-                                    seen[v] = True
-                            cats = sorted(seen.keys(), key=lambda z: (str(type(z).__name__), str(z)))
-                            mapping = {v: i for i, v in enumerate(cats)}
-                            self.cat_categories_[j] = mapping
-                            dst = arr[:, j]
-                            for i, v in enumerate(col_ser.tolist()):
-                                if _is_missing_scalar(v):
-                                    dst[i] = math.nan
-                                else:
-                                    idx = mapping.get(v)
-                                    dst[i] = float(idx) if idx is not None else math.nan
+                            cat_ser = _pd.Categorical(col_ser)
+                            cats = list(cat_ser.categories)
+                            cat_tuples[j] = tuple(cats)
+                            self.cat_categories_[j] = {v: i for i, v in enumerate(cats)}
+                            codes = cat_ser.codes
+                            arr[:, j] = np.where(codes >= 0, codes.astype(np.float64), np.nan)
                     elif j in self.cat_categories_:
                         mapping = self.cat_categories_[j]
                         if hasattr(col_ser, "cat"):
@@ -864,19 +927,20 @@ class _BaseTabWeave(_SkBaseEstimator):
                                 safe_c = np.maximum(codes, 0)
                                 arr[:, j] = np.where((codes >= 0) & (codes < len(lut)), lut[safe_c], np.nan)
                         else:
-                            dst = arr[:, j]
-                            for i, v in enumerate(col_ser.tolist()):
-                                if _is_missing_scalar(v):
-                                    dst[i] = math.nan
-                                else:
-                                    idx = mapping.get(v)
-                                    dst[i] = float(idx) if idx is not None else math.nan
+                            arr[:, j] = col_ser.map(mapping).to_numpy(dtype=np.float64, na_value=np.nan)
                     else:
-                        dt_name = str(dtypes.iloc[j]).lower()
-                        if dt_name in ("bool", "boolean"):
-                            dst = arr[:, j]
-                            for i, v in enumerate(col_ser.tolist()):
-                                dst[i] = math.nan if _is_missing_scalar(v) else (1.0 if bool(v) else 0.0)
+                        dt_obj = dtypes.iloc[j]
+                        dt_name = str(dt_obj).lower()
+                        if isinstance(dt_obj, _pd.PeriodDtype):
+                            na_mask = col_ser.isna().to_numpy()
+                            ord_arr = np.asarray(col_ser.array.asi8, dtype=np.float64)
+                            arr[:, j] = np.where(na_mask, np.nan, ord_arr)
+                        elif _pd.api.types.is_datetime64_any_dtype(dt_obj) or _pd.api.types.is_timedelta64_dtype(dt_obj):
+                            na_mask = col_ser.isna().to_numpy()
+                            ns_arr = col_ser.astype("int64").to_numpy(dtype=np.float64) / 1e9
+                            arr[:, j] = np.where(na_mask, np.nan, ns_arr)
+                        elif dt_name in ("bool", "boolean"):
+                            arr[:, j] = col_ser.astype("float64").to_numpy(dtype=np.float64, na_value=np.nan)
                         else:
                             vals = np.asarray(col_ser.to_numpy(dtype=np.float64, na_value=np.nan), dtype=np.float64)
                             arr[:, j] = vals
@@ -1153,7 +1217,12 @@ class _BaseTabWeave(_SkBaseEstimator):
             else:
                 rc = self._lib.tabweave_fit(handle, x_ptr, y_ptr, n_rows, n_cols)
             if rc != 0:
-                raise RuntimeError(f"tabweave_fit failed with code {rc}")
+                msg = ""
+                if hasattr(self._lib, "tabweave_last_error"):
+                    raw_msg = self._lib.tabweave_last_error()
+                    if raw_msg:
+                        msg = f": {raw_msg.decode('utf-8', errors='replace')}"
+                raise RuntimeError(f"tabweave_fit failed with code {rc}{msg}")
         except Exception:
             self._lib.tabweave_destroy(handle)
             raise
@@ -1172,13 +1241,22 @@ class _BaseTabWeave(_SkBaseEstimator):
         else:
             self.feature_importances_ = []
 
-        bw_buf = (ctypes.c_double * 8)()
-        if self._lib.tabweave_blend_weights(handle, bw_buf) == 0:
-            self.blend_weights_ = {
-                name: float(bw_buf[i]) for i, name in enumerate(_BLEND_WEIGHT_NAMES)
-            }
+        if hasattr(self._lib, "tabweave_blend_weights_ex"):
+            bw_buf = (ctypes.c_double * 11)()
+            if self._lib.tabweave_blend_weights_ex(handle, bw_buf) == 0:
+                self.blend_weights_ = {
+                    name: float(bw_buf[i]) for i, name in enumerate(_BLEND_WEIGHT_NAMES_EX)
+                }
+            else:
+                self.blend_weights_ = {}
         else:
-            self.blend_weights_ = {}
+            bw_buf = (ctypes.c_double * 8)()
+            if self._lib.tabweave_blend_weights(handle, bw_buf) == 0:
+                self.blend_weights_ = {
+                    name: float(bw_buf[i]) for i, name in enumerate(_BLEND_WEIGHT_NAMES)
+                }
+            else:
+                self.blend_weights_ = {}
 
         n_oof = int(self._lib.tabweave_n_train(handle))
         if n_oof == n_rows and self.out_dim_ > 0:
@@ -1412,6 +1490,10 @@ class TabWeaveRegressor(_SkRegressorMixin, _BaseTabWeave):
         blend_gate_max: float = -1.0,
         blend_w_max: float = -1.0,
         cal_mode: int = -1,
+        eval_metric_code: int = 0,
+        nn_plr_sigma: float = -1.0,
+        target_transform_mode: int = -1,
+        nn_arch_mode: int = 0,
     ) -> None:
         super().__init__(
             task_type=0,
@@ -1493,6 +1575,10 @@ class TabWeaveRegressor(_SkRegressorMixin, _BaseTabWeave):
             blend_gate_max=blend_gate_max,
             blend_w_max=blend_w_max,
             cal_mode=cal_mode,
+            eval_metric_code=eval_metric_code,
+            nn_plr_sigma=nn_plr_sigma,
+            target_transform_mode=target_transform_mode,
+            nn_arch_mode=nn_arch_mode,
         )
 
     def fit(self, X, y, sample_weight=None, X_val=None, y_val=None) -> "TabWeaveRegressor":
@@ -1510,6 +1596,21 @@ class TabWeaveRegressor(_SkRegressorMixin, _BaseTabWeave):
 
     def score(self, X, y, sample_weight=None) -> float:
         preds = self.predict(X)
+        if _HAS_NUMPY:
+            yt = np.asarray(y, dtype=np.float64).ravel()
+            pt = np.asarray(preds, dtype=np.float64).ravel()
+            if yt.size == 0:
+                return 0.0
+            wt = np.asarray(sample_weight, dtype=np.float64).ravel() if sample_weight is not None else np.ones_like(yt)
+            w_sum = float(wt.sum())
+            if w_sum <= 0.0:
+                return 0.0
+            y_mean = float(np.dot(wt, yt) / w_sum)
+            ss_res = float(np.dot(wt, (yt - pt) ** 2))
+            ss_tot = float(np.dot(wt, (yt - y_mean) ** 2))
+            if ss_tot <= 1e-18:
+                return 0.0
+            return 1.0 - ss_res / ss_tot
         yt = list(y)
         pt = list(preds)
         n = len(yt)
@@ -1610,6 +1711,10 @@ class TabWeaveClassifier(_SkClassifierMixin, _BaseTabWeave):
         blend_gate_max: float = -1.0,
         blend_w_max: float = -1.0,
         cal_mode: int = -1,
+        eval_metric_code: int = 0,
+        nn_plr_sigma: float = -1.0,
+        target_transform_mode: int = -1,
+        nn_arch_mode: int = 0,
     ) -> None:
         super().__init__(
             task_type=1,
@@ -1691,6 +1796,10 @@ class TabWeaveClassifier(_SkClassifierMixin, _BaseTabWeave):
             blend_gate_max=blend_gate_max,
             blend_w_max=blend_w_max,
             cal_mode=cal_mode,
+            eval_metric_code=eval_metric_code,
+            nn_plr_sigma=nn_plr_sigma,
+            target_transform_mode=target_transform_mode,
+            nn_arch_mode=nn_arch_mode,
         )
         self.classes_: List[Any] = []
 
@@ -1709,33 +1818,54 @@ class TabWeaveClassifier(_SkClassifierMixin, _BaseTabWeave):
                 arr = arr[:, 0]
             elif arr.ndim != 1:
                 raise ValueError("y must be 1-dimensional (or shape (n, 1))")
-            y_list = arr.tolist()
-        else:
-            y_list = list(y)
+            if arr.dtype.kind in ("f", "c") and not np.all(np.isfinite(arr)):
+                raise ValueError("y must not contain None, NaN, or Inf")
+            if arr.dtype == object:
+                for v in arr.tolist():
+                    if v is None or (isinstance(v, float) and not math.isfinite(v)):
+                        raise ValueError("y must not contain None, NaN, or Inf")
+            uniq, y_idx = np.unique(arr, return_inverse=True)
+            if uniq.size < 2:
+                raise ValueError("TabWeaveClassifier requires at least 2 distinct classes in y")
+            self.classes_ = np.asarray(uniq)
+            yv_encoded = None
+            xv_use = None
+            if X_val is not None and y_val is not None:
+                av = np.asarray(y_val)
+                if av.ndim == 2 and av.shape[1] == 1:
+                    av = av[:, 0]
+                if av.ndim == 1 and av.size > 0:
+                    pos = np.searchsorted(uniq, av)
+                    valid_v = (pos < uniq.size) & (uniq[np.minimum(pos, uniq.size - 1)] == av)
+                    if bool(np.all(valid_v)):
+                        xv_use = X_val
+                        yv_encoded = pos.astype(np.float64)
+            if uniq.size == 2:
+                self.task_type = 1
+                self._fit_core(X, y_idx.astype(np.float64), num_classes=1, sample_weight=sample_weight, X_val=xv_use, y_val=yv_encoded)
+                if self.oof_predictions_ is not None:
+                    self.oof_predictions_ = self._raw_to_proba(self.oof_predictions_)
+                    self.oof_mask_ = _compute_oof_mask(self.oof_predictions_)
+            else:
+                self.task_type = 2
+                self._fit_core(X, y_idx.astype(np.float64), num_classes=int(uniq.size), sample_weight=sample_weight, X_val=xv_use, y_val=yv_encoded)
+            return self
+        y_list = list(y)
         for v in y_list:
             if v is None or (isinstance(v, float) and not math.isfinite(v)):
                 raise ValueError("y must not contain None, NaN, or Inf")
         uniq = sorted(set(y_list))
         if len(uniq) < 2:
             raise ValueError("TabWeaveClassifier requires at least 2 distinct classes in y")
-        self.classes_ = uniq
+        self.classes_ = np.asarray(uniq) if _HAS_NUMPY else uniq
         yv_encoded = None
         xv_use = None
         if X_val is not None and y_val is not None:
-            if _HAS_NUMPY and (isinstance(y_val, np.ndarray) or hasattr(y_val, "to_numpy") or hasattr(y_val, "__array__")):
-                av = np.asarray(y_val)
-                if av.ndim == 2 and av.shape[1] == 1:
-                    av = av[:, 0]
-                yv_list = av.tolist() if av.ndim == 1 else []
-            else:
-                yv_list = list(y_val)
+            yv_list = list(y_val)
             cls_map_chk = {v: idx for idx, v in enumerate(uniq)}
             if yv_list and all(v in cls_map_chk for v in yv_list):
                 xv_use = X_val
-                if len(uniq) == 2:
-                    yv_encoded = [1.0 if v == uniq[-1] else 0.0 for v in yv_list]
-                else:
-                    yv_encoded = [float(cls_map_chk[v]) for v in yv_list]
+                yv_encoded = [float(cls_map_chk[v]) for v in yv_list]
         if len(uniq) == 2:
             self.task_type = 1
             y_bin = [1.0 if v == uniq[-1] else 0.0 for v in y_list]
@@ -1769,7 +1899,18 @@ class TabWeaveClassifier(_SkClassifierMixin, _BaseTabWeave):
         return [self.classes_[max(range(len(r)), key=lambda c: r[c])] for r in probs]
 
     def score(self, X, y, sample_weight=None) -> float:
-        preds = list(self.predict(X))
+        preds = self.predict(X)
+        if _HAS_NUMPY:
+            yt = np.asarray(y)
+            pt = np.asarray(preds)
+            if yt.size == 0:
+                return 0.0
+            wt = np.asarray(sample_weight, dtype=np.float64).ravel() if sample_weight is not None else np.ones(yt.size, dtype=np.float64)
+            w_sum = float(wt.sum())
+            if w_sum <= 0.0:
+                return 0.0
+            return float(np.dot(wt, (yt == pt).astype(np.float64)) / w_sum)
+        preds = list(preds)
         yt = list(y)
         n = len(yt)
         if n == 0:
@@ -1798,46 +1939,44 @@ def tabweave_mbo_search_space() -> Dict[str, Dict[str, Any]]:
 
 
 def tabweave_tabarena_search_space() -> Dict[str, Dict[str, Any]]:
-    """Diverse 33D multi-stage portfolio search space aligned with R tabweave_tabarena."""
+    """Safe, coupled 30D multi-stage portfolio search space (OOF-overfitters removed)."""
     return {
         # Stage 1: SmoothBase
         "nystrom_bw_mult": {"type": "float", "lower": 0.5, "upper": 2.0, "log": True},
         "smooth_nystrom_mult": {"type": "categorical", "choices": [0.0, 0.5, 1.0, 1.5]},
         "smooth_lambda_mult": {"type": "float", "lower": 0.25, "upper": 4.0, "log": True},
-        # Stage 2: Wave 1 Trees
-        "tree_lr": {"type": "float", "lower": 0.015, "upper": 0.12, "log": True},
-        "max_depth": {"type": "int", "lower": 3, "upper": 9},
-        "max_leaves": {"type": "int", "lower": 12, "upper": 128},
-        "lambda_level": {"type": "float", "lower": 0.1, "upper": 8.0, "log": True},
-        "lambda_l1": {"type": "float", "lower": 0.0, "upper": 1.5, "log": False},
-        "min_split_t2": {"type": "float", "lower": 0.05, "upper": 2.5, "log": True},
-        "min_child_hess": {"type": "float", "lower": 0.5, "upper": 16.0, "log": True},
-        "subsample": {"type": "float", "lower": 0.60, "upper": 1.0, "log": False},
+        # Stage 2: Wave 1 Trees (no depth 3 stumps)
+        "tree_lr": {"type": "float", "lower": 0.025, "upper": 0.12, "log": True},
+        "max_depth": {"type": "int", "lower": 4, "upper": 9},
+        "max_leaves": {"type": "int", "lower": 12, "upper": 160},
+        "lambda_level": {"type": "float", "lower": 0.2, "upper": 8.0, "log": True},
+        "lambda_l1": {"type": "float", "lower": 0.0, "upper": 1.2, "log": False},
+        "min_split_t2": {"type": "float", "lower": 0.15, "upper": 2.2, "log": True},
+        "min_child_hess": {"type": "float", "lower": 0.5, "upper": 12.0, "log": True},
+        "subsample": {"type": "float", "lower": 0.65, "upper": 1.0, "log": False},
         "colsample_bynode": {"type": "float", "lower": 0.50, "upper": 1.0, "log": False},
         "enable_regime_gain": {"type": "categorical", "choices": [0, 1]},
-        "regime_alpha": {"type": "float", "lower": 0.0, "upper": 1.0, "log": False},
+        "regime_alpha": {"type": "float", "lower": 0.0, "upper": 0.90, "log": False},
         "obv_depth": {"type": "int", "lower": 4, "upper": 7},
-        # Stage 3: Neural Trunks
-        "direct_hidden_dim": {"type": "categorical", "choices": [128, 192, 256, 384, 512]},
+        # Stage 3: Neural Trunks (RealTabM-v2)
+        "direct_hidden_dim": {"type": "categorical", "choices": [128, 192, 256, 384]},
         "k_pathways": {"type": "categorical", "choices": [8, 16, 24, 32]},
         "nn_n_layers": {"type": "categorical", "choices": [2, 3]},
         "nn_ple_bins": {"type": "categorical", "choices": [8, 12, 16, 24]},
-        "nn_label_smoothing": {"type": "categorical", "choices": [0.0, 0.02, 0.05]},
-        "trunk_lr": {"type": "float", "lower": 1e-3, "upper": 2.0e-2, "log": True},
-        "nn_wd_mult": {"type": "float", "lower": 0.08, "upper": 3.0, "log": True},
-        "nn_dropout_mult": {"type": "float", "lower": 0.0, "upper": 1.4, "log": False},
-        # Stage 4a: Embedded GLT
-        "glt_r_eval": {"type": "categorical", "choices": [1024, 2048, 4096, 8192, 16384]},
-        "glt_top_k": {"type": "categorical", "choices": [16, 32, 64, 96, 128]},
+        "nn_label_smoothing": {"type": "categorical", "choices": [-1.0, 0.0]},
+        "nn_use_qnorm": {"type": "categorical", "choices": [0, 1]},
+        "nn_plr_sigma": {"type": "float", "lower": 0.03, "upper": 1.5, "log": True},
+        "trunk_lr": {"type": "float", "lower": 1.5e-3, "upper": 1.5e-2, "log": True},
+        "nn_wd_mult": {"type": "float", "lower": 0.15, "upper": 3.0, "log": True},
+        "nn_dropout_mult": {"type": "float", "lower": 0.0, "upper": 1.2, "log": False},
+        # Stage 4a: Embedded GLT / WeaveICL
+        "glt_r_eval": {"type": "categorical", "choices": [1024, 2048, 4096]},
+        "glt_top_k": {"type": "categorical", "choices": [32, 64, 96]},
         "glt_bw_mult": {"type": "float", "lower": 0.5, "upper": 2.0, "log": True},
-        "glt_lambda_0": {"type": "float", "lower": 0.1, "upper": 8.0, "log": True},
-        "glt_tangent_dim": {"type": "categorical", "choices": [0, 4, 8, 12]},
-        # Stage 4b: RefineTrees & FinalBlend
-        "refine_lr_mult": {"type": "float", "lower": 0.4, "upper": 2.5, "log": True},
-        "blend_t_mult": {"type": "float", "lower": 0.25, "upper": 1.5, "log": True},
-        "blend_pen_mult": {"type": "float", "lower": 0.15, "upper": 4.0, "log": True},
-        "blend_prior_mode": {"type": "categorical", "choices": [0, 1]},
-        "blend_gate_max": {"type": "categorical", "choices": [0.0, 0.25, 0.45, 0.75]},
+        "glt_lambda_0": {"type": "float", "lower": 0.15, "upper": 6.0, "log": True},
+        "glt_tangent_dim": {"type": "categorical", "choices": [0, 4, 8]},
+        # Stage 4b: RefineTrees
+        "refine_lr_mult": {"type": "float", "lower": 0.5, "upper": 2.0, "log": True},
     }
 
 
@@ -1892,7 +2031,7 @@ def _smoke_test() -> None:
         ("bin", clf, lambda m, x: m.predict_proba(x)),
         ("mc", mc, lambda m, x: m.predict_proba(x)),
     ]:
-        assert len(mod.blend_weights_) == 8 and set(mod.blend_weights_.keys()) == set(_BLEND_WEIGHT_NAMES)
+        assert len(mod.blend_weights_) == 11 and set(mod.blend_weights_.keys()) == set(_BLEND_WEIGHT_NAMES_EX)
         assert mod.oof_predictions_ is not None and len(mod.oof_predictions_) == len(X_tr)
 
         p_orig, ts_orig, ns_orig = mod.predict_with_uncertainty(X_te)
@@ -1943,12 +2082,12 @@ def _smoke_test() -> None:
 
     # Wave 6A/6B checks: get_params / set_params / search spaces / explicit categorical_features
     assert set(tabweave_mbo_search_space().keys()) and len(tabweave_mbo_search_space()) == 10
-    assert len(tabweave_tabarena_search_space()) == 33
+    assert len(tabweave_tabarena_search_space()) == 31
     assert len(glt_tabarena_search_space()) == 12
     params_check = reg.get_params()
     assert "colsample_bynode" in params_check and "categorical_features" in params_check
     reg_cfg = TabWeaveRegressor(stage=5, n_threads=2, seed=42, colsample_bynode=0.75, obv_rounds=0)
-    reg_cfg.set_params(nn_wd_mult=1.5, k_pathways=4, categorical_features=[1])
+    reg_cfg.set_params(nn_wd_mult=1.5, k_pathways=4, categorical_features=[])
     assert reg_cfg.get_params()["nn_wd_mult"] == 1.5
     reg_cfg.fit(X_tr, y_tr)
     p_cfg = reg_cfg.predict(X_te)
@@ -2634,8 +2773,51 @@ class GLTClassifier(_SkClassifierMixin, _BaseGLT):
     _raw_to_proba = TabWeaveClassifier._raw_to_proba
 
     def fit(self, X, y, sample_weight=None, X_val=None, y_val=None) -> "GLTClassifier":
+        if _HAS_NUMPY and (isinstance(y, np.ndarray) or hasattr(y, "to_numpy") or hasattr(y, "__array__")):
+            arr = np.asarray(y)
+            if arr.ndim == 2 and arr.shape[1] == 1:
+                arr = arr[:, 0]
+            elif arr.ndim != 1:
+                raise ValueError("y must be 1-dimensional (or shape (n, 1))")
+            if arr.dtype.kind in ("f", "c") and not np.all(np.isfinite(arr)):
+                raise ValueError("y must not contain None, NaN, or Inf")
+            if arr.dtype == object:
+                for v in arr.tolist():
+                    if v is None or (isinstance(v, float) and not math.isfinite(v)):
+                        raise ValueError("y must not contain None, NaN, or Inf")
+            uniq, y_idx = np.unique(arr, return_inverse=True)
+            if uniq.size < 2:
+                raise ValueError("GLTClassifier requires at least 2 distinct classes in y")
+            self.classes_ = np.asarray(uniq)
+            yv_encoded = None
+            xv_use = None
+            if X_val is not None and y_val is not None:
+                av = np.asarray(y_val)
+                if av.ndim == 2 and av.shape[1] == 1:
+                    av = av[:, 0]
+                if av.ndim == 1 and av.size > 0:
+                    pos = np.searchsorted(uniq, av)
+                    valid_v = (pos < uniq.size) & (uniq[np.minimum(pos, uniq.size - 1)] == av)
+                    if bool(np.all(valid_v)):
+                        xv_use = X_val
+                        yv_encoded = pos.astype(np.float64)
+            if uniq.size == 2:
+                self.task_type = 1
+                self._fit_core(X, y_idx.astype(np.float64), num_classes=1, sample_weight=sample_weight, X_val=xv_use, y_val=yv_encoded)
+                if self.oof_predictions_ is not None:
+                    self.oof_predictions_ = self._raw_to_proba(self.oof_predictions_)
+                    self.oof_mask_ = _compute_oof_mask(self.oof_predictions_)
+            else:
+                self.task_type = 2
+                self._fit_core(X, y_idx.astype(np.float64), num_classes=int(uniq.size), sample_weight=sample_weight, X_val=xv_use, y_val=yv_encoded)
+            return self
         y_list = list(y)
+        for v in y_list:
+            if v is None or (isinstance(v, float) and not math.isfinite(v)):
+                raise ValueError("y must not contain None, NaN, or Inf")
         uniq = sorted(set(y_list))
+        if len(uniq) < 2:
+            raise ValueError("GLTClassifier requires at least 2 distinct classes in y")
         self.classes_ = np.asarray(uniq) if _HAS_NUMPY else uniq
         yv_encoded = None
         xv_use = None

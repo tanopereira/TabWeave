@@ -139,10 +139,168 @@ _INT_HP_KEYS = frozenset(
         "refine_n_rounds",
         "blend_prior_mode",
         "cal_mode",
+        "eval_metric_code",
+        "target_transform_mode",
+        "nn_arch_mode",
         "r_eval",
         "use_manifold_index",
     }
 )
+
+_EVAL_METRIC_MAP = {
+    "roc_auc": 1,
+    "roc_auc_ovo_macro": 1,
+    "roc_auc_ovr_macro": 1,
+    "average_precision": 1,
+    "log_loss": 2,
+    "pac_score": 2,
+    "root_mean_squared_error": 3,
+    "rmse": 3,
+    "mse": 3,
+    "mean_squared_error": 3,
+    "r2": 3,
+    "mean_absolute_error": 4,
+    "mae": 4,
+    "median_absolute_error": 4,
+}
+
+
+def _resolve_metric_code(metric_obj: Any) -> int:
+    if metric_obj is None:
+        return 0
+    name = str(getattr(metric_obj, "name", metric_obj)).strip().lower()
+    return _EVAL_METRIC_MAP.get(name, 0)
+
+
+def generate_single_config_tabweave(rng) -> Dict[str, Any]:
+    """Sample a single coupled, safe TabWeave HPO configuration (no toxic OOF overfitters)."""
+    max_depth = int(rng.integers(4, 9, endpoint=True))
+    leaf_frac = float(math.exp(rng.uniform(math.log(0.25), math.log(0.85))))
+    max_leaves = int(max(12, min(160, round(leaf_frac * (2 ** max_depth)))))
+
+    use_regime = int(rng.choice([0, 1]))
+    regime_alpha = float(rng.uniform(0.15, 0.90)) if use_regime else 0.0
+
+    smooth_nystrom_mult = float(rng.choice([0.0, 0.5, 1.0, 1.5]))
+    nystrom_bw_mult = (
+        float(math.exp(rng.uniform(math.log(0.5), math.log(2.0))))
+        if smooth_nystrom_mult > 0.0
+        else 1.0
+    )
+
+    direct_hidden_dim = int(rng.choice([128, 192, 256, 384]))
+    lr_hi = 8.0e-3 if direct_hidden_dim >= 384 else 1.5e-2
+    trunk_lr = float(math.exp(rng.uniform(math.log(1.5e-3), math.log(lr_hi))))
+
+    glt_tier = str(rng.choice(["compact", "balanced", "dense"]))
+    if glt_tier == "compact":
+        glt_r_eval, glt_top_k, glt_tangent_dim = 1024, 32, 0
+    elif glt_tier == "balanced":
+        glt_r_eval, glt_top_k, glt_tangent_dim = 2048, 64, 4
+    else:
+        glt_r_eval, glt_top_k, glt_tangent_dim = 4096, 96, 8
+
+    return {
+        # Stage 1: SmoothBase
+        "smooth_nystrom_mult": smooth_nystrom_mult,
+        "nystrom_bw_mult": nystrom_bw_mult,
+        "smooth_lambda_mult": float(math.exp(rng.uniform(math.log(0.25), math.log(4.0)))),
+        # Stage 2: Wave 1 Trees (coupled depth/leaf & regime)
+        "tree_lr": float(math.exp(rng.uniform(math.log(0.025), math.log(0.12)))),
+        "max_depth": max_depth,
+        "max_leaves": max_leaves,
+        "lambda_level": float(math.exp(rng.uniform(math.log(0.2), math.log(8.0)))),
+        "lambda_l1": float(rng.uniform(0.0, 1.2)),
+        "min_split_t2": float(math.exp(rng.uniform(math.log(0.15), math.log(2.2)))),
+        "min_child_hess": float(math.exp(rng.uniform(math.log(0.5), math.log(12.0)))),
+        "subsample": float(rng.uniform(0.65, 1.0)),
+        "colsample_bynode": float(rng.uniform(0.50, 1.0)),
+        "enable_regime_gain": use_regime,
+        "regime_alpha": regime_alpha,
+        "obv_depth": int(rng.integers(4, 7, endpoint=True)),
+        # Stage 3: Neural Trunks (RealTabM-v2 coupled width/LR)
+        "direct_hidden_dim": direct_hidden_dim,
+        "k_pathways": int(rng.choice([8, 16, 24, 32])),
+        "nn_n_layers": int(rng.choice([2, 3])),
+        "nn_ple_bins": int(rng.choice([8, 12, 16, 24])),
+        "nn_label_smoothing": float(rng.choice([-1.0, 0.0])),
+        "nn_use_qnorm": int(rng.choice([0, 1])),
+        "nn_arch_mode": int(rng.choice([0, 1])),
+        "nn_plr_sigma": float(math.exp(rng.uniform(math.log(0.03), math.log(1.5)))),
+        "trunk_lr": trunk_lr,
+        "nn_wd_mult": float(math.exp(rng.uniform(math.log(0.15), math.log(3.0)))),
+        "nn_dropout_mult": float(rng.uniform(0.0, 1.2)),
+        # Stage 4a: Embedded GLT / WeaveICL (coherent tier)
+        "glt_r_eval": glt_r_eval,
+        "glt_top_k": glt_top_k,
+        "glt_tangent_dim": glt_tangent_dim,
+        "glt_bw_mult": float(math.exp(rng.uniform(math.log(0.5), math.log(2.0)))),
+        "glt_lambda_0": float(math.exp(rng.uniform(math.log(0.15), math.log(6.0)))),
+        # Stage 4b: RefineTrees
+        "refine_lr_mult": float(math.exp(rng.uniform(math.log(0.5), math.log(2.0)))),
+    }
+
+
+def _curated_specialist_archetypes() -> List[Dict[str, Any]]:
+    """Curated orthogonal specialist configs seeded at _r1.._r4 (no hardcoded seed!)."""
+    return [
+        # _r1: GBDT-dominant deep-tree fast config
+        {
+            "max_depth": 8, "max_leaves": 96, "tree_lr": 0.05,
+            "lambda_level": 1.5, "colsample_bynode": 0.70, "subsample": 0.85,
+            "enable_regime_gain": 1, "regime_alpha": 0.55, "obv_depth": 6,
+            "smooth_nystrom_mult": 0.0, "direct_hidden_dim": 192, "k_pathways": 12,
+        },
+        # _r2: RealTabM neural-heavy smooth-surface config
+        {
+            "direct_hidden_dim": 384, "k_pathways": 24, "nn_n_layers": 3,
+            "nn_use_qnorm": 1, "nn_arch_mode": 1, "nn_plr_sigma": 0.15, "trunk_lr": 5.0e-3,
+            "nn_wd_mult": 0.5, "nn_dropout_mult": 0.4, "nn_label_smoothing": 0.0,
+            "max_depth": 5, "max_leaves": 24, "obv_depth": 5,
+        },
+        # _r3: High-regularization noisy / small / shifted table config
+        {
+            "max_depth": 4, "max_leaves": 14, "tree_lr": 0.035,
+            "lambda_level": 6.0, "lambda_l1": 0.8, "min_split_t2": 1.8,
+            "min_child_hess": 6.0, "subsample": 0.72, "colsample_bynode": 0.60,
+            "smooth_lambda_mult": 2.5, "nn_wd_mult": 2.0, "nn_dropout_mult": 1.0,
+            "glt_lambda_0": 3.0,
+        },
+        # _r4: SmoothBase + GLT geometry-heavy config
+        {
+            "smooth_nystrom_mult": 1.5, "nystrom_bw_mult": 0.9, "smooth_lambda_mult": 0.5,
+            "glt_r_eval": 4096, "glt_top_k": 64, "glt_tangent_dim": 6,
+            "glt_bw_mult": 0.85, "glt_lambda_0": 0.4, "refine_lr_mult": 1.25,
+            "nn_plr_sigma": 0.35, "direct_hidden_dim": 256, "k_pathways": 16,
+        },
+    ]
+
+
+def generate_configs_tabweave(num_random_configs: int = 200, seed: int = 1234) -> List[Dict[str, Any]]:
+    """Generate curated specialist archetypes followed by coupled random configs."""
+    if num_random_configs <= 0:
+        return []
+    if _HAS_NUMPY:
+        rng = np.random.default_rng(seed)
+    else:
+        class _PyRng:
+            def __init__(self, s: int) -> None:
+                self._r = random.Random(s)
+            def integers(self, lo: int, hi: int, endpoint: bool = False) -> int:
+                return self._r.randint(lo, hi if endpoint else hi - 1)
+            def uniform(self, lo: float, hi: float) -> float:
+                return self._r.uniform(lo, hi)
+            def choice(self, seq):
+                return self._r.choice(list(seq))
+        rng = _PyRng(seed)
+
+    archetypes = _curated_specialist_archetypes()
+    out: List[Dict[str, Any]] = []
+    for cfg in archetypes[:num_random_configs]:
+        out.append(dict(cfg))
+    for _ in range(max(0, num_random_configs - len(out))):
+        out.append(generate_single_config_tabweave(rng))
+    return out
 
 def _build_ag_config_generator(cls, raw_space: Dict[str, Dict[str, Any]], manual_configs: Optional[List[Dict[str, Any]]] = None):
     from autogluon.common.space import Categorical, Int, Real  # type: ignore
@@ -316,6 +474,10 @@ class TabWeaveTabArenaModel(_AGAbstractModel):
     ag_key = "TABWEAVE"
     ag_name = "TabWeave"
     ag_priority = 100
+    seed_name = "seed"
+    _default_ag_args_ensemble_extra = {"vary_seed_across_folds": True}
+    default_resources_physical_cores_only = True
+    cheap_hyperparameters = {"preset": "fast", "stage": 1, "k_folds": 2}
 
     @classmethod
     def supported_problem_types(cls) -> List[str]:
@@ -323,18 +485,63 @@ class TabWeaveTabArenaModel(_AGAbstractModel):
 
     @classmethod
     def config_generator(cls, manual_configs: Optional[List[Dict[str, Any]]] = None):
-        """Return TabArena ConfigGenerator wrapping the 33D TabWeave search space."""
+        """Return TabArena CustomAGConfigGenerator wrapping coupled TabWeave search space."""
+        if _HAS_AUTOGLUON:
+            from tabarena.utils.config_utils import CustomAGConfigGenerator  # type: ignore
+            return CustomAGConfigGenerator(
+                model_cls=cls,
+                search_space_func=generate_configs_tabweave,
+                manual_configs=manual_configs if manual_configs is not None else [{}],
+            )
         return _build_ag_config_generator(cls, tabweave_tabarena_search_space(), manual_configs)
+
+    @classmethod
+    def _estimate_memory_usage_static(
+        cls,
+        *,
+        X,
+        hyperparameters: Optional[Dict[str, Any]] = None,
+        num_classes: int = 1,
+        **kwargs: Any,
+    ) -> int:
+        del hyperparameters, kwargs
+        n_rows = int(len(X)) if hasattr(X, "__len__") else 1000
+        n_cols = int(X.shape[1]) if hasattr(X, "shape") and len(X.shape) >= 2 else 16
+        nc = max(1, int(num_classes or 1))
+        data_bytes = n_rows * n_cols * 8
+        est = 256 * 1024 * 1024 + max(5 * data_bytes, n_rows * nc * 24 * 8 + n_rows * n_cols * 12)
+        return int(est)
+
+    def reduce_memory_size(
+        self,
+        remove_fit: bool = True,
+        remove_info: bool = False,
+        requires_save: bool = True,
+        **kwargs: Any,
+    ):
+        if remove_fit and getattr(self, "model", None) is not None:
+            self.model.oof_predictions_ = None
+            self.model.oof_mask_ = None
+        if _HAS_AUTOGLUON:
+            return super().reduce_memory_size(
+                remove_fit=remove_fit,
+                remove_info=remove_info,
+                requires_save=requires_save,
+                **kwargs,
+            )  # type: ignore[misc]
+        return None
 
     def _set_default_params(self) -> None:
         default_params: Dict[str, Any] = {
             "stage": 5,
             "preset": "balanced",
             "k_folds": -1,
+            "active_folds": -1,
             "n_threads": 4,
             "seed": 42,
             "use_ts_refinement": True,
             "surrogate_mode": False,
+            "use_ext_val": False,
             "verbose": 0,
         }
         for param, val in default_params.items():
@@ -347,7 +554,7 @@ class TabWeaveTabArenaModel(_AGAbstractModel):
                 default_aux = dict(super()._get_default_auxiliary_params())  # type: ignore[misc]
             except Exception:
                 default_aux = {}
-        default_aux["valid_raw_types"] = ["int", "float", "category"]
+        default_aux["valid_raw_types"] = ["int", "float", "category", "bool"]
         return default_aux
 
     def _preprocess(self, X, is_train: bool = False, **kwargs: Any):
@@ -368,19 +575,55 @@ class TabWeaveTabArenaModel(_AGAbstractModel):
         **kwargs: Any,
     ) -> "TabWeaveTabArenaModel":
         X = self.preprocess(X, y=y, is_train=True)
-        X_val_proc = self.preprocess(X_val) if (X_val is not None and y_val is not None) else None
+        raw_params = dict(self._get_model_params())
+        # Never leak outer AutoGluon bag holdout (X_val, y_val) into 7-stage selection unless opted in
+        use_ext_val = bool(raw_params.get("use_ext_val", False))
+        X_val_proc = (
+            self.preprocess(X_val)
+            if (use_ext_val and X_val is not None and y_val is not None)
+            else None
+        )
+        y_val_use = y_val if (X_val_proc is not None) else None
 
         ptype = str(getattr(self, "problem_type", "regression")).lower()
         est_cls = TabWeaveRegressor if ptype == "regression" else TabWeaveClassifier
         valid_param_names = set(est_cls._get_param_names())
 
-        raw_params = dict(self._get_model_params())
         if isinstance(num_cpus, (int, float)) and not isinstance(num_cpus, bool) and int(num_cpus) > 0:
             raw_params["n_threads"] = int(num_cpus)
         if isinstance(time_limit, (int, float)) and not isinstance(time_limit, bool) and float(time_limit) > 0.0:
-            raw_params["time_limit_sec"] = float(time_limit)
+            raw_params["time_limit_sec"] = 0.90 * float(time_limit)
         if "categorical_features" in kwargs and kwargs["categorical_features"] is not None:
             raw_params["categorical_features"] = kwargs["categorical_features"]
+
+        # Adaptive bag-child multi-fidelity CV inside AutoGluon bagging/holdout
+        n_rows_tr = int(len(X)) if hasattr(X, "__len__") else 0
+        if (
+            X_val is not None
+            and int(raw_params.get("k_folds", -1)) <= 0
+            and int(raw_params.get("active_folds", -1)) <= 0
+        ):
+            if n_rows_tr >= 30000:
+                raw_params["k_folds"] = 4
+                raw_params["active_folds"] = 2
+            elif n_rows_tr >= 5000:
+                raw_params["k_folds"] = 5
+                raw_params["active_folds"] = 3
+
+        # Map AutoGluon eval_metric / stopping_metric into TabWeave objective & calibration
+        metric_code = _resolve_metric_code(getattr(self, "eval_metric", None))
+        if metric_code == 0:
+            metric_code = _resolve_metric_code(getattr(self, "stopping_metric", None))
+        if metric_code > 0 and "eval_metric_code" in valid_param_names:
+            raw_params["eval_metric_code"] = metric_code
+            if metric_code == 1:  # roc_auc / rank: avoid per-fold nonlinear BetaCal distortion under prob averaging
+                if int(raw_params.get("cal_mode", -1)) < 0:
+                    raw_params["cal_mode"] = 0
+                if float(raw_params.get("nn_label_smoothing", -1.0)) < 0.0:
+                    raw_params["nn_label_smoothing"] = 0.0
+            elif metric_code == 2:  # log_loss
+                if float(raw_params.get("nn_label_smoothing", -1.0)) < 0.0:
+                    raw_params["nn_label_smoothing"] = 0.0
 
         params: Dict[str, Any] = {}
         for k, v in raw_params.items():
@@ -392,7 +635,7 @@ class TabWeaveTabArenaModel(_AGAbstractModel):
                 params[k] = v
 
         est = est_cls(**params)
-        est.fit(X, y, sample_weight=sample_weight, X_val=X_val_proc, y_val=y_val)
+        est.fit(X, y, sample_weight=sample_weight, X_val=X_val_proc, y_val=y_val_use)
         self.model = est
         if ptype == "regression":
             self._is_binary = False
@@ -435,6 +678,7 @@ class GLTTabArenaModel(TabWeaveTabArenaModel):
     ag_key = "GLT"
     ag_name = "GLT"
     ag_priority = 100
+    cheap_hyperparameters = {"preset": "fast", "k_folds": 2, "max_steps": 4, "n_landmarks": 64}
 
     @classmethod
     def config_generator(cls, manual_configs: Optional[List[Dict[str, Any]]] = None):
@@ -445,10 +689,12 @@ class GLTTabArenaModel(TabWeaveTabArenaModel):
         default_params: Dict[str, Any] = {
             "preset": "balanced",
             "k_folds": -1,
+            "active_folds": -1,
             "n_threads": 4,
             "seed": 42,
             "use_ts_refinement": True,
             "surrogate_mode": False,
+            "use_ext_val": False,
             "verbose": 0,
         }
         for param, val in default_params.items():
@@ -466,17 +712,23 @@ class GLTTabArenaModel(TabWeaveTabArenaModel):
         **kwargs: Any,
     ) -> "GLTTabArenaModel":
         X = self.preprocess(X, y=y, is_train=True)
-        X_val_proc = self.preprocess(X_val) if (X_val is not None and y_val is not None) else None
+        raw_params = dict(self._get_model_params())
+        use_ext_val = bool(raw_params.get("use_ext_val", False))
+        X_val_proc = (
+            self.preprocess(X_val)
+            if (use_ext_val and X_val is not None and y_val is not None)
+            else None
+        )
+        y_val_use = y_val if (X_val_proc is not None) else None
 
         ptype = str(getattr(self, "problem_type", "regression")).lower()
         est_cls = GLTRegressor if ptype == "regression" else GLTClassifier
         valid_param_names = set(est_cls._get_param_names())
 
-        raw_params = dict(self._get_model_params())
         if isinstance(num_cpus, (int, float)) and not isinstance(num_cpus, bool) and int(num_cpus) > 0:
             raw_params["n_threads"] = int(num_cpus)
         if isinstance(time_limit, (int, float)) and not isinstance(time_limit, bool) and float(time_limit) > 0.0:
-            raw_params["time_limit_sec"] = float(time_limit)
+            raw_params["time_limit_sec"] = 0.90 * float(time_limit)
         if "categorical_features" in kwargs and kwargs["categorical_features"] is not None:
             raw_params["categorical_features"] = kwargs["categorical_features"]
 
@@ -487,7 +739,7 @@ class GLTTabArenaModel(TabWeaveTabArenaModel):
             params[k] = int(v) if (k in _INT_HP_KEYS and v is not None) else v
 
         est = est_cls(**params)
-        est.fit(X, y, sample_weight=sample_weight, X_val=X_val_proc, y_val=y_val)
+        est.fit(X, y, sample_weight=sample_weight, X_val=X_val_proc, y_val=y_val_use)
         self.model = est
         if ptype == "regression":
             self._is_binary = False
@@ -508,7 +760,14 @@ def _self_test() -> None:
 
     port = get_tabarena_portfolio_configs(n_configs=5, seed=42)
     assert len(port) == 5 and port[0]["config_name"] == "TabWeave_default"
-    assert len(get_tabarena_search_space()) == 17
+    sp = get_tabarena_search_space()
+    assert len(sp) >= 25
+    gen_cfgs = generate_configs_tabweave(6, seed=1234)
+    assert len(gen_cfgs) == 6 and all("seed" not in c for c in gen_cfgs)
+    assert all("blend_prior_mode" not in c for c in gen_cfgs)
+    assert TabWeaveTabArenaModel.seed_name == "seed"
+    assert TabWeaveTabArenaModel._default_ag_args_ensemble_extra.get("vary_seed_across_folds") is True
+    assert TabWeaveTabArenaModel.default_resources_physical_cores_only is True
     assert TabWeaveTabArenaModel.supported_problem_types() == ["binary", "multiclass", "regression"]
 
     for ptype, yv in [("regression", y_reg), ("binary", y_bin), ("multiclass", y_mc)]:

@@ -8,6 +8,7 @@
 #include "regime_trees.hpp"
 #include "spectral_anchor.hpp"
 #include "uncertainty_head.hpp"
+#include "weave_icl.hpp"
 #include <Eigen/Dense>
 #include <algorithm>
 #include <array>
@@ -24,7 +25,7 @@ class TabWeaveModel;
 
 namespace detail {
 
-constexpr uint32_t kSerializationVersion = 11u;
+constexpr uint32_t kSerializationVersion = 14u;
 constexpr uint8_t kSerializationMagic[4] = {'T', 'W', 'V', '1'};
 
 inline uint64_t fnv1a_64(const uint8_t* data, size_t len) noexcept {
@@ -880,6 +881,9 @@ inline void write_sub_trunk(BinWriter& w, const SubTrunk& st) {
   if (st.n_layers >= 3) {
     w.write_mat_xf(st.act_alpha3.val);
   }
+  w.write_f64(st.ts_beta);
+  w.write_bool(st.use_bma);
+  w.write_pod_vec(st.bma_prior);
 }
 
 inline void read_adam_val_only(BinReader& r, math::AdamParam& p) {
@@ -994,6 +998,15 @@ inline void read_sub_trunk(BinReader& r, SubTrunk& st, uint32_t ver) {
     st.act_alpha3.m.resize(0, 0);
     st.act_alpha3.v.resize(0, 0);
   }
+  if (ver >= 13u) {
+    st.ts_beta = r.read_f64();
+    st.use_bma = r.read_bool();
+    r.read_pod_vec(st.bma_prior);
+  } else {
+    st.ts_beta = 1.0;
+    st.use_bma = false;
+    st.bma_prior.clear();
+  }
 }
 
 inline void write_modulated_trunk(BinWriter& w, const ModulatedTrunk& mt) {
@@ -1056,6 +1069,16 @@ inline void write_modulated_trunk(BinWriter& w, const ModulatedTrunk& mt) {
   w.write_bool(mt.use_film_cfg);
   w.write_i32(mt.n_layers);
   w.write_pod_vec(mt.raw_cols);
+  w.write_pod_vec(mt.oh_cols);
+  w.write_pod_vec(mt.oh_nbins);
+  w.write_pod_vec(mt.oh_has_miss);
+  w.write_pod_vec(mt.cat_hi_idx);
+  w.write_pod_vec(mt.bma_prior);
+  // TWV1 v14: TabGLU gated bilinear feature spec
+  w.write_pod_vec(mt.tabglu_a);
+  w.write_pod_vec(mt.tabglu_b);
+  w.write_vec_xd(mt.tabglu_mean);
+  w.write_vec_xd(mt.tabglu_inv_std);
 }
 
 inline void read_modulated_trunk(BinReader& r, ModulatedTrunk& mt, uint32_t ver) {
@@ -1133,6 +1156,30 @@ inline void read_modulated_trunk(BinReader& r, ModulatedTrunk& mt, uint32_t ver)
   mt.n_layers = (ver >= 4u) ? r.read_i32() : 2;
   if (ver >= 5u) r.read_pod_vec(mt.raw_cols);
   else mt.raw_cols.clear();
+  if (ver >= 13u) {
+    r.read_pod_vec(mt.oh_cols);
+    r.read_pod_vec(mt.oh_nbins);
+    r.read_pod_vec(mt.oh_has_miss);
+    r.read_pod_vec(mt.cat_hi_idx);
+    r.read_pod_vec(mt.bma_prior);
+  } else {
+    mt.oh_cols.clear();
+    mt.oh_nbins.clear();
+    mt.oh_has_miss.clear();
+    mt.cat_hi_idx.clear();
+    mt.bma_prior.clear();
+  }
+  if (ver >= 14u) {
+    r.read_pod_vec(mt.tabglu_a);
+    r.read_pod_vec(mt.tabglu_b);
+    r.read_vec_xd(mt.tabglu_mean);
+    r.read_vec_xd(mt.tabglu_inv_std);
+  } else {
+    mt.tabglu_a.clear();
+    mt.tabglu_b.clear();
+    mt.tabglu_mean.resize(0);
+    mt.tabglu_inv_std.resize(0);
+  }
 }
 
 inline void write_uncertainty_head(BinWriter& w, const CalibratedUncertaintyHead& uh) {
@@ -1245,6 +1292,57 @@ inline std::vector<uint8_t> serialize_model(const ModelT& m) {
   w.write_i32(m.cfg.k_folds);
   w.write_f64(m.cfg.time_limit_sec);
   w.write_bool(m.cfg.surrogate_mode);
+  // TWV1 v12: complete ModelConfig round-trip (all 47 Wave 7-12 knobs)
+  w.write_i32(m.cfg.active_folds);
+  w.write_i32(m.cfg.manifold_max_support);
+  w.write_f64(m.cfg.smooth_nystrom_mult);
+  w.write_i32(m.cfg.smooth_force_kernel);
+  w.write_f64(m.cfg.smooth_lambda_mult);
+  w.write_i32(m.cfg.smooth_max_pairs);
+  w.write_f64(m.cfg.slope_lr);
+  w.write_f64(m.cfg.lambda_slope);
+  w.write_f64(m.cfg.min_child_hess);
+  w.write_i32(m.cfg.tree_patience);
+  w.write_i32(m.cfg.allow_dual_stream);
+  w.write_i32(m.cfg.nn_n_layers);
+  w.write_i32(m.cfg.nn_max_epochs);
+  w.write_i32(m.cfg.nn_patience);
+  w.write_i32(m.cfg.nn_batch_size);
+  w.write_i32(m.cfg.nn_ple_bins);
+  w.write_i32(m.cfg.nn_periodic_k_freq);
+  w.write_f64(m.cfg.nn_label_smoothing);
+  w.write_f64(m.cfg.nn_adam_beta2);
+  w.write_i32(m.cfg.nn_allow_cycle2);
+  w.write_i32(m.cfg.nn_use_qnorm);
+  w.write_i32(m.cfg.glt_mode);
+  w.write_i32(m.cfg.glt_n_landmarks);
+  w.write_i32(m.cfg.glt_r_eval);
+  w.write_i32(m.cfg.glt_top_k);
+  w.write_i32(m.cfg.glt_tangent_dim);
+  w.write_i32(m.cfg.glt_emb_dim);
+  w.write_i32(m.cfg.glt_hidden_dim);
+  w.write_i32(m.cfg.glt_max_steps);
+  w.write_f64(m.cfg.glt_metric_lr);
+  w.write_f64(m.cfg.glt_weight_decay);
+  w.write_f64(m.cfg.glt_lambda_0);
+  w.write_f64(m.cfg.glt_bw_mult);
+  w.write_i32(m.cfg.glt_max_cliffs);
+  w.write_i32(m.cfg.glt_n_heads);
+  w.write_i32(m.cfg.glt_use_manifold_index);
+  w.write_i32(m.cfg.glt_manifold_max_support);
+  w.write_i32(m.cfg.refine_n_rounds);
+  w.write_f64(m.cfg.refine_lr_mult);
+  w.write_f64(m.cfg.blend_t_mult);
+  w.write_f64(m.cfg.blend_pen_mult);
+  w.write_i32(m.cfg.blend_prior_mode);
+  w.write_f64(m.cfg.blend_gate_max);
+  w.write_f64(m.cfg.blend_w_max);
+  w.write_i32(m.cfg.cal_mode);
+  w.write_i32(m.cfg.eval_metric_code);
+  w.write_f64(m.cfg.nn_plr_sigma);
+  // TWV1 v14: Wave 4 ModelConfig fields
+  w.write_i32(m.cfg.target_transform_mode);
+  w.write_i32(m.cfg.nn_arch_mode);
 
   w.write_i32(m.n_features);
   w.write_i32(m.out_dim);
@@ -1317,6 +1415,50 @@ inline std::vector<uint8_t> serialize_model(const ModelT& m) {
   m.manifold_index.serialize_to(w, true);
   w.write_bool(m.refine_uses_manifold_margin);
 
+  // TWV1 v14: YeoJohnsonTransform, WeaveICL & InductiveMCA
+  w.write_bool(m.yj_transform.active);
+  if (m.yj_transform.active) {
+    w.write_bool(m.yj_transform.use_mae);
+    w.write_bool(m.yj_transform.use_boxcox);
+    w.write_f64(m.yj_transform.lambda);
+    w.write_f64(m.yj_transform.y_med);
+    w.write_f64(m.yj_transform.y_iqr);
+    w.write_f64(m.yj_transform.y_shift);
+    w.write_f64(m.yj_transform.y_lo_clamp);
+    w.write_f64(m.yj_transform.y_hi_clamp);
+    w.write_f64(m.yj_transform.sigma_z_def);
+  }
+  w.write_bool(m.weave_icl.active);
+  if (m.weave_icl.active) {
+    w.write_i32(m.weave_icl.out_dim);
+    w.write_i32(m.weave_icl.d_desc);
+    w.write_i32(m.weave_icl.n_support);
+    w.write_i32(m.weave_icl.psi_nn_src);
+    w.write_bool(m.weave_icl.uses_u_oob);
+    w.write_bool(m.weave_icl.uses_psi0);
+    w.write_f32(m.weave_icl.neff_tau);
+    for (int i = 0; i < 3; ++i) w.write_f32(m.weave_icl.temp_w[i]);
+    w.write_f32(m.weave_icl.alpha_scale);
+    for (int i = 0; i < 3; ++i) w.write_f64(m.weave_icl.v_w[i]);
+    w.write_i32(m.weave_icl.n_raw_cols);
+    w.write_pod_vec(m.weave_icl.raw_cols);
+    w.write_pod_vec(m.weave_icl.raw_weights);
+    w.write_mat_xf(m.weave_icl.K_sup);
+    w.write_vec_xf(m.weave_icl.sigma_sup);
+    w.write_mat_xf(m.weave_icl.R_sup);
+  }
+  w.write_bool(m.manifold_mca.active);
+  if (m.manifold_mca.active) {
+    w.write_i32(m.manifold_mca.out_dim);
+    w.write_i32(m.manifold_mca.tot_bins);
+    w.write_pod_vec(m.manifold_mca.cat_cols);
+    w.write_pod_vec(m.manifold_mca.col_nbins);
+    w.write_pod_vec(m.manifold_mca.col_offsets);
+    w.write_pod_vec(m.manifold_mca.bin_weight);
+    w.write_pod_vec(m.manifold_mca.bin_mean);
+    w.write_mat_xf(m.manifold_mca.proj);
+  }
+
   uint64_t crc = detail::fnv1a_64(w.buf.data(), w.buf.size());
   w.write_u64(crc);
   return w.buf;
@@ -1387,6 +1529,62 @@ inline ModelT deserialize_model(const uint8_t* data, size_t len) {
     m.cfg.k_folds = r.read_i32();
     m.cfg.time_limit_sec = r.read_f64();
     m.cfg.surrogate_mode = r.read_bool();
+  }
+  if (ver >= 12u) {
+    m.cfg.active_folds = r.read_i32();
+    m.cfg.manifold_max_support = r.read_i32();
+    m.cfg.smooth_nystrom_mult = r.read_f64();
+    m.cfg.smooth_force_kernel = r.read_i32();
+    m.cfg.smooth_lambda_mult = r.read_f64();
+    m.cfg.smooth_max_pairs = r.read_i32();
+    m.cfg.slope_lr = r.read_f64();
+    m.cfg.lambda_slope = r.read_f64();
+    m.cfg.min_child_hess = r.read_f64();
+    m.cfg.tree_patience = r.read_i32();
+    m.cfg.allow_dual_stream = r.read_i32();
+    m.cfg.nn_n_layers = r.read_i32();
+    m.cfg.nn_max_epochs = r.read_i32();
+    m.cfg.nn_patience = r.read_i32();
+    m.cfg.nn_batch_size = r.read_i32();
+    m.cfg.nn_ple_bins = r.read_i32();
+    m.cfg.nn_periodic_k_freq = r.read_i32();
+    m.cfg.nn_label_smoothing = r.read_f64();
+    m.cfg.nn_adam_beta2 = r.read_f64();
+    m.cfg.nn_allow_cycle2 = r.read_i32();
+    m.cfg.nn_use_qnorm = r.read_i32();
+    m.cfg.glt_mode = r.read_i32();
+    m.cfg.glt_n_landmarks = r.read_i32();
+    m.cfg.glt_r_eval = r.read_i32();
+    m.cfg.glt_top_k = r.read_i32();
+    m.cfg.glt_tangent_dim = r.read_i32();
+    m.cfg.glt_emb_dim = r.read_i32();
+    m.cfg.glt_hidden_dim = r.read_i32();
+    m.cfg.glt_max_steps = r.read_i32();
+    m.cfg.glt_metric_lr = r.read_f64();
+    m.cfg.glt_weight_decay = r.read_f64();
+    m.cfg.glt_lambda_0 = r.read_f64();
+    m.cfg.glt_bw_mult = r.read_f64();
+    m.cfg.glt_max_cliffs = r.read_i32();
+    m.cfg.glt_n_heads = r.read_i32();
+    m.cfg.glt_use_manifold_index = r.read_i32();
+    m.cfg.glt_manifold_max_support = r.read_i32();
+    m.cfg.refine_n_rounds = r.read_i32();
+    m.cfg.refine_lr_mult = r.read_f64();
+    m.cfg.blend_t_mult = r.read_f64();
+    m.cfg.blend_pen_mult = r.read_f64();
+    m.cfg.blend_prior_mode = r.read_i32();
+    m.cfg.blend_gate_max = r.read_f64();
+    m.cfg.blend_w_max = r.read_f64();
+    m.cfg.cal_mode = r.read_i32();
+    m.cfg.eval_metric_code = r.read_i32();
+    m.cfg.nn_plr_sigma = r.read_f64();
+  }
+  if (ver >= 14u) {
+    m.cfg.target_transform_mode = r.read_i32();
+    m.cfg.nn_arch_mode = r.read_i32();
+  } else {
+    m.cfg.target_transform_mode = -1;
+    m.cfg.nn_arch_mode = 0;
   }
 
   m.n_features = r.read_i32();
@@ -1488,6 +1686,57 @@ inline ModelT deserialize_model(const uint8_t* data, size_t len) {
     m.manifold_basin_res.clear();
     m.manifold_index.reset();
     m.refine_uses_manifold_margin = false;
+  }
+  if (ver >= 14u) {
+    m.yj_transform.reset();
+    m.yj_transform.active = r.read_bool();
+    if (m.yj_transform.active) {
+      m.yj_transform.use_mae = r.read_bool();
+      m.yj_transform.use_boxcox = r.read_bool();
+      m.yj_transform.lambda = r.read_f64();
+      m.yj_transform.y_med = r.read_f64();
+      m.yj_transform.y_iqr = r.read_f64();
+      m.yj_transform.y_shift = r.read_f64();
+      m.yj_transform.y_lo_clamp = r.read_f64();
+      m.yj_transform.y_hi_clamp = r.read_f64();
+      m.yj_transform.sigma_z_def = r.read_f64();
+    }
+    m.weave_icl.reset();
+    m.weave_icl.active = r.read_bool();
+    if (m.weave_icl.active) {
+      m.weave_icl.out_dim = r.read_i32();
+      m.weave_icl.d_desc = r.read_i32();
+      m.weave_icl.n_support = r.read_i32();
+      m.weave_icl.psi_nn_src = r.read_i32();
+      m.weave_icl.uses_u_oob = r.read_bool();
+      m.weave_icl.uses_psi0 = r.read_bool();
+      m.weave_icl.neff_tau = r.read_f32();
+      for (int i = 0; i < 3; ++i) m.weave_icl.temp_w[i] = r.read_f32();
+      m.weave_icl.alpha_scale = r.read_f32();
+      for (int i = 0; i < 3; ++i) m.weave_icl.v_w[i] = r.read_f64();
+      m.weave_icl.n_raw_cols = r.read_i32();
+      r.read_pod_vec(m.weave_icl.raw_cols);
+      r.read_pod_vec(m.weave_icl.raw_weights);
+      r.read_mat_xf(m.weave_icl.K_sup);
+      r.read_vec_xf(m.weave_icl.sigma_sup);
+      r.read_mat_xf(m.weave_icl.R_sup);
+    }
+    m.manifold_mca.reset();
+    m.manifold_mca.active = r.read_bool();
+    if (m.manifold_mca.active) {
+      m.manifold_mca.out_dim = r.read_i32();
+      m.manifold_mca.tot_bins = r.read_i32();
+      r.read_pod_vec(m.manifold_mca.cat_cols);
+      r.read_pod_vec(m.manifold_mca.col_nbins);
+      r.read_pod_vec(m.manifold_mca.col_offsets);
+      r.read_pod_vec(m.manifold_mca.bin_weight);
+      r.read_pod_vec(m.manifold_mca.bin_mean);
+      r.read_mat_xf(m.manifold_mca.proj);
+    }
+  } else {
+    m.yj_transform.reset();
+    m.weave_icl.reset();
+    m.manifold_mca.reset();
   }
 
   if (r.pos() != r.end()) {

@@ -1424,6 +1424,8 @@ struct TSRefContext {
   bool has_degenerate = false;
   bool has_weights = false;
   const double* weight_ptr = nullptr;
+  const double* y_ptr = nullptr;
+  double y_chk = 0.0;
   std::vector<double> sw;
   double sum_sw = 0.0;
 
@@ -1450,6 +1452,8 @@ struct TSRefContext {
     has_degenerate = false;
     has_weights = (sample_weight != nullptr);
     weight_ptr = sample_weight;
+    y_ptr = y;
+    y_chk = (y && n > 0) ? (y[0] + 2.0 * y[n / 2] + 3.0 * y[n - 1]) : 0.0;
     sum_sw = static_cast<double>(std::max(0, n));
     if (n <= 0 || t == TaskType::Regression || y == nullptr) {
       sw.clear();
@@ -1633,9 +1637,11 @@ inline double compute_ts_refinement(TaskType task, int n, int out_dim,
   TSRefContext local_ctx;
   TSRefContext* C_ptr = ctx;
   const int C_eff = (task == TaskType::Multiclass) ? std::max(2, out_dim) : 1;
+  const double y_chk_now = (y && n > 0) ? (y[0] + 2.0 * y[n / 2] + 3.0 * y[n - 1]) : 0.0;
   if (C_ptr == nullptr || !C_ptr->initialized || C_ptr->task != task ||
       C_ptr->n != n || C_ptr->out_dim != C_eff || std::abs(C_ptr->alpha - alpha) > 1e-12 ||
-      C_ptr->has_weights != (sample_weight != nullptr) || C_ptr->weight_ptr != sample_weight) {
+      C_ptr->has_weights != (sample_weight != nullptr) || C_ptr->weight_ptr != sample_weight ||
+      C_ptr->y_ptr != y || std::abs(C_ptr->y_chk - y_chk_now) > 1e-12) {
     if (C_ptr == nullptr) C_ptr = &local_ctx;
     C_ptr->init(task, n, out_dim, y, alpha, sample_weight);
   }
@@ -1862,7 +1868,7 @@ inline double compute_ts_refinement(TaskType task, int n, int out_dim,
       double row_max = -std::numeric_limits<double>::infinity();
       for (int c = 0; c < C; ++c) {
         double raw = eta[static_cast<size_t>(c) * n + i];
-        double val = std::isfinite(raw) ? std::clamp(raw, -35.0, 35.0) : 0.0;
+        double val = std::isfinite(raw) ? raw : 0.0;
         row_tmp[c] = val;
         if (val > row_max) row_max = val;
       }
@@ -1870,7 +1876,7 @@ inline double compute_ts_refinement(TaskType task, int n, int out_dim,
       double* z_row = Z_ptr + static_cast<size_t>(i) * C;
       double s_dot = 0.0;
       for (int c = 0; c < C; ++c) {
-        double zc = row_tmp[c] - row_max;
+        double zc = std::clamp(row_tmp[c] - row_max, -60.0, 0.0);
         z_row[c] = zc;
         s_dot += s_row[c] * zc;
       }
@@ -2292,7 +2298,21 @@ inline PairedOOFResult eval_paired_oof_improvement(TaskType task, int N, int out
     }
     double mw = sum_w * inv_n;
     double var_w = std::max(0.0, sum_w2 * inv_n - mw * mw);
-    if (std::isfinite(var_w) && var_w > 0.0) var_d = std::min(var_d, var_w);
+    res.raw_se = std::sqrt(std::max(1e-24, raw_var_d * inv_eff_n));
+    if (std::isfinite(var_w) && var_w > 0.0 && var_w < var_d) {
+      double se_w = std::sqrt(std::max(1e-24, var_w * inv_eff_n));
+      double t_raw = res.mean_d / res.raw_se;
+      double t_win = mw / se_w;
+      res.se = se_w;
+      if (res.mean_d > 0.0) {
+        res.t_stat = (mw > 0.0) ? std::min(t_raw, t_win) : 0.0;
+      } else if (res.mean_d < 0.0) {
+        res.t_stat = (mw < 0.0) ? std::max(t_raw, t_win) : 0.0;
+      } else {
+        res.t_stat = 0.0;
+      }
+      return res;
+    }
   }
   double se = std::sqrt(std::max(1e-24, var_d * inv_eff_n));
   res.se = se;
@@ -2958,7 +2978,9 @@ inline void fit_affine_calibration_on_rows(TaskType task, int N, int out_dim,
 inline AffineCalibrationResult fit_cv_affine_calibration(TaskType task, int N, int out_dim,
                                                          const double* eta, const double* y,
                                                          int seed,
-                                                         const double* sample_weight = nullptr) {
+                                                         const double* sample_weight = nullptr,
+                                                         const std::vector<int>* ext_fold_of = nullptr,
+                                                         int ext_k_cv = -1) {
   AffineCalibrationResult res;
   const int C = (task == TaskType::Multiclass) ? std::max(2, out_dim) : 1;
   res.bias.assign(C, 0.0);
@@ -2970,8 +2992,27 @@ inline AffineCalibrationResult fit_cv_affine_calibration(TaskType task, int N, i
     return res;
   }
 
-  constexpr int kCalFolds = 5;
-  std::vector<int> fold_of = make_stratified_folds(y, task, N, kCalFolds, static_cast<uint64_t>(seed + 1511));
+  int kCalFolds = 5;
+  std::vector<int> fold_of;
+  if (ext_fold_of && static_cast<int>(ext_fold_of->size()) == N && ext_k_cv >= 2) {
+    bool ok_f = true;
+    std::vector<int> fcnt(ext_k_cv, 0);
+    for (int i = 0; i < N; ++i) {
+      int fi = (*ext_fold_of)[i];
+      if (fi < 0 || fi >= ext_k_cv) { ok_f = false; break; }
+      fcnt[fi]++;
+    }
+    for (int f = 0; f < ext_k_cv && ok_f; ++f) {
+      if (fcnt[f] < 1) ok_f = false;
+    }
+    if (ok_f) {
+      kCalFolds = ext_k_cv;
+      fold_of = *ext_fold_of;
+    }
+  }
+  if (fold_of.empty()) {
+    fold_of = make_stratified_folds(y, task, N, kCalFolds, static_cast<uint64_t>(seed + 1511));
+  }
   std::vector<std::vector<int>> tr_r(kCalFolds), va_r(kCalFolds);
   for (int f = 0; f < kCalFolds; ++f) {
     va_r[f].reserve(N / kCalFolds + 4);
@@ -3172,6 +3213,419 @@ struct AdamParam {
         vp[i] -= alpha * mv / (std::sqrt(std::max(0.0f, vv)) + eps_scaled);
       }
     }
+  }
+};
+
+// Yeo-Johnson / shifted Box-Cox MLE target transform with 7-point Gauss-Hermite quadrature unwarping
+// for RMSE and exact direct median inverse for MAE.
+struct YeoJohnsonTransform {
+  bool active = false;
+  bool use_mae = false;
+  bool use_boxcox = false;
+  double lambda = 1.0;
+  double y_med = 0.0;
+  double y_iqr = 1.0;
+  double y_shift = 0.0;
+  double y_lo_clamp = -1e9;
+  double y_hi_clamp = 1e9;
+  double sigma_z_def = 0.0;
+
+  void reset() noexcept {
+    active = false;
+    use_mae = false;
+    use_boxcox = false;
+    lambda = 1.0;
+    y_med = 0.0;
+    y_iqr = 1.0;
+    y_shift = 0.0;
+    y_lo_clamp = -1e9;
+    y_hi_clamp = 1e9;
+    sigma_z_def = 0.0;
+  }
+
+  static inline double bc_fwd(double u, double lam) noexcept {
+    u = std::max(1e-12, u);
+    if (std::abs(lam) < 1e-6) return std::log(u);
+    return (std::pow(u, lam) - 1.0) / lam;
+  }
+
+  static inline double bc_inv(double w, double lam) noexcept {
+    w = std::clamp(w, -20.0, 20.0);
+    if (std::abs(lam) < 1e-6) return std::exp(w);
+    double inner = lam * w + 1.0;
+    if (inner <= 1e-12) return (lam > 0.0) ? 0.0 : std::exp(20.0);
+    return std::exp(std::clamp(std::log(inner) / lam, -20.0, 20.0));
+  }
+
+  static inline double yj_fwd(double z, double lam) noexcept {
+    if (z >= 0.0) {
+      if (std::abs(lam) < 1e-6) return std::log1p(z);
+      return (std::pow(z + 1.0, lam) - 1.0) / lam;
+    } else {
+      double m = 2.0 - lam;
+      if (std::abs(m) < 1e-6) return -std::log1p(-z);
+      return -(std::pow(1.0 - z, m) - 1.0) / m;
+    }
+  }
+
+  static inline double yj_inv(double w, double lam) noexcept {
+    // Clamp extreme w so pow/exp never overflows to Inf/NaN
+    w = std::clamp(w, -25.0, 25.0);
+    if (w >= 0.0) {
+      if (std::abs(lam) < 1e-6) return std::expm1(std::min(w, 20.0));
+      double inner = lam * w + 1.0;
+      if (inner <= 1e-8) return (lam < 0.0) ? std::expm1(20.0) : 0.0;
+      double lp = std::log(inner) / lam;
+      return std::expm1(std::clamp(lp, -20.0, 20.0));
+    } else {
+      double m = 2.0 - lam;
+      if (std::abs(m) < 1e-6) return -std::expm1(std::min(-w, 20.0));
+      double inner = 1.0 - m * w;
+      if (inner <= 1e-8) return (m < 0.0) ? -std::expm1(20.0) : 0.0;
+      double lp = std::log(inner) / m;
+      return -std::expm1(std::clamp(lp, -20.0, 20.0));
+    }
+  }
+
+  inline double forward(double y) const noexcept {
+    if (!active) return y;
+    if (use_boxcox) {
+      double u = std::clamp((y + y_shift) / y_med, 1e-12, 1e12);
+      return bc_fwd(u, lambda);
+    }
+    double z = std::clamp((y - y_med) / y_iqr, -1e6, 1e6);
+    return yj_fwd(z, lambda);
+  }
+
+  inline double inverse_direct(double w) const noexcept {
+    if (!active) return w;
+    double y = use_boxcox ? (y_med * bc_inv(w, lambda) - y_shift)
+                          : (y_med + y_iqr * yj_inv(w, lambda));
+    return std::clamp(y, y_lo_clamp, y_hi_clamp);
+  }
+
+  // 7-point probabilists' Gauss-Hermite nodes and weights for E[g^-1(w + sigma * xi)], xi ~ N(0, 1)
+  inline void inverse_gh7_with_se(double w, double sigma_w,
+                                  double& out_mean, double& out_se) const noexcept {
+    if (!active) {
+      out_mean = w;
+      out_se = (std::isfinite(sigma_w) && sigma_w > 0.0) ? sigma_w : 0.0;
+      return;
+    }
+    if (use_mae) {
+      out_mean = inverse_direct(w);
+      double s = (std::isfinite(sigma_w) && sigma_w > 1e-6) ? std::min(sigma_w, 3.0) : 0.0;
+      out_se = (s > 0.0)
+                   ? std::max(1e-12, 0.5 * std::abs(inverse_direct(w + s) - inverse_direct(w - s)))
+                   : 0.0;
+      return;
+    }
+    if (!std::isfinite(sigma_w) || sigma_w <= 1e-6) {
+      out_mean = inverse_direct(w);
+      out_se = 0.0;
+      return;
+    }
+    double sig = std::min(sigma_w, 3.0);
+    // Probabilists' GH-7 nodes: sqrt(2) * physicists' roots; weights / sqrt(pi)
+    static constexpr double kNodes[7] = {
+        -3.750439717725742, -2.366759410734541, -1.154405394739968,
+         0.0,
+         1.154405394739968,  2.366759410734541,  3.750439717725742};
+    static constexpr double kWeights[7] = {
+        0.000548268855972, 0.030757123967585, 0.240123178599399,
+        0.457142857142857,
+        0.240123178599399, 0.030757123967585, 0.000548268855972};
+    double yk[7];
+    double mu = 0.0;
+    for (int k = 0; k < 7; ++k) {
+      yk[k] = inverse_direct(w + sig * kNodes[k]);
+      mu += kWeights[k] * yk[k];
+    }
+    double var = 0.0;
+    for (int k = 0; k < 7; ++k) {
+      double d = yk[k] - mu;
+      var += kWeights[k] * d * d;
+    }
+    out_mean = std::clamp(mu, y_lo_clamp, y_hi_clamp);
+    out_se = std::sqrt(std::max(0.0, var));
+  }
+
+  inline double inverse_gh7(double w, double sigma_w) const noexcept {
+    double out_mean = 0.0, out_se = 0.0;
+    inverse_gh7_with_se(w, sigma_w, out_mean, out_se);
+    return out_mean;
+  }
+
+  static inline double compute_skewness(const double* y, int N) {
+    if (N < 8) return 0.0;
+    double m = 0.0;
+    for (int i = 0; i < N; ++i) m += y[i];
+    m /= N;
+    double m2 = 0.0, m3 = 0.0;
+    for (int i = 0; i < N; ++i) {
+      double d = y[i] - m;
+      m2 += d * d;
+      m3 += d * d * d;
+    }
+    m2 /= N;
+    if (m2 <= 1e-18) return 0.0;
+    return (m3 / N) / std::pow(m2, 1.5);
+  }
+
+  bool fit(const double* y, int N, int mode, int eval_metric_code) {
+    reset();
+    if (mode == 0 || N < 40 || !y) return false;
+    use_mae = (eval_metric_code == 4);
+
+    std::vector<double> ys;
+    ys.reserve(N);
+    double y_min = std::numeric_limits<double>::infinity();
+    double y_max = -std::numeric_limits<double>::infinity();
+    for (int i = 0; i < N; ++i) {
+      if (std::isfinite(y[i])) {
+        ys.push_back(y[i]);
+        if (y[i] < y_min) y_min = y[i];
+        if (y[i] > y_max) y_max = y[i];
+      }
+    }
+    if (static_cast<int>(ys.size()) < 40 || y_max - y_min <= 1e-12) return false;
+
+    double skew = compute_skewness(ys.data(), static_cast<int>(ys.size()));
+    // Auto-mode only warps genuinely right-skewed / heavy upper-tail regression targets
+    if (mode < 0 && (N < 80 || skew <= 1.25)) return false;
+
+    std::sort(ys.begin(), ys.end());
+    size_t n_ok = ys.size();
+    y_med = ys[n_ok / 2];
+    double q25 = ys[n_ok / 4];
+    double q75 = ys[(3 * n_ok) / 4];
+    double iqr = q75 - q25;
+    if (iqr <= 1e-12) iqr = (y_max - y_min) * 0.25;
+    y_iqr = std::max(1e-9, iqr);
+    double span = std::max(1e-9, y_max - y_min);
+    // Safe tail bounds allow realistic extrapolation without exp() overflow
+    y_lo_clamp = (y_min >= 0.0) ? 0.0 : (y_min - 3.0 * span);
+    y_hi_clamp = y_max + 4.0 * span;
+
+    std::vector<double> z(n_ok);
+    double sum_jac = 0.0;
+    if (y_min >= 0.0) {
+      use_boxcox = true;
+      if (y_min > 1e-9 * y_iqr) {
+        y_shift = 0.0;
+      } else {
+        double pos_min = 0.05 * y_iqr;
+        for (size_t i = 0; i < n_ok; ++i) {
+          if (ys[i] > 1e-12) {
+            pos_min = ys[i];
+            break;
+          }
+        }
+        y_shift = 0.5 * pos_min;
+      }
+      y_med = std::max(1e-9, ys[n_ok / 2] + y_shift);
+      for (size_t i = 0; i < n_ok; ++i) {
+        z[i] = std::max(1e-12, (ys[i] + y_shift) / y_med);
+        sum_jac += std::log(z[i]);
+      }
+    } else {
+      use_boxcox = false;
+      y_shift = 0.0;
+      for (size_t i = 0; i < n_ok; ++i) {
+        z[i] = (ys[i] - y_med) / y_iqr;
+        sum_jac += (z[i] >= 0.0) ? std::log1p(z[i]) : -std::log1p(-z[i]);
+      }
+    }
+
+    // 1D profile MLE over lambda (auto: pole-free [0.0, 0.90]; forced: [-1.0, 2.0])
+    const double lam_lo = (mode < 0) ? 0.0 : -1.0;
+    const double lam_hi = (mode < 0) ? 0.90 : 2.0;
+    const int n_grid = (mode < 0) ? 36 : 60;
+    double best_lam = 1.0;
+    double best_ll = -std::numeric_limits<double>::infinity();
+    std::vector<double> w(n_ok);
+    for (int gi = 0; gi <= n_grid; ++gi) {
+      double lam = lam_lo + (lam_hi - lam_lo) * (static_cast<double>(gi) / static_cast<double>(n_grid));
+      double mu = 0.0;
+      bool fin = true;
+      for (size_t i = 0; i < n_ok; ++i) {
+        double v = use_boxcox ? bc_fwd(z[i], lam) : yj_fwd(z[i], lam);
+        if (!std::isfinite(v)) { fin = false; break; }
+        w[i] = v;
+        mu += v;
+      }
+      if (!fin) continue;
+      mu /= static_cast<double>(n_ok);
+      double var = 0.0;
+      for (size_t i = 0; i < n_ok; ++i) {
+        double d = w[i] - mu;
+        var += d * d;
+      }
+      var /= static_cast<double>(n_ok);
+      if (var <= 1e-18 || !std::isfinite(var)) continue;
+      double ll = -0.5 * static_cast<double>(n_ok) * std::log(var) + (lam - 1.0) * sum_jac;
+      if (ll > best_ll) {
+        best_ll = ll;
+        best_lam = lam;
+      }
+    }
+    if (!std::isfinite(best_ll)) return false;
+    // Skip near-identity warp (|lambda - 1| < 0.08) in auto mode
+    if (mode < 0 && std::abs(best_lam - 1.0) < 0.08) return false;
+    // Also verify skewness strictly improves in warped space in auto mode
+    if (mode < 0) {
+      for (size_t i = 0; i < n_ok; ++i) w[i] = use_boxcox ? bc_fwd(z[i], best_lam) : yj_fwd(z[i], best_lam);
+      double w_skew = compute_skewness(w.data(), static_cast<int>(n_ok));
+      if (std::abs(w_skew) >= 0.75 * std::abs(skew)) return false;
+    }
+
+    lambda = best_lam;
+    active = true;
+    return true;
+  }
+
+  // Fast K-fold ridge OOF check in original y-space to guarantee auto-mode never regresses RMSE/MAE.
+  bool verify_oof_gain(const float* z_soft_cm, int N, int d_cols,
+                       const double* y_orig, const std::vector<int>& fold_of,
+                       int k_folds, const double* sample_weight = nullptr) {
+    if (!active) return false;
+    if (!z_soft_cm || !y_orig || N < 40 || d_cols <= 0 || k_folds < 2 ||
+        static_cast<int>(fold_of.size()) != N) {
+      reset();
+      return false;
+    }
+
+    const int P = std::min(d_cols, 24);
+    const int D = P + 1; // + intercept at index P
+    std::vector<double> w_vec(N, 0.0);
+    for (int i = 0; i < N; ++i) w_vec[i] = forward(y_orig[i]);
+
+    std::vector<double> pred_raw(N, 0.0);
+    std::vector<double> pred_yj(N, 0.0);
+    std::vector<uint8_t> seen(N, 0u);
+    std::vector<double> xrow(D, 1.0);
+
+    for (int f = 0; f < k_folds; ++f) {
+      Eigen::MatrixXd XtX = Eigen::MatrixXd::Zero(D, D);
+      Eigen::VectorXd Xty = Eigen::VectorXd::Zero(D);
+      Eigen::VectorXd Xtw = Eigen::VectorXd::Zero(D);
+      int n_tr = 0;
+      for (int i = 0; i < N; ++i) {
+        if (fold_of[i] == f) continue;
+        double wi = sample_weight ? std::max(0.0, sample_weight[i]) : 1.0;
+        if (wi <= 0.0) continue;
+        for (int j = 0; j < P; ++j) {
+          float v = z_soft_cm[static_cast<size_t>(j) * static_cast<size_t>(N) + static_cast<size_t>(i)];
+          xrow[j] = std::isfinite(v) ? std::clamp(static_cast<double>(v), -6.0, 6.0) : 0.0;
+        }
+        xrow[P] = 1.0;
+        for (int j = 0; j < D; ++j) {
+          double wxj = wi * xrow[j];
+          Xty(j) += wxj * y_orig[i];
+          Xtw(j) += wxj * w_vec[i];
+          for (int k = j; k < D; ++k) XtX(j, k) += wxj * xrow[k];
+        }
+        ++n_tr;
+      }
+      if (n_tr < D + 4) {
+        reset();
+        return false;
+      }
+      for (int j = 0; j < D; ++j) {
+        for (int k = 0; k < j; ++k) XtX(j, k) = XtX(k, j);
+      }
+      for (int j = 0; j < P; ++j) XtX(j, j) += 1.0;
+      XtX(P, P) += 1e-8;
+      Eigen::LDLT<Eigen::MatrixXd> ldlt(XtX);
+      if (ldlt.info() != Eigen::Success) {
+        reset();
+        return false;
+      }
+      Eigen::VectorXd b_y = ldlt.solve(Xty);
+      Eigen::VectorXd b_w = ldlt.solve(Xtw);
+      if (!b_y.allFinite() || !b_w.allFinite()) {
+        reset();
+        return false;
+      }
+
+      double w_ss = 0.0, w_wt = 0.0;
+      for (int i = 0; i < N; ++i) {
+        if (fold_of[i] == f) continue;
+        double wi = sample_weight ? std::max(0.0, sample_weight[i]) : 1.0;
+        if (wi <= 0.0) continue;
+        double wh = b_w(P);
+        for (int j = 0; j < P; ++j) {
+          float v = z_soft_cm[static_cast<size_t>(j) * static_cast<size_t>(N) + static_cast<size_t>(i)];
+          double xv = std::isfinite(v) ? std::clamp(static_cast<double>(v), -6.0, 6.0) : 0.0;
+          wh += b_w(j) * xv;
+        }
+        double d = w_vec[i] - wh;
+        w_ss += wi * d * d;
+        w_wt += wi;
+      }
+      double sig_f = (w_wt > 1.0) ? std::clamp(std::sqrt(w_ss / w_wt), 1e-4, 3.0) : 0.0;
+
+      for (int i = 0; i < N; ++i) {
+        if (fold_of[i] != f) continue;
+        double yh = b_y(P);
+        double wh = b_w(P);
+        for (int j = 0; j < P; ++j) {
+          float v = z_soft_cm[static_cast<size_t>(j) * static_cast<size_t>(N) + static_cast<size_t>(i)];
+          double xv = std::isfinite(v) ? std::clamp(static_cast<double>(v), -6.0, 6.0) : 0.0;
+          yh += b_y(j) * xv;
+          wh += b_w(j) * xv;
+        }
+        pred_raw[i] = yh;
+        pred_yj[i] = inverse_gh7(wh, sig_f);
+        seen[i] = 1u;
+      }
+    }
+
+    double sum_raw = 0.0, sum_yj = 0.0, sum_w = 0.0;
+    double sum_wd = 0.0, sum_wd2 = 0.0;
+    int n_ev = 0;
+    for (int i = 0; i < N; ++i) {
+      if (!seen[i]) continue;
+      double wi = sample_weight ? std::max(0.0, sample_weight[i]) : 1.0;
+      if (wi <= 0.0) continue;
+      double er = y_orig[i] - pred_raw[i];
+      double ey = y_orig[i] - pred_yj[i];
+      if (!std::isfinite(er) || !std::isfinite(ey)) {
+        reset();
+        return false;
+      }
+      double lr = use_mae ? std::abs(er) : (0.5 * er * er);
+      double ly = use_mae ? std::abs(ey) : (0.5 * ey * ey);
+      double di = lr - ly;
+      sum_raw += wi * lr;
+      sum_yj += wi * ly;
+      sum_w += wi;
+      sum_wd += wi * di;
+      sum_wd2 += wi * di * di;
+      ++n_ev;
+    }
+    if (n_ev < 20 || sum_w <= 1e-12 || sum_raw <= 1e-18) {
+      reset();
+      return false;
+    }
+    double ratio = use_mae ? (sum_yj / sum_raw) : std::sqrt(std::max(0.0, sum_yj) / sum_raw);
+    if (use_mae) {
+      double mean_d = sum_wd / sum_w;
+      double var_d = std::max(0.0, (sum_wd2 / sum_w) - mean_d * mean_d);
+      double se_d = std::sqrt(var_d / static_cast<double>(std::max(1, n_ev)));
+      double t_stat = (se_d > 1e-18) ? (mean_d / se_d) : 0.0;
+      if (ratio <= 0.985 && t_stat >= 1.65) {
+        return true;
+      }
+    } else {
+      auto pr = eval_paired_oof_improvement(
+          TaskType::Regression, N, 1, pred_raw.data(), pred_yj.data(), y_orig, 1.0, 1.0, sample_weight);
+      if (ratio <= 0.985 && pr.mean_d > 0.0 && pr.t_stat >= 1.65) {
+        return true;
+      }
+    }
+    reset();
+    return false;
   }
 };
 

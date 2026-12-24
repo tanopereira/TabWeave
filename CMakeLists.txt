@@ -11,6 +11,9 @@ endif()
 
 option(TABWEAVE_NATIVE_ARCH "Enable native CPU architecture tuning" ON)
 option(TABWEAVE_ENABLE_METAL "Enable Apple Metal GPU acceleration on macOS" ON)
+option(TABWEAVE_ENABLE_LTO "Enable ThinLTO optimization for Release builds" OFF)
+set(TABWEAVE_PGO_MODE "" CACHE STRING "PGO mode: '', 'generate', or 'use'")
+set(TABWEAVE_PGO_PROFILE "" CACHE FILEPATH "Path to merged .profdata file when TABWEAVE_PGO_MODE=use")
 
 # Include Eigen3 (required)
 if(NOT EIGEN3_INCLUDE_DIR)
@@ -115,6 +118,35 @@ else()
   endif()
 endif()
 
+# Optional ThinLTO and Clang PGO flags (non-MSVC)
+set(TABWEAVE_LINK_FLAGS "")
+if(NOT MSVC)
+  if(TABWEAVE_ENABLE_LTO)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "AppleClang|Clang")
+      list(APPEND TABWEAVE_CXX_FLAGS $<$<NOT:$<CONFIG:Debug>>:-flto=thin>)
+      list(APPEND TABWEAVE_LINK_FLAGS $<$<NOT:$<CONFIG:Debug>>:-flto=thin>)
+      message(STATUS "TabWeave ThinLTO: ENABLED")
+    else()
+      list(APPEND TABWEAVE_CXX_FLAGS $<$<NOT:$<CONFIG:Debug>>:-flto>)
+      list(APPEND TABWEAVE_LINK_FLAGS $<$<NOT:$<CONFIG:Debug>>:-flto>)
+      message(STATUS "TabWeave LTO: ENABLED")
+    endif()
+  endif()
+  if(TABWEAVE_PGO_MODE STREQUAL "generate")
+    list(APPEND TABWEAVE_CXX_FLAGS $<$<COMPILE_LANGUAGE:CXX>:-fprofile-instr-generate>)
+    list(APPEND TABWEAVE_LINK_FLAGS -fprofile-instr-generate)
+    message(STATUS "TabWeave PGO mode: GENERATE")
+  elseif(TABWEAVE_PGO_MODE STREQUAL "use")
+    if(NOT TABWEAVE_PGO_PROFILE)
+      message(FATAL_ERROR "TABWEAVE_PGO_MODE=use requires -DTABWEAVE_PGO_PROFILE=/path/to/merged.profdata")
+    endif()
+    list(APPEND TABWEAVE_CXX_FLAGS $<$<COMPILE_LANGUAGE:CXX>:-fprofile-instr-use=${TABWEAVE_PGO_PROFILE}> $<$<COMPILE_LANGUAGE:CXX>:-Wno-profile-instr-unprofiled> $<$<COMPILE_LANGUAGE:CXX>:-Wno-profile-instr-out-of-date>)
+    message(STATUS "TabWeave PGO mode: USE (${TABWEAVE_PGO_PROFILE})")
+  elseif(NOT TABWEAVE_PGO_MODE STREQUAL "")
+    message(FATAL_ERROR "Invalid TABWEAVE_PGO_MODE='${TABWEAVE_PGO_MODE}'. Expected '', 'generate', or 'use'.")
+  endif()
+endif()
+
 include_directories(
   ${CMAKE_CURRENT_SOURCE_DIR}/include
   ${EIGEN3_INCLUDE_DIR}
@@ -131,6 +163,7 @@ endif()
 add_library(tabweave SHARED ${TABWEAVE_LIB_SOURCES})
 target_compile_definitions(tabweave PRIVATE TABWEAVE_EXPORTS)
 target_compile_options(tabweave PRIVATE ${TABWEAVE_CXX_FLAGS})
+target_link_options(tabweave PRIVATE ${TABWEAVE_LINK_FLAGS})
 target_link_libraries(tabweave PRIVATE ${TABWEAVE_LIBS})
 set_target_properties(tabweave PROPERTIES
   POSITION_INDEPENDENT_CODE ON
@@ -142,13 +175,20 @@ set_target_properties(tabweave PROPERTIES
 # Native unit & diagnostic test binary
 add_executable(test_tabweave tests/test_tabweave.cpp)
 target_compile_options(test_tabweave PRIVATE ${TABWEAVE_CXX_FLAGS})
+target_link_options(test_tabweave PRIVATE ${TABWEAVE_LINK_FLAGS})
 target_link_libraries(test_tabweave PRIVATE tabweave ${TABWEAVE_LIBS})
 enable_testing()
 add_test(NAME tabweave_unit_tests COMMAND test_tabweave)
+set(TABWEAVE_PY_CANDIDATE "${CMAKE_CURRENT_SOURCE_DIR}/.tabarena_venv/bin/python")
+if(EXISTS "${TABWEAVE_PY_CANDIDATE}")
+  add_test(NAME tabweave_python_smoke COMMAND "${TABWEAVE_PY_CANDIDATE}" "${CMAKE_CURRENT_SOURCE_DIR}/bindings/python/tabweave.py")
+  add_test(NAME tabweave_tabarena_adapter COMMAND "${TABWEAVE_PY_CANDIDATE}" "${CMAKE_CURRENT_SOURCE_DIR}/bindings/python/tabweave_tabarena.py")
+endif()
 
 # Native C++ 5-fold CV ablation benchmark runner
 add_executable(bench_runner benchmarks/bench_runner.cpp)
 target_compile_options(bench_runner PRIVATE ${TABWEAVE_CXX_FLAGS})
+target_link_options(bench_runner PRIVATE ${TABWEAVE_LINK_FLAGS})
 target_link_libraries(bench_runner PRIVATE tabweave ${TABWEAVE_LIBS})
 
 install(TARGETS tabweave

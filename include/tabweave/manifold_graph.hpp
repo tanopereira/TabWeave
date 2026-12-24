@@ -16,6 +16,67 @@
 
 namespace tabweave {
 
+namespace claris {
+#ifndef TABWEAVE_CLARIS_SWS_DEFINED
+#define TABWEAVE_CLARIS_SWS_DEFINED
+inline int select_k_sws_auto(const Eigen::MatrixXf& X_sub,
+                               const std::vector<std::vector<int32_t>>& cand_labels,
+                               const std::vector<int>& cand_ks) {
+  const int N = static_cast<int>(X_sub.rows());
+  if (N < 16 || cand_labels.empty() || cand_labels.size() != cand_ks.size()) return 2;
+  const int min_c = std::max(3, static_cast<int>(std::ceil(N * std::max(0.01, std::min(0.05, 30.0 / N)))));
+  const int D = static_cast<int>(X_sub.cols());
+  double best_sws = -1.0;
+  int best_k = cand_ks[0];
+
+  for (size_t ci = 0; ci < cand_labels.size(); ++ci) {
+    const auto& lab = cand_labels[ci];
+    const int K = cand_ks[ci];
+    if (K < 2 || static_cast<int>(lab.size()) != N) continue;
+    std::vector<int> cnt(K, 0);
+    for (int i = 0; i < N; ++i) {
+      if (lab[i] >= 0 && lab[i] < K) ++cnt[lab[i]];
+    }
+    bool size_ok = true;
+    for (int k = 0; k < K; ++k) {
+      if (cnt[k] < min_c) { size_ok = false; break; }
+    }
+    if (!size_ok) continue;
+
+    Eigen::MatrixXf cen = Eigen::MatrixXf::Zero(K, D);
+    for (int i = 0; i < N; ++i) cen.row(lab[i]) += X_sub.row(i);
+    for (int k = 0; k < K; ++k) cen.row(k) /= static_cast<float>(cnt[k]);
+
+    double sil_sum = 0.0, marg_sum = 0.0;
+    for (int i = 0; i < N; ++i) {
+      const int lk = lab[i];
+      float a_d = (X_sub.row(i) - cen.row(lk)).norm();
+      float b_d = std::numeric_limits<float>::max();
+      for (int k = 0; k < K; ++k) {
+        if (k == lk) continue;
+        float dk = (X_sub.row(i) - cen.row(k)).norm();
+        if (dk < b_d) b_d = dk;
+      }
+      float denom = std::max(a_d, b_d);
+      if (denom > 1e-6f) {
+        double sil_i = static_cast<double>(b_d - a_d) / static_cast<double>(denom);
+        sil_sum += sil_i;
+        marg_sum += std::max(0.0, sil_i);
+      }
+    }
+    double sil_bar = std::max(0.0, sil_sum / N);
+    double marg_bar = std::max(0.0, marg_sum / N);
+    double sws = sil_bar * marg_bar;
+    if (sws > best_sws) {
+      best_sws = sws;
+      best_k = K;
+    }
+  }
+  return best_k;
+}
+#endif // TABWEAVE_CLARIS_SWS_DEFINED
+} // namespace claris
+
 namespace manifold {
 
 // Row-major feature space supporting continuous coordinates plus optional weighted nominal mismatch.
@@ -1102,13 +1163,17 @@ public:
     node_height.assign(tot, 0.0f);
     up_table.assign(static_cast<size_t>(lca_log) * static_cast<size_t>(tot), tot - 1);
 
-    // Parent pointers (root is tot - 1)
+    // Parent pointers (root is tot - 1); enforce bottom-up ultrametric monotonicity under Gini-forced merges
     up_table[tot - 1] = tot - 1;
     for (int t = 0; t < n_nodes - 1; ++t) {
       int32_t nid = n_nodes + t;
-      node_height[nid] = merges[t].weight;
-      up_table[merges[t].left] = nid;
-      up_table[merges[t].right] = nid;
+      int32_t l_ch = merges[t].left;
+      int32_t r_ch = merges[t].right;
+      float hl = (l_ch >= 0 && l_ch < tot) ? node_height[l_ch] : 0.0f;
+      float hr = (r_ch >= 0 && r_ch < tot) ? node_height[r_ch] : 0.0f;
+      node_height[nid] = std::max(merges[t].weight, std::max(hl, hr));
+      up_table[l_ch] = nid;
+      up_table[r_ch] = nid;
     }
     // Internal nodes are topologically ordered (children < parent), so reverse pass computes exact depths
     tree_depth[tot - 1] = 0;
@@ -1378,7 +1443,8 @@ public:
              const uint16_t* nom_slots = nullptr,
              const float* nom_rho = nullptr,
              const float* nu_nom = nullptr,
-             bool keep_lca = true) {
+             bool keep_lca = true,
+             bool use_sws_auto_k = false) {
     reset();
     n_rows = static_cast<int>(X_col_major.rows());
     if (n_rows < 16 || X_col_major.cols() <= 0) return;
@@ -1400,6 +1466,47 @@ public:
 
     k_coarse = std::clamp(n_rows / 40, 4, 16);
     k_fine = std::clamp(n_rows / 16, std::max(8, k_coarse), 48);
+
+    // CLARIS parameter-free SWS Auto-K selection over initial Genie dendrogram
+    if (use_sws_auto_k && n_rows >= 96) {
+      std::vector<GenieMST::MSTEdge> init_edges;
+      init_edges.reserve(n_edges);
+      for (int e = 0; e < n_edges; ++e) {
+        float w_e = (fuzzy.edges[e].mr_dist / fuzzy.median_mr) + 0.35f * fuzzy.edges[e].fuzzy_dist;
+        init_edges.push_back(GenieMST::MSTEdge{fuzzy.edges[e].u, fuzzy.edges[e].v, w_e});
+      }
+      GenieMST init_mst;
+      init_mst.build_from_edges(n_rows, std::move(init_edges), gini_threshold, &space, nullptr, false);
+      const int k_max = std::clamp(n_rows / 16, 3, 16);
+      static constexpr int kGrid[8] = {3, 4, 5, 6, 8, 10, 12, 16};
+      const int n_sub = std::min(n_rows, 1024);
+      const int d_x = static_cast<int>(X_col_major.cols());
+      std::vector<int> sub_idx(n_sub);
+      for (int si = 0; si < n_sub; ++si) {
+        sub_idx[si] = (n_sub == n_rows) ? si : static_cast<int>((static_cast<int64_t>(si) * n_rows) / n_sub);
+      }
+      Eigen::MatrixXf X_sub(n_sub, d_x);
+      for (int j = 0; j < d_x; ++j) {
+        const float* src = X_col_major.col(j).data();
+        float* dst = X_sub.col(j).data();
+        for (int si = 0; si < n_sub; ++si) dst[si] = src[sub_idx[si]];
+      }
+      std::vector<int> cand_ks;
+      std::vector<std::vector<int32_t>> cand_labs;
+      for (int kc : kGrid) {
+        if (kc > k_max) continue;
+        std::vector<int32_t> full_lab = init_mst.cut_clusters(kc);
+        if (static_cast<int>(full_lab.size()) != n_rows) continue;
+        std::vector<int32_t> sub_lab(n_sub);
+        for (int si = 0; si < n_sub; ++si) sub_lab[si] = full_lab[sub_idx[si]];
+        cand_ks.push_back(kc);
+        cand_labs.push_back(std::move(sub_lab));
+      }
+      if (!cand_ks.empty()) {
+        k_coarse = claris::select_k_sws_auto(X_sub, cand_labs, cand_ks);
+        k_fine = std::clamp(std::max(2 * k_coarse, n_rows / 20), std::max(6, k_coarse + 2), 48);
+      }
+    }
 
     // Determine bootstrap/fold-jackknife replicates (deterministic, kills MST single-linkage chaining)
     int n_folds_found = 0;

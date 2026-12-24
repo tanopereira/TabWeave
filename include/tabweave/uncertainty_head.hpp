@@ -195,18 +195,43 @@ public:
     }
     inv_bw = 1.0 / std::max(1e-6, bw);
 
-    // 4. Calibration rows + OOF residuals
+    // 4. Calibration rows + OOF residuals (disjoint from landmarks via deterministic splitmix64 when M < N)
     const int n_cal = (N <= 2048) ? N : 2048;
-    std::vector<int> cal_idx(n_cal);
-    for (int ci = 0; ci < n_cal; ++ci) {
-      cal_idx[ci] = (n_cal == N) ? ci : static_cast<int>((static_cast<int64_t>(ci) * N) / n_cal);
+    std::vector<int> cal_idx;
+    if (n_cal == N && M == N) {
+      cal_idx.resize(N);
+      std::iota(cal_idx.begin(), cal_idx.end(), 0);
+    } else {
+      std::vector<uint8_t> is_lm(N, 0u);
+      for (int r : lm_idx) {
+        if (r >= 0 && r < N) is_lm[r] = 1u;
+      }
+      std::vector<int> pool;
+      pool.reserve(N);
+      for (int i = 0; i < N; ++i) {
+        if (!is_lm[i]) pool.push_back(i);
+      }
+      if (pool.empty()) {
+        pool.resize(N);
+        std::iota(pool.begin(), pool.end(), 0);
+      }
+      const int np = static_cast<int>(pool.size());
+      const int nc_use = std::min(n_cal, np);
+      uint64_t rng_c = 0x9e3779b97f4a7c15ULL ^ (static_cast<uint64_t>(N) * 0xbf58476d1ce4e5b9ULL);
+      for (int k = 0; k < nc_use; ++k) {
+        rng_c = math::splitmix64(rng_c);
+        int j = k + static_cast<int>(math::lemire_range(rng_c, static_cast<uint32_t>(np - k)));
+        std::swap(pool[k], pool[j]);
+      }
+      cal_idx.assign(pool.begin(), pool.begin() + nc_use);
     }
+    const int n_cal_eff = static_cast<int>(cal_idx.size());
 
-    std::vector<double> cal_e(n_cal, 0.0);
-    std::vector<double> cal_w(n_cal, 1.0);
+    std::vector<double> cal_e(n_cal_eff, 0.0);
+    std::vector<double> cal_w(n_cal_eff, 1.0);
     double w_sum = 0.0;
     double ss_err = 0.0;
-    for (int ci = 0; ci < n_cal; ++ci) {
+    for (int ci = 0; ci < n_cal_eff; ++ci) {
       int r = cal_idx[ci];
       double e = row_residual(r, y_raw, oof_eta, task, out_dim);
       double wi = sample_weight ? std::max(0.0, sample_weight[r]) : 1.0;
@@ -270,23 +295,25 @@ public:
     }
 
     // 6. Compute raw GP variance on calibration rows (exact LOO variance when M == N)
-    std::vector<double> cal_v_gp(n_cal, 0.0);
-    if (M == N && n_cal == N && chol_ok) {
+    std::vector<double> cal_v_gp(n_cal_eff, 0.0);
+    if (M == N && n_cal_eff == N && chol_ok) {
       Eigen::MatrixXd A_inv = llt.solve(Eigen::MatrixXd::Identity(M, M));
       for (int i = 0; i < M; ++i) {
         double diag = std::max(1e-9, A_inv(i, i));
         cal_v_gp[i] = std::clamp((1.0 / diag) - tau_nugget, 0.0, 1.0);
       }
     } else {
-      eval_gp_var_batch(grid, cal_idx.data(), n_cal, cal_v_gp.data());
+      eval_gp_var_batch(grid, cal_idx.data(), n_cal_eff, cal_v_gp.data());
     }
 
     // 7. Ensemble variance signal s_ens^2 = tree_std^2 + nn_std^2 and optional manifold OOD signal
-    std::vector<double> cal_v_ens(n_cal, 0.0);
-    std::vector<double> cal_v_mf(n_cal, 0.0);
+    std::vector<double> cal_v_ens(n_cal_eff, 0.0);
+    std::vector<double> cal_v_mf(n_cal_eff, 0.0);
     double v_gp_mean = 0.0, v_ens_mean = 0.0, v_mf_mean = 0.0;
-    for (int ci = 0; ci < n_cal; ++ci) {
+    double w_norm_den = 0.0;
+    for (int ci = 0; ci < n_cal_eff; ++ci) {
       int r = cal_idx[ci];
+      double wi = cal_w[ci];
       double ts = (tree_std && r < tree_std->size() && std::isfinite((*tree_std)(r))) ? (*tree_std)(r) : 0.0;
       double ns = (nn_std && r < nn_std->size() && std::isfinite((*nn_std)(r))) ? (*nn_std)(r) : 0.0;
       double se2 = ts * ts + ns * ns;
@@ -296,13 +323,15 @@ public:
                       : 0.0;
       double mv2 = mv * mv;
       cal_v_mf[ci] = mv2;
-      v_gp_mean += cal_v_gp[ci];
-      v_ens_mean += se2;
-      v_mf_mean += mv2;
+      v_gp_mean += wi * cal_v_gp[ci];
+      v_ens_mean += wi * se2;
+      v_mf_mean += wi * mv2;
+      w_norm_den += wi;
     }
-    v_gp_mean /= static_cast<double>(n_cal);
-    v_ens_mean /= static_cast<double>(n_cal);
-    v_mf_mean /= static_cast<double>(n_cal);
+    if (w_norm_den <= 1e-12) w_norm_den = static_cast<double>(std::max(1, n_cal_eff));
+    v_gp_mean /= w_norm_den;
+    v_ens_mean /= w_norm_den;
+    v_mf_mean /= w_norm_den;
 
     const double gp_norm = std::max(1e-6, v_gp_mean);
     const bool has_ens = (v_ens_mean > 1e-11);
@@ -317,7 +346,7 @@ public:
     double best_aens = 0.0;
     double best_amf = 0.0;
     double best_s2 = std::max(1e-6 * y_std * y_std, oof_mse);
-    if (w_sum <= 1e-12) w_sum = static_cast<double>(n_cal);
+    if (w_sum <= 1e-12) w_sum = static_cast<double>(std::max(1, n_cal_eff));
 
     const int min_gp_step = surrogate_mode ? 4 : 1; // >= 0.4 in surrogate_mode, >= 0.1 otherwise
     const int max_a0_step = surrogate_mode ? 2 : 9; // <= 0.2 in surrogate_mode
@@ -335,7 +364,7 @@ public:
           double amf = 0.1 * static_cast<double>(i_mf);
 
           double num = 0.0;
-          for (int ci = 0; ci < n_cal; ++ci) {
+          for (int ci = 0; ci < n_cal_eff; ++ci) {
             double ui = a0 + agp * (cal_v_gp[ci] / gp_norm) +
                         (has_ens ? aens * (cal_v_ens[ci] / ens_norm) : 0.0) +
                         (has_mf ? amf * (cal_v_mf[ci] / mf_norm) : 0.0);
@@ -345,7 +374,7 @@ public:
           }
           double s2 = std::max(1e-12 * y_std * y_std, num / w_sum);
           double nll = 0.0;
-          for (int ci = 0; ci < n_cal; ++ci) {
+          for (int ci = 0; ci < n_cal_eff; ++ci) {
             double ui = std::max(1e-4, a0 + agp * (cal_v_gp[ci] / gp_norm) +
                                            (has_ens ? aens * (cal_v_ens[ci] / ens_norm) : 0.0) +
                                            (has_mf ? amf * (cal_v_mf[ci] / mf_norm) : 0.0));

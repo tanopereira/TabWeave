@@ -69,7 +69,7 @@ struct alignas(16) MetalBatchArgs {
   uint32_t n_layers;
   uint32_t b_tile_rms;
   uint32_t b_tile_head;
-  uint32_t eval_flags; // bit 0: write_sigma, bit 1: write_h_raw
+  uint32_t eval_flags; // bit 0: write_sigma, bit 1: write_h_raw, bit 2: bma_active
 
   uint32_t off_W1;
   uint32_t off_R_in;
@@ -119,6 +119,10 @@ struct alignas(16) MetalBatchArgs {
   uint32_t off_alpha2;
   uint32_t off_alpha3;
   uint32_t off_alpha_end;
+  float bma_beta;
+  uint32_t bma_pad0;
+  uint32_t bma_pad1;
+  uint32_t bma_pad2;
 };
 
 struct CatDimLookup {
@@ -228,6 +232,10 @@ struct MetalBatchArgs {
   uint off_alpha2;
   uint off_alpha3;
   uint off_alpha_end;
+  float bma_beta;
+  uint bma_pad0;
+  uint bma_pad1;
+  uint bma_pad2;
 };
 
 struct CatDimLookup {
@@ -550,7 +558,7 @@ kernel void k_periodic_fwd(
 kernel void k_cat_fwd(
     constant MetalBatchArgs& a [[buffer(0)]],
     const device int* row_ids [[buffer(1)]],
-    const device uchar* cat_b_rm [[buffer(2)]],
+    const device ushort* cat_b_rm [[buffer(2)]],
     const device CatDimLookup* cat_lookup [[buffer(3)]],
     const device float* params [[buffer(4)]],
     device float* X_b [[buffer(5)]],
@@ -1094,6 +1102,7 @@ kernel void k_eval_silu_last_head_1d(
     device float* out_sigma [[buffer(7)]],
     device float* out_h_raw [[buffer(8)]],
     constant uint& st_out [[buffer(9)]],
+    const device float* bma_prior [[buffer(10)]],
     uint b [[threadgroup_position_in_grid]],
     uint lid [[thread_position_in_threadgroup]],
     uint tg_size [[threads_per_threadgroup]],
@@ -1105,10 +1114,13 @@ kernel void k_eval_silu_last_head_1d(
   uint n_sg = (tg_size + 31u) / 32u;
   bool want_sigma = (a.eval_flags & 1u) != 0u;
   bool want_hraw = (a.eval_flags & 2u) != 0u;
+  bool want_bma = (a.eval_flags & 4u) != 0u;
+  float bma_p0 = want_bma ? bma_prior[0] : 0.0f;
   threadgroup float tg_dot[16];
   threadgroup float tg_eta[128];
 
   float sum_eta = 0.0f;
+  float sum_prob = 0.0f;
   float wf_mean = 0.0f;
   float wf_m2 = 0.0f;
 
@@ -1141,6 +1153,10 @@ kernel void k_eval_silu_last_head_1d(
         if (simd_lane == 0u) {
           float ek = tot * a.inv_sqrt_H + params[a.off_b_out + k];
           sum_eta += ek;
+          if (want_bma) {
+            float zc = clamp(bma_p0 + a.bma_beta * ek, -30.0f, 30.0f);
+            sum_prob += 1.0f / (1.0f + exp(-zc));
+          }
           if (want_sigma) {
             if (a.K <= 128u) {
               tg_eta[k] = ek;
@@ -1157,7 +1173,12 @@ kernel void k_eval_silu_last_head_1d(
 
     if (lid == 0u) {
       float dv = sum_eta * a.inv_K;
-      out_delta[st_out + b] = dv;
+      if (want_bma) {
+        float pb = clamp(sum_prob * a.inv_K, 1e-7f, 1.0f - 1e-7f);
+        out_delta[st_out + b] = log(pb / (1.0f - pb)) - bma_p0;
+      } else {
+        out_delta[st_out + b] = dv;
+      }
       if (want_sigma) {
         float var_acc = 0.0f;
         if (a.K <= 128u) {
@@ -1205,6 +1226,10 @@ kernel void k_eval_silu_last_head_1d(
         if (simd_lane == 0u) {
           float ek = tot * a.inv_sqrt_H + params[a.off_b_out + k];
           sum_eta += ek;
+          if (want_bma) {
+            float zc = clamp(bma_p0 + a.bma_beta * ek, -30.0f, 30.0f);
+            sum_prob += 1.0f / (1.0f + exp(-zc));
+          }
           if (want_sigma) {
             if (a.K <= 128u) {
               tg_eta[k] = ek;
@@ -1221,7 +1246,12 @@ kernel void k_eval_silu_last_head_1d(
 
     if (lid == 0u) {
       float dv = sum_eta * a.inv_K;
-      out_delta[st_out + b] = dv;
+      if (want_bma) {
+        float pb = clamp(sum_prob * a.inv_K, 1e-7f, 1.0f - 1e-7f);
+        out_delta[st_out + b] = log(pb / (1.0f - pb)) - bma_p0;
+      } else {
+        out_delta[st_out + b] = dv;
+      }
       if (want_sigma) {
         float var_acc = 0.0f;
         if (a.K <= 128u) {
@@ -1289,10 +1319,12 @@ kernel void k_eval_head_avg_ext(
     device float* out_delta_rm [[buffer(3)]],
     device float* out_sigma [[buffer(4)]],
     constant uint& st_out [[buffer(5)]],
+    const device float* bma_prior [[buffer(6)]],
     uint bi [[thread_position_in_grid]]) {
   if (bi >= a.B) return;
   uint O = a.out_dim;
   bool want_sigma = (a.eval_flags & 1u) != 0u;
+  bool want_bma = (a.eval_flags & 4u) != 0u;
   float var_acc = 0.0f;
   for (uint oc = 0; oc < O; ++oc) {
     float acc = 0.0f;
@@ -1300,12 +1332,65 @@ kernel void k_eval_head_avg_ext(
       acc += Eta[(k * a.B + bi) * O + oc] + params[a.off_b_out + k * O + oc];
     }
     float dv = acc * a.inv_K;
-    out_delta_rm[(st_out + bi) * O + oc] = dv;
+    if (!want_bma) {
+      out_delta_rm[(st_out + bi) * O + oc] = dv;
+    }
     if (want_sigma) {
       for (uint k = 0; k < a.K; ++k) {
         float ek = Eta[(k * a.B + bi) * O + oc] + params[a.off_b_out + k * O + oc];
         float diff = ek - dv;
         var_acc += a.inv_K * diff * diff;
+      }
+    }
+  }
+  if (want_bma) {
+    if (O == 1u) {
+      float p0 = bma_prior[0];
+      float sp = 0.0f;
+      for (uint k = 0; k < a.K; ++k) {
+        float ek = Eta[k * a.B + bi] + params[a.off_b_out + k];
+        float zc = clamp(p0 + a.bma_beta * ek, -30.0f, 30.0f);
+        sp += 1.0f / (1.0f + exp(-zc));
+      }
+      float pb = clamp(sp * a.inv_K, 1e-7f, 1.0f - 1e-7f);
+      out_delta_rm[st_out + bi] = log(pb / (1.0f - pb)) - p0;
+    } else if (O <= 64u) {
+      float psum[64];
+      for (uint oc = 0; oc < O; ++oc) psum[oc] = 0.0f;
+      for (uint k = 0; k < a.K; ++k) {
+        float mz = -1e30f;
+        for (uint oc = 0; oc < O; ++oc) {
+          float z = bma_prior[oc] + a.bma_beta * (Eta[(k * a.B + bi) * O + oc] + params[a.off_b_out + k * O + oc]);
+          if (z > mz) mz = z;
+        }
+        float se = 0.0f;
+        for (uint oc = 0; oc < O; ++oc) {
+          float z = bma_prior[oc] + a.bma_beta * (Eta[(k * a.B + bi) * O + oc] + params[a.off_b_out + k * O + oc]);
+          se += exp(clamp(z - mz, -60.0f, 0.0f));
+        }
+        float inv_se = 1.0f / max(1e-30f, se);
+        for (uint oc = 0; oc < O; ++oc) {
+          float z = bma_prior[oc] + a.bma_beta * (Eta[(k * a.B + bi) * O + oc] + params[a.off_b_out + k * O + oc]);
+          psum[oc] += exp(clamp(z - mz, -60.0f, 0.0f)) * inv_se;
+        }
+      }
+      float lmean = 0.0f;
+      for (uint oc = 0; oc < O; ++oc) {
+        float lv = log(clamp(psum[oc] * a.inv_K, 1e-7f, 1.0f));
+        psum[oc] = lv;
+        lmean += lv;
+      }
+      lmean /= float(O);
+      for (uint oc = 0; oc < O; ++oc) {
+        out_delta_rm[(st_out + bi) * O + oc] = (psum[oc] - lmean) - bma_prior[oc];
+      }
+    } else {
+      for (uint oc = 0; oc < O; ++oc) {
+        float acc = 0.0f;
+        for (uint k = 0; k < a.K; ++k) {
+          acc += Eta[(k * a.B + bi) * O + oc] + params[a.off_b_out + k * O + oc];
+        }
+        out_delta_rm[(st_out + bi) * O + oc] = acc * a.inv_K;
       }
     }
   }
@@ -2528,7 +2613,7 @@ kernel void k_periodic_bwd_all_fused(
 kernel void k_cat_bwd(
     constant MetalBatchArgs& a [[buffer(0)]],
     const device int* row_ids [[buffer(1)]],
-    const device uchar* cat_b_rm [[buffer(2)]],
+    const device ushort* cat_b_rm [[buffer(2)]],
     const device CatSlotMeta* slots [[buffer(3)]],
     const device float* dX_tr [[buffer(4)]],
     device float* grad [[buffer(5)]],
@@ -2930,7 +3015,7 @@ struct MetalDatasetHandle::Impl {
       }
 
       if (spec.n_cat > 0 && data.cat_b_rm) {
-        buf_cat_b = copy_to_shared_buf(dev, data.cat_b_rm, N * spec.n_cat * sizeof(uint8_t));
+        buf_cat_b = copy_to_shared_buf(dev, data.cat_b_rm, N * spec.n_cat * sizeof(uint16_t));
         std::vector<CatDimLookup> lu;
         std::vector<CatSlotMeta> smeta;
         for (int c = 0; c < spec.n_cat; ++c) {
@@ -3053,6 +3138,9 @@ struct MetalTrunkRunner::Impl {
   id<MTLBuffer> buf_partial_sq = nil;
   id<MTLBuffer> buf_clip = nil;
   id<MTLBuffer> buf_dummy = nil;
+  id<MTLBuffer> buf_bma_prior = nil;
+  bool bma_active = false;
+  float bma_beta = 1.0f;
 
   // Row-index & eval output buffers
   id<MTLBuffer> buf_train_row_ids = nil;
@@ -3377,6 +3465,10 @@ struct MetalTrunkRunner::Impl {
     a.b_tile_rms = 16u;
     a.b_tile_head = 16u;
     a.eval_flags = 0u;
+    a.bma_beta = 1.0f;
+    a.bma_pad0 = 0u;
+    a.bma_pad1 = 0u;
+    a.bma_pad2 = 0u;
 
     a.off_W1 = static_cast<uint32_t>(layout.off_W1);
     a.off_R_in = static_cast<uint32_t>(layout.off_R_in);
@@ -4139,6 +4231,7 @@ struct MetalTrunkRunner::Impl {
       [enc setBuffer:buf_sigma_bind offset:0 atIndex:7];
       [enc setBuffer:buf_hraw_bind offset:0 atIndex:8];
       [enc setBytes:&st_out length:sizeof(uint32_t) atIndex:9];
+      [enc setBuffer:(buf_bma_prior ? buf_bma_prior : buf_dummy) offset:0 atIndex:10];
       dispatch_tgs(enc, ms.p_eval_silu_last_head_1d, B, h_tg);
       [enc endEncoding];
     } else {
@@ -4169,6 +4262,7 @@ struct MetalTrunkRunner::Impl {
         [enc setBuffer:buf_eval_out offset:0 atIndex:3];
         [enc setBuffer:buf_sigma_bind offset:0 atIndex:4];
         [enc setBytes:&st_out length:sizeof(uint32_t) atIndex:5];
+        [enc setBuffer:(buf_bma_prior ? buf_bma_prior : buf_dummy) offset:0 atIndex:6];
         dispatch_1d(enc, ms.p_eval_head_avg_ext, B);
 
         if ((args.eval_flags & 2u) != 0u) {
@@ -4216,6 +4310,27 @@ void MetalTrunkRunner::set_theta(const float* flat_theta) {
   if (!is_valid() || !flat_theta) return;
   size_t bytes = impl_->layout.total_params * sizeof(float);
   std::memcpy(impl_->buf_theta.contents, flat_theta, bytes);
+}
+
+void MetalTrunkRunner::set_bma(bool active, double beta, const std::vector<float>& prior) {
+  if (!is_valid()) return;
+  if (!active || static_cast<int>(prior.size()) < impl_->spec.out_dim) {
+    impl_->bma_active = false;
+    impl_->bma_beta = 1.0f;
+    return;
+  }
+  size_t n_floats = static_cast<size_t>(std::max(1, impl_->spec.out_dim));
+  size_t bytes = n_floats * sizeof(float);
+  if (!impl_->buf_bma_prior || impl_->buf_bma_prior.length < bytes) {
+    impl_->buf_bma_prior = impl_->new_shared_buf(std::max<size_t>(16u, bytes));
+  }
+  if (!impl_->buf_bma_prior) {
+    impl_->bma_active = false;
+    return;
+  }
+  std::memcpy(impl_->buf_bma_prior.contents, prior.data(), bytes);
+  impl_->bma_beta = static_cast<float>(beta);
+  impl_->bma_active = true;
 }
 
 void MetalTrunkRunner::get_theta(float* flat_theta) const {
@@ -4360,7 +4475,9 @@ void MetalTrunkRunner::eval_rows_ext(const int* rows, int n_eval, bool use_ema,
     base.inv_keep_in = 1.0f;
     base.hid_thresh_u24 = 0u;
     base.inv_keep_hid = 1.0f;
-    base.eval_flags = (want_sigma ? 1u : 0u) | (need_h_mean ? 2u : 0u);
+    const bool use_bma = impl_->bma_active && (impl_->buf_bma_prior != nil);
+    base.eval_flags = (want_sigma ? 1u : 0u) | (need_h_mean ? 2u : 0u) | (use_bma ? 4u : 0u);
+    base.bma_beta = use_bma ? impl_->bma_beta : 1.0f;
 
     id<MTLBuffer> buf_params = (use_ema && impl_->buf_ema) ? impl_->buf_ema : impl_->buf_theta;
 

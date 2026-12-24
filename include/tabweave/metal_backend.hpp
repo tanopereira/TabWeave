@@ -195,7 +195,7 @@ struct MetalDatasetHostView {
   const uint8_t* ple_m_rm = nullptr;// n_rows x n_ple
   const float* ple_f_rm = nullptr;  // n_rows x n_ple
   const float* X_per_rm = nullptr;  // n_rows x n_per
-  const uint8_t* cat_b_rm = nullptr;// n_rows x n_cat
+  const uint16_t* cat_b_rm = nullptr;// n_rows x n_cat
   const float* C_ctx_rm = nullptr;  // n_rows x d_ctx (when use_film)
   const float* ple_mean = nullptr;  // n_ple * ple_bins
   const float* ple_mult = nullptr;  // n_ple * ple_bins
@@ -244,6 +244,7 @@ public:
 
   void set_theta_and_init_ema(const float* flat_theta);
   void set_theta(const float* flat_theta);
+  void set_bma(bool active, double beta, const std::vector<float>& prior);
   void get_theta(float* flat_theta) const;
   void get_ema(float* flat_ema) const;
   void reset_first_moments();

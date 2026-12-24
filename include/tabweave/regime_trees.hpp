@@ -1700,7 +1700,10 @@ private:
         tree.target_col = c;
 
         std::vector<SplitKnot> raw_knots;
-        double eff_lr_scale = round_lr_scale * S[s].lr_scale;
+        double eff_lr_scale = round_lr_scale * S[s].lr_scale *
+                              ((task == TaskType::Multiclass && out_dim >= 2)
+                                   ? (static_cast<double>(out_dim - 1) / static_cast<double>(out_dim))
+                                   : 1.0);
         uint64_t tree_seed = (static_cast<uint64_t>(static_cast<uint32_t>(seeds[s])) << 32) ^
                              (static_cast<uint64_t>(rnd) << 12) ^
                              (static_cast<uint64_t>(fd) << 4) ^
@@ -1925,7 +1928,8 @@ private:
                 if (n_val >= 128 && S[s].val_stale_rounds >= std::max(6, eff_patience / 2) &&
                     S[s].stale_rounds < std::max(3, eff_patience / 2) &&
                     oob_at_vb_d > 1e-9 && oob_d < stall_oob_ratio * oob_at_vb_d && t_oob_better >= stall_t_oob) {
-                  const bool strong_stall_div = (oob_d < 0.88 * oob_at_vb_d && t_oob_better >= 5.0 && pr_val.mean_d <= 0.0);
+                  const bool strong_stall_div = (oob_d < 0.88 * oob_at_vb_d && t_oob_better >= 5.0 &&
+                                                 std::isfinite(t_val_worse) && pr_val.mean_d < 0.0 && t_val_worse >= 1.65);
                   const bool val_degrading = (std::isfinite(t_val_worse) && pr_val.mean_d < 0.0 && t_val_worse >= 1.5);
                   stall_now = (strong_stall_div || val_degrading);
                 }
@@ -2542,8 +2546,24 @@ private:
         conservative_ext_val ? 0.40 : 0.05,
         conservative_ext_val ? 1.5 : 0.25,
         conservative_ext_val ? 6.0 : 1.0};
-    std::vector<int> dual_fold = math::make_stratified_folds(
-        y_work.data(), task, N, k_folds, static_cast<uint64_t>(cfg.fold_perm_seed + 1307));
+    std::vector<int> dual_fold;
+    if (cfg.shared_fold_of && static_cast<int>(cfg.shared_fold_of->size()) == N && k_folds >= 2) {
+      bool ok_df = true;
+      std::vector<int> fcnt(k_folds, 0);
+      for (int i = 0; i < N; ++i) {
+        int fi = (*cfg.shared_fold_of)[i];
+        if (fi < 0 || fi >= k_folds) { ok_df = false; break; }
+        fcnt[fi]++;
+      }
+      for (int f = 0; f < k_folds && ok_df; ++f) {
+        if (fcnt[f] < 1) ok_df = false;
+      }
+      if (ok_df) dual_fold = *cfg.shared_fold_of;
+    }
+    if (dual_fold.empty()) {
+      dual_fold = math::make_stratified_folds(
+          y_work.data(), task, N, k_folds, static_cast<uint64_t>(cfg.fold_perm_seed + 1307));
+    }
     std::vector<std::vector<int>> tr_r(k_folds), va_r(k_folds);
     for (int i = 0; i < N; ++i) {
       int fd = dual_fold[i];
@@ -3147,7 +3167,7 @@ private:
     if (parent.H < 2.0 * eff_min_hess) return best;
 
     double sigma2 = (task == TaskType::Regression)
-                        ? std::max({1e-10, 0.1 * sigma2_root,
+                        ? std::max({1e-10, 0.02 * sigma2_root,
                                     node_stats.g2_over_h / static_cast<double>(std::max(1, node_stats.count))})
                         : 1.0;
 
@@ -3295,31 +3315,34 @@ private:
 
         SplitEval& cb = col_best[ci];
         int max_dir = (miss_acc.count > 0) ? 2 : 1;
-        for (int dir = 0; dir < max_dir; ++dir) {
-          bool miss_left = (dir == 0);
-          AccT left;
-          reset_acc(left, q_dim);
-          if (miss_left) add_acc(left, miss_acc, q_dim);
+        const bool is_nom_cat_f = cfg.enable_cat_splits && feature_grid.cols[j].is_categorical && nb >= 3 && nb <= 254;
+        if (!is_nom_cat_f) {
+          for (int dir = 0; dir < max_dir; ++dir) {
+            bool miss_left = (dir == 0);
+            AccT left;
+            reset_acc(left, q_dim);
+            if (miss_left) add_acc(left, miss_acc, q_dim);
 
-          int max_b_split = (miss_acc.count > 0) ? (nb - 1) : (nb - 2);
-          for (int b = 0; b <= max_b_split; ++b) {
-            if (col_h[b].count == 0 && (b > 0 || !miss_left || miss_acc.count == 0)) continue;
-            if (col_h[b].count > 0) add_acc(left, col_h[b], q_dim);
-            int r_cnt = p_count - static_cast<int>(left.count);
-            double r_H = p_H - left.H;
-            if (r_cnt < min_cnt || r_H < eff_min_hess) break;
-            if (left.count < min_cnt || left.H < eff_min_hess) continue;
+            int max_b_split = (miss_acc.count > 0) ? (nb - 1) : (nb - 2);
+            for (int b = 0; b <= max_b_split; ++b) {
+              if (col_h[b].count == 0 && (b > 0 || !miss_left || miss_acc.count == 0)) continue;
+              if (col_h[b].count > 0) add_acc(left, col_h[b], q_dim);
+              int r_cnt = p_count - static_cast<int>(left.count);
+              double r_H = p_H - left.H;
+              if (r_cnt < min_cnt || r_H < eff_min_hess) break;
+              if (left.count < min_cnt || left.H < eff_min_hess) continue;
 
-            double gain = compute_split_gain(left);
-            if (gain > cb.gain) {
-              cb.valid = true;
-              cb.is_cat_split = false;
-              cb.is_hi_cat = false;
-              cb.feature = j;
-              cb.bin_thr = static_cast<uint8_t>(b);
-              cb.cat_left_mask = 0ULL;
-              cb.missing_go_left = miss_left;
-              cb.gain = gain;
+              double gain = compute_split_gain(left);
+              if (gain > cb.gain) {
+                cb.valid = true;
+                cb.is_cat_split = false;
+                cb.is_hi_cat = false;
+                cb.feature = j;
+                cb.bin_thr = static_cast<uint8_t>(b);
+                cb.cat_left_mask = 0ULL;
+                cb.missing_go_left = miss_left;
+                cb.gain = gain;
+              }
             }
           }
         }
@@ -3335,7 +3358,7 @@ private:
               empty_mask4[b >> 6] |= (1ULL << (b & 63));
             }
           }
-          if (k_act >= 3 && node_stats.count >= std::max(8 * min_cnt, 16 * k_act)) {
+          if (k_act >= 2 && node_stats.count >= std::max(4 * min_cnt, 4 * k_act)) {
             double lam_cat = eff_lam_l + 15.0 * h_bar;
             double key[256];
             for (int p = 0; p < k_act; ++p) {
@@ -3345,8 +3368,8 @@ private:
             std::sort(ord, ord + k_act, [&](uint8_t a, uint8_t b) {
               return (key[a] != key[b]) ? (key[a] < key[b]) : (a < b);
             });
-            double cat_pen = (1.0 * static_cast<double>(k_act - 2) +
-                              0.5 * std::log2(static_cast<double>(k_act))) * sigma2;
+            double cat_pen = (0.5 * static_cast<double>(std::max(0, k_act - 2)) +
+                              0.25 * std::log2(static_cast<double>(k_act))) * sigma2;
             const bool use_hi_cat = (nb > 64);
             for (int dir = 0; dir < max_dir; ++dir) {
               bool miss_left = (dir == 0);
@@ -3824,7 +3847,7 @@ private:
         const auto& lf = final_leaves[fi];
         RegimeNode& nd = tree.nodes[lf.node_id];
         double sigma2_leaf = (task == TaskType::Regression)
-                                 ? std::max({1e-10, 0.1 * sigma2_root,
+                                 ? std::max({1e-10, 0.02 * sigma2_root,
                                              lf.stats.g2_over_h / static_cast<double>(std::max(1, lf.stats.count))})
                                  : 1.0;
         double lam_l_d = eff_lam_l * (1.0 + 0.15 * lf.depth);
@@ -4070,41 +4093,44 @@ private:
           ObvSplitCand& cb = col_best[ci];
           int max_dir = has_miss ? 2 : 1;
           int max_b_split = has_miss ? (nb - 1) : (nb - 2);
-          for (int dir = 0; dir < max_dir; ++dir) {
-            bool miss_left = (dir == 0);
-            for (int l = 0; l < n_leaves; ++l) {
-              reset_acc(lefts[l], q_dim);
-              if (miss_left) add_acc(lefts[l], cur_hists[static_cast<size_t>(l) * slot_stride + col_miss_idx], q_dim);
-            }
-
-            for (int b = 0; b <= max_b_split; ++b) {
-              double raw_gain = 0.0;
-              int n_split = 0;
+          const bool is_nom_cat_obv = cfg.enable_cat_splits && feature_grid.cols[j].is_categorical && nb >= 3 && nb <= 64;
+          if (!is_nom_cat_obv) {
+            for (int dir = 0; dir < max_dir; ++dir) {
+              bool miss_left = (dir == 0);
               for (int l = 0; l < n_leaves; ++l) {
-                const AccT* col_h = cur_hists + static_cast<size_t>(l) * slot_stride + col_off_ci;
-                if (col_h[b].count > 0) add_acc(lefts[l], col_h[b], q_dim);
-                int r_cnt = static_cast<int>(parents[l].count - lefts[l].count);
-                double r_H = parents[l].H - lefts[l].H;
-                if (lefts[l].count < min_cnt || r_cnt < min_cnt ||
-                    lefts[l].H < eff_min_hess || r_H < eff_min_hess) continue;
-                AccT right;
-                sub_acc_from(right, parents[l], lefts[l], q_dim);
-                const double* mu_l = p_mu + static_cast<size_t>(l) * kMaxQ;
-                double sl = eval_side_score_t(lefts[l], mu_l, lam_l_d, lam_s_d, eff_min_hess, min_cnt);
-                double sr = eval_side_score_t(right, mu_l, lam_l_d, lam_s_d, eff_min_hess, min_cnt);
-                raw_gain += (sl + sr - parent_scores[l]);
-                n_split++;
+                reset_acc(lefts[l], q_dim);
+                if (miss_left) add_acc(lefts[l], cur_hists[static_cast<size_t>(l) * slot_stride + col_miss_idx], q_dim);
               }
-              double level_pen = gamma_pen * (0.65 * static_cast<double>(n_split) + 0.35);
-              double total_gain = raw_gain - level_pen;
-              if (n_split > 0 && total_gain > cb.gain) {
-                cb.valid = true;
-                cb.is_cat = false;
-                cb.feature = j;
-                cb.thr = static_cast<uint8_t>(b);
-                cb.cat_mask = 0ULL;
-                cb.miss_left = miss_left;
-                cb.gain = total_gain;
+
+              for (int b = 0; b <= max_b_split; ++b) {
+                double raw_gain = 0.0;
+                int n_split = 0;
+                for (int l = 0; l < n_leaves; ++l) {
+                  const AccT* col_h = cur_hists + static_cast<size_t>(l) * slot_stride + col_off_ci;
+                  if (col_h[b].count > 0) add_acc(lefts[l], col_h[b], q_dim);
+                  int r_cnt = static_cast<int>(parents[l].count - lefts[l].count);
+                  double r_H = parents[l].H - lefts[l].H;
+                  if (lefts[l].count < min_cnt || r_cnt < min_cnt ||
+                      lefts[l].H < eff_min_hess || r_H < eff_min_hess) continue;
+                  AccT right;
+                  sub_acc_from(right, parents[l], lefts[l], q_dim);
+                  const double* mu_l = p_mu + static_cast<size_t>(l) * kMaxQ;
+                  double sl = eval_side_score_t(lefts[l], mu_l, lam_l_d, lam_s_d, eff_min_hess, min_cnt);
+                  double sr = eval_side_score_t(right, mu_l, lam_l_d, lam_s_d, eff_min_hess, min_cnt);
+                  raw_gain += (sl + sr - parent_scores[l]);
+                  n_split++;
+                }
+                double level_pen = gamma_pen * (0.65 * static_cast<double>(n_split) + 0.35);
+                double total_gain = raw_gain - level_pen;
+                if (n_split > 0 && total_gain > cb.gain) {
+                  cb.valid = true;
+                  cb.is_cat = false;
+                  cb.feature = j;
+                  cb.thr = static_cast<uint8_t>(b);
+                  cb.cat_mask = 0ULL;
+                  cb.miss_left = miss_left;
+                  cb.gain = total_gain;
+                }
               }
             }
           }
@@ -4126,7 +4152,7 @@ private:
               if (sum_c_b[b] > 0) ord[k_act++] = static_cast<uint8_t>(b);
               else empty_mask |= (1ULL << b);
             }
-            if (k_act >= 3 && m_rows >= std::max(8 * min_cnt, 16 * k_act)) {
+            if (k_act >= 2 && m_rows >= std::max(4 * min_cnt, 4 * k_act)) {
               double key_b[64] = {};
               for (int p = 0; p < k_act; ++p) {
                 uint8_t bv = ord[p];
@@ -4135,8 +4161,8 @@ private:
               std::sort(ord, ord + k_act, [&](uint8_t a, uint8_t b) {
                 return (key_b[a] != key_b[b]) ? (key_b[a] < key_b[b]) : (a < b);
               });
-              double cat_pen = (0.8 * static_cast<double>(k_act - 2) +
-                                0.5 * std::log2(static_cast<double>(k_act))) * sigma2_root;
+              double cat_pen = (0.4 * static_cast<double>(std::max(0, k_act - 2)) +
+                                0.25 * std::log2(static_cast<double>(k_act))) * sigma2_root;
               for (int dir = 0; dir < max_dir; ++dir) {
                 bool miss_left = (dir == 0);
                 for (int l = 0; l < n_leaves; ++l) {

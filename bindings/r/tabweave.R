@@ -226,7 +226,12 @@ load_tabweave <- function(force_rebuild = FALSE, root_dir = NULL) {
   hdr_c <- file.path(root, "include", "tabweave", "c_api.h")
   so_tag <- .tabweave_so_tag(src_cpp, hdr_c)
   so_name <- paste0("tabweave_r_", so_tag)
-  so_path <- file.path(r_dir, paste0(so_name, .Platform$dynlib.ext))
+  cache_dir <- tryCatch(
+    tools::R_user_dir("tabweave", "cache"),
+    error = function(e) file.path(tempdir(), "tabweave_cache")
+  )
+  if (!dir.exists(cache_dir)) dir.create(cache_dir, recursive = TRUE, showWarnings = FALSE)
+  so_path <- file.path(cache_dir, paste0(so_name, .Platform$dynlib.ext))
   dylib_path <- .find_tabweave_lib(root)
 
   if (!file.exists(dylib_path)) {
@@ -253,13 +258,12 @@ load_tabweave <- function(force_rebuild = FALSE, root_dir = NULL) {
 
   compile_wrapper <- function() {
     .tabweave_unload_all()
-    stale_files <- list.files(r_dir, pattern = "^tabweave_r.*\\.(so|dylib|dll|o)$", full.names = TRUE)
-    if (length(stale_files) > 0L) unlink(stale_files)
-
+    tmp_so <- tempfile(pattern = paste0(so_name, "_"), tmpdir = cache_dir, fileext = .Platform$dynlib.ext)
     old_cppflags <- Sys.getenv("PKG_CPPFLAGS")
     old_libs <- Sys.getenv("PKG_LIBS")
     on.exit({
       Sys.setenv(PKG_CPPFLAGS = old_cppflags, PKG_LIBS = old_libs)
+      if (file.exists(tmp_so)) unlink(tmp_so)
     }, add = TRUE)
 
     Sys.setenv(
@@ -270,8 +274,12 @@ load_tabweave <- function(force_rebuild = FALSE, root_dir = NULL) {
       )
     )
     r_bin <- file.path(R.home("bin"), "R")
-    status <- system2(r_bin, c("CMD", "SHLIB", "-o", so_path, src_cpp))
-    if (status != 0) stop("Failed to compile tabweave_r wrapper.")
+    status <- system2(r_bin, c("CMD", "SHLIB", "-o", tmp_so, src_cpp))
+    if (status != 0 || !file.exists(tmp_so)) stop("Failed to compile tabweave_r wrapper.")
+    ok_mv <- file.rename(tmp_so, so_path)
+    if (!ok_mv) {
+      file.copy(tmp_so, so_path, overwrite = TRUE)
+    }
   }
 
   did_compile <- FALSE
@@ -692,7 +700,8 @@ tabweave_default_threads <- function() {
   "glt_use_manifold_index", "glt_manifold_max_support",
   "refine_n_rounds", "refine_lr_mult",
   "blend_t_mult", "blend_pen_mult", "blend_prior_mode", "blend_gate_max", "blend_w_max",
-  "cal_mode"
+  "cal_mode", "eval_metric_code", "nn_plr_sigma",
+  "target_transform_mode", "nn_arch_mode"
 )
 
 .glt_extra_opt_names <- c("r_eval", "manifold_max_support", "use_manifold_index")
@@ -990,7 +999,18 @@ tabweave_deserialize <- function(raw_blob,
   task_id <- .tabweave_task_id(task)
   h <- .tw_call("r_tabweave_deserialize", raw_blob)
   d_use <- if (!is.null(d_cols)) as.integer(d_cols) else if (!is.null(feature_names)) as.integer(length(feature_names)) else NULL
-  od_use <- if (!is.null(out_dim)) as.integer(out_dim) else if (task_id == 2L && !is.null(levels_target)) as.integer(length(levels_target)) else 1L
+  od_c <- tryCatch(as.integer(.tw_call("r_tabweave_out_dim", h)), error = function(e) NA_integer_)
+  od_use <- if (!is.null(out_dim)) {
+    as.integer(out_dim)
+  } else if (is.finite(od_c) && od_c >= 1L) {
+    od_c
+  } else if (task_id == 2L && !is.null(levels_target)) {
+    as.integer(length(levels_target))
+  } else {
+    1L
+  }
+  ts_c <- tryCatch(as.double(.tw_call("r_tabweave_temp_scale", h)), error = function(e) 1.0)
+  if (!is.finite(ts_c)) ts_c <- 1.0
   model_obj <- list(
     handle = h,
     raw_blob = raw_blob,
@@ -1000,7 +1020,7 @@ tabweave_deserialize <- function(raw_blob,
     task_id = as.integer(task_id),
     stage = as.integer(stage),
     n_threads = as.integer(n_threads),
-    temp_scale = 1.0,
+    temp_scale = ts_c,
     blend_weights = NULL,
     feature_names = feature_names,
     cat_levels = cat_levels,

@@ -77,6 +77,8 @@ TABWEAVE_API int tabweave_out_dim(tabweave_handle handle);
 TABWEAVE_API int tabweave_n_train(tabweave_handle handle);
 TABWEAVE_API int tabweave_get_oof(tabweave_handle handle, double* oof_out_col_major, int n_train, int out_dim);
 TABWEAVE_API int tabweave_blend_weights(tabweave_handle handle, double* weights_out_8);
+TABWEAVE_API int tabweave_blend_weights_ex(tabweave_handle handle, double* weights_out_11);
+TABWEAVE_API const char* tabweave_last_error(void);
 TABWEAVE_API int tabweave_importances(tabweave_handle handle, double* imp_out, int d_cols);
 TABWEAVE_API double tabweave_temp_scale(tabweave_handle handle);
 

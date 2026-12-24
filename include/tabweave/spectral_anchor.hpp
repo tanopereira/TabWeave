@@ -529,7 +529,7 @@ public:
     if (disc_te.n_te_cols > 0) {
       TE_cached = disc_te.encode(grid, true);
     }
-    if (n_kernel_cols > 0 && N < 20000) {
+    if (n_kernel_cols > 0) {
       auto saved_blocks = std::move(nystrom_blocks);
       int saved_nk = n_kernel_cols;
       int saved_pt = p_total;
@@ -968,7 +968,7 @@ private:
     }
 
     const double d_over_n = static_cast<double>(n_cols) / std::max(1.0, static_cast<double>(N));
-    eb_g_min = std::clamp(0.55 + 1.5 * d_over_n, 0.55, 0.95);
+    eb_g_min = std::clamp(0.25 + 1.5 * d_over_n, 0.25, 0.85);
     double prior_noise = 2.0 * inv_Ns;
     if (max_tot > 1e-10) {
       double rho_sig = std::min(1.0, max_tot / std::max(1e-12, prior_noise));
@@ -1094,11 +1094,34 @@ private:
       }
       for (int m = 1; m < M; ++m) {
         int next_c = 0;
-        double far_d2 = -1.0;
-        for (int c = 0; c < N_cand; ++c) {
-          if (min_d2[c] > far_d2) {
-            far_d2 = min_d2[c];
-            next_c = c;
+        if (N_cand >= 4 * M) {
+          // Quantile-damped farthest-point seeding avoids picking 100% extreme corner outliers
+          double max_d2 = -1.0;
+          double sum_d2 = 0.0;
+          int cnt_pos = 0;
+          for (int c = 0; c < N_cand; ++c) {
+            if (min_d2[c] > 0.0) {
+              sum_d2 += min_d2[c];
+              ++cnt_pos;
+              if (min_d2[c] > max_d2) max_d2 = min_d2[c];
+            }
+          }
+          const double cap_d2 = (cnt_pos > 0) ? std::min(max_d2, 6.0 * (sum_d2 / cnt_pos)) : max_d2;
+          double far_d2 = -1.0;
+          for (int c = 0; c < N_cand; ++c) {
+            double sc_d2 = (min_d2[c] <= cap_d2) ? min_d2[c] : (cap_d2 * 0.5);
+            if (sc_d2 > far_d2) {
+              far_d2 = sc_d2;
+              next_c = c;
+            }
+          }
+        } else {
+          double far_d2 = -1.0;
+          for (int c = 0; c < N_cand; ++c) {
+            if (min_d2[c] > far_d2) {
+              far_d2 = min_d2[c];
+              next_c = c;
+            }
           }
         }
         sel_cand[m] = next_c;
@@ -1570,7 +1593,14 @@ private:
             if (do_clip) {
               for (int i = 0; i < nf; ++i) dst[i] = math::soft_clip((dst[i] - m) * inv_s, 6.0);
             } else {
-              for (int i = 0; i < nf; ++i) dst[i] = (dst[i] - m) * inv_s;
+              for (int i = 0; i < nf; ++i) {
+                double x = (dst[i] - m) * inv_s;
+                if (std::abs(x) > 6.0) {
+                  double ex = std::abs(x) - 6.0;
+                  x = std::copysign(6.0 + 4.0 * std::tanh(ex / 4.0), x);
+                }
+                dst[i] = x;
+              }
             }
           } else {
             int nf = static_cast<int>(Phi_f32[f].rows());
@@ -1581,7 +1611,12 @@ private:
               }
             } else {
               for (int i = 0; i < nf; ++i) {
-                dst[i] = static_cast<float>((static_cast<double>(dst[i]) - m) * inv_s);
+                double x = (static_cast<double>(dst[i]) - m) * inv_s;
+                if (std::abs(x) > 6.0) {
+                  double ex = std::abs(x) - 6.0;
+                  x = std::copysign(6.0 + 4.0 * std::tanh(ex / 4.0), x);
+                }
+                dst[i] = static_cast<float>(x);
               }
             }
           }
@@ -1978,8 +2013,8 @@ private:
         return;
       }
 
-      // Dual Multiclass tight Bohning bound + safeguarded Nesterov MM acceleration
-      const double alpha_b = 0.5 * (1.0 - 1.0 / static_cast<double>(std::max(2, out_dim)));
+      // Dual Multiclass valid Bohning MM bound (0.5) + safeguarded Nesterov MM acceleration
+      const double alpha_b = 0.5;
       double best_oof_ll = math::compute_task_loss_from_eta(TaskType::Multiclass, N, out_dim, eta_prior.data(), y_work.data(), sample_weight);
       Eigen::MatrixXd best_Alpha_bar = Eigen::MatrixXd::Zero(N, out_dim);
       Eigen::VectorXd best_b_bar(out_dim);
@@ -2558,7 +2593,7 @@ private:
       for (int f = 0; f < k_folds; ++f) {
         const FoldTrainBlocks& tb = tr_blocks[f];
         int ntr = tb.ntr;
-        const int n_hess_cap = (N >= 100000) ? 8192 : 16384;
+        const int n_hess_cap = 16384;
         std::vector<int> pos_0, pos_1;
         pos_0.reserve(ntr);
         pos_1.reserve(ntr);
@@ -3188,16 +3223,16 @@ private:
           stale_lam = 0;
         } else {
           stale_lam++;
-          int max_stale_lam = (N >= 100000) ? 1 : 2;
-          if (li <= 6 && stale_lam >= max_stale_lam && iter_best_ll > best_oof_ll + std::max(1e-12, 2e-4 * std::abs(best_oof_ll))) break;
+          int max_stale_lam = 2;
+          if (li <= 4 && stale_lam >= max_stale_lam && iter_best_ll > best_oof_ll + std::max(1e-12, 2e-4 * std::abs(best_oof_ll))) break;
         }
       }
 
       W_anchor.col(0) = best_w_bar;
       train_loo_eta.col(0) = best_oof_eta;
     } else {
-      // Multiclass tight Bohning bound + safeguarded Nesterov MM acceleration (F6 + P10)
-      const double alpha_b = 0.5 * (1.0 - 1.0 / static_cast<double>(std::max(2, out_dim)));
+      // Multiclass valid Bohning MM bound (0.5) + safeguarded Nesterov MM acceleration (F6 + P10)
+      const double alpha_b = 0.5;
       std::vector<Eigen::MatrixXd> G_f(k_folds, Eigen::MatrixXd::Zero(P, P));
       Eigen::MatrixXd G_tot = Eigen::MatrixXd::Zero(P, P);
       std::vector<FoldTrainBlocks> tr_blocks(k_folds);
@@ -3612,13 +3647,19 @@ private:
           double beta_opt = 1.0;
           math::compute_ts_refinement(TaskType::Multiclass, N, out_dim, oof_eta.data(), y_work.data(), 1.0, &beta_opt, nullptr, nullptr, nullptr, sample_weight);
           double beta_use = std::clamp(beta_opt, 0.1, 4.0);
-          Eigen::MatrixXd cand_ts = beta_use * oof_eta;
+          Eigen::MatrixXd cand_ts = oof_eta;
+          for (int c = 0; c < out_dim; ++c) {
+            cand_ts.col(c).array() = base_logits[c] + beta_use * (oof_eta.col(c).array() - base_logits[c]);
+          }
           double ll_ts = math::compute_task_loss_from_eta(TaskType::Multiclass, N, out_dim, cand_ts.data(), y_work.data(), sample_weight);
           if (std::isfinite(ll_ts)) {
             iter_best_ll = std::min(iter_best_ll, ll_ts);
             if (ll_ts < best_oof_ll - 1e-7) {
               best_oof_ll = ll_ts;
               best_W_bar = beta_use * W_bar;
+              for (int c = 0; c < out_dim; ++c) {
+                best_W_bar(P - 1, c) = base_logits[c] + beta_use * (W_bar(P - 1, c) - base_logits[c]);
+              }
               best_oof_eta = cand_ts;
               selected_lam_rel = lam_rel_grid[li];
               selected_lambda = lam_rel_grid[li] * tot_w_all * alpha_b;
@@ -3631,8 +3672,8 @@ private:
           stale_lam = 0;
         } else {
           stale_lam++;
-          int max_stale_lam = (N >= 100000) ? 1 : 2;
-          if (li <= 6 && stale_lam >= max_stale_lam && iter_best_ll > best_oof_ll + std::max(1e-12, 2e-4 * std::abs(best_oof_ll))) break;
+          int max_stale_lam = 2;
+          if (li <= 4 && stale_lam >= max_stale_lam && iter_best_ll > best_oof_ll + std::max(1e-12, 2e-4 * std::abs(best_oof_ll))) break;
         }
       }
 

@@ -366,19 +366,20 @@ SEXP r_tabweave_train(SEXP s_x_train, SEXP s_y_train, SEXP s_x_val,
     s_oof = PROTECT(R_NilValue);
   }
 
-  SEXP s_bw = PROTECT(allocVector(REALSXP, 8));
-  int rc_bw = tabweave_blend_weights(h, REAL(s_bw));
+  SEXP s_bw = PROTECT(allocVector(REALSXP, 11));
+  int rc_bw = tabweave_blend_weights_ex(h, REAL(s_bw));
   if (rc_bw != 0) {
     UNPROTECT(6);
-    error("tabweave_blend_weights failed with error code %d.", rc_bw);
+    error("tabweave_blend_weights_ex failed with error code %d.", rc_bw);
   }
   {
-    SEXP s_bw_names = PROTECT(allocVector(STRSXP, 8));
-    static const char* kBwNames[8] = {
+    SEXP s_bw_names = PROTECT(allocVector(STRSXP, 11));
+    static const char* kBwNames[11] = {
       "SmoothBase", "SlopeTrees", "ResidualMLP", "DirectTabM",
-      "ObliviousTable", "RefineTrees", "UncertaintyGate", "Bias"
+      "ObliviousTable", "RefineTrees", "GLT", "GLTRes",
+      "UncertaintyGate", "NeffGate", "Bias"
     };
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < 11; ++i) {
       SET_STRING_ELT(s_bw_names, i, mkChar(kBwNames[i]));
     }
     setAttrib(s_bw, R_NamesSymbol, s_bw_names);

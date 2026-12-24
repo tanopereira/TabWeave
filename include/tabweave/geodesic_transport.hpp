@@ -125,7 +125,7 @@ struct GLTHead {
 
 namespace glt_detail {
 
-constexpr uint32_t kGLTSerVersion = 6u;
+constexpr uint32_t kGLTSerVersion = 7u;
 constexpr uint8_t kGLTSerMagic[4] = {'G', 'L', 'T', '1'};
 
 inline uint64_t fnv1a_64(const uint8_t* data, size_t len) noexcept {
@@ -2345,7 +2345,7 @@ public:
         time_expired, cur_oof_eta, combined_neff, combined_lev, w_h_sum, accepted_head_weights, R_eval,
         &lm_eval_idx_rc, &va_rows_rc, &ev_lm_not_f_rc, &stage0_n_heads_rc, &stage0_fallback_rc);
 
-    const bool ind_active = (has_own_macro || (!heads.empty() && w_h_sum > 1e-9));
+    const bool ind_active = (!heads.empty() && w_h_sum > 1e-9);
     if (ind_active) {
       head_weights.assign(1 + heads.size(), 0.0);
       head_weights[0] = macro_w0;
@@ -3079,6 +3079,10 @@ public:
       manifold_res_index.serialize_to(w);
     }
 
+    // GLT1 v7: complete GLTConfig round-trip fields
+    w.write_i32(cfg.r_eval);
+    w.write_i32(cfg.manifold_max_support);
+
     uint64_t sum64 = glt_detail::fnv1a_64(w.buf.data(), w.buf.size());
     w.write_u64(sum64);
     return w.buf;
@@ -3098,7 +3102,7 @@ public:
     uint8_t magic[4];
     r.read_bytes(magic, 4);
     uint32_t ver = r.read_u32();
-    if (ver != 3u && ver != 4u && ver != 5u && ver != glt_detail::kGLTSerVersion) {
+    if (ver != 3u && ver != 4u && ver != 5u && ver != 6u && ver != glt_detail::kGLTSerVersion) {
       throw std::runtime_error("GLT deserialization error: unsupported version");
     }
 
@@ -3293,6 +3297,10 @@ public:
     } else {
       m.cfg.use_manifold_index = false;
       m.has_manifold_res = false;
+    }
+    if (ver >= 7u) {
+      m.cfg.r_eval = r.read_i32();
+      m.cfg.manifold_max_support = r.read_i32();
     }
 
     if (r.pos() != r.end()) throw std::runtime_error("GLT deserialization error: trailing bytes");
@@ -4662,6 +4670,10 @@ private:
         for (int c = 0; c < H_p.log_nu_nom.size(); ++c) H_p.log_nu_nom(c) += std::log(4.0f);
         if (H_p.W2.size() > 0) H_p.W2 *= 2.0f;
         if (H_p.V_lin.size() > 0) H_p.V_lin *= 2.0f;
+
+        // Re-calibrate d_ref after 2x coordinate scaling so exp(d - d_ref) does not explode
+        calibrate_head_d_ref(H_p, U_all, all_cliff_vals, all_cliff_miss,
+                             all_nom_slots, all_nom_rho, fold_of, lm_eval_idx);
 
         Eigen::MatrixXd zero_va = Eigen::MatrixXd::Zero(static_cast<int>(va_rows[f].size()), out_dim);
         Eigen::MatrixXd d_va;

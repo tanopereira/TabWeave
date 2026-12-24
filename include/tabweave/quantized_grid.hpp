@@ -51,6 +51,7 @@ struct SplitKnot {
   float threshold_z = 0.0f;
   double gain_score = 0.0;
   bool is_cat = false;
+  int n_hits = 1; // transient recurrence count for CLARIS cliff-audit prioritization
 };
 
 struct EncodedGrid {
@@ -105,7 +106,7 @@ public:
       return;
     }
     n_cols = D;
-    max_bins = std::clamp(std::min(max_b, std::max(32, N / 4)), 4, 254);
+    max_bins = std::clamp(std::min(max_b, std::max(64, N / 2)), 4, 254);
     cols.assign(D, ColumnSummary{});
     explicit_cat_mask.assign(D, 0u);
     if (explicit_cat_cols) {
@@ -183,12 +184,32 @@ public:
       cs.median = med;
       cs.iqr_scale = iqr_s;
 
-      // Blend robust center/scale when heavy tails exist; preserve exact z-score for binary/sparse cols
-      bool heavy_tail = (iqr_s > 1e-8) && ((sd / iqr_s) > 3.5);
+      // Blend robust center/scale when heavy tails exist; handle zero-IQR (e.g. >=75% zeros) via non-median spread
+      const double rel_tol = 1e-11 * std::max(1.0, std::abs(med));
+      bool heavy_tail = (iqr_s > rel_tol) && ((sd / iqr_s) > 3.5);
+      bool zero_iqr_skew = false;
+      if (iqr_s <= rel_tol && sd > rel_tol && !cs.is_categorical) {
+        std::vector<double> nm_vals;
+        nm_vals.reserve(nf / 2 + 1);
+        for (int i = 0; i < nf; ++i) {
+          if (std::abs(vals[i] - med) > rel_tol) nm_vals.push_back(vals[i]);
+        }
+        if (nm_vals.size() >= 8u) {
+          double nm_q25 = nm_vals[static_cast<size_t>(0.25 * (nm_vals.size() - 1))];
+          double nm_q75 = nm_vals[static_cast<size_t>(0.75 * (nm_vals.size() - 1))];
+          double iqr_pos = (nm_q75 - nm_q25) / 1.3489795003921634;
+          if (std::isfinite(iqr_pos) && iqr_pos > rel_tol && (sd / iqr_pos) > 4.0) {
+            iqr_s = iqr_pos;
+            cs.iqr_scale = iqr_pos;
+            heavy_tail = true;
+            zero_iqr_skew = true;
+          }
+        }
+      }
       cs.center = (heavy_tail && std::abs(mean - med) > 1.5 * iqr_s) ? med : mean;
-      double use_scale = heavy_tail ? std::max(iqr_s, sd * 0.15) : sd;
-      cs.is_constant = (vals.back() - vals.front()) < 1e-12;
-      cs.inv_scale = cs.is_constant ? 1.0 : (1.0 / std::max(1e-8, use_scale));
+      double use_scale = heavy_tail ? std::max(iqr_s, sd * (zero_iqr_skew ? 0.20 : 0.15)) : sd;
+      cs.is_constant = (vals.back() - vals.front()) < 1e-12 * std::max(1.0, std::abs(med));
+      cs.inv_scale = cs.is_constant ? 1.0 : (1.0 / std::max(1e-8 * std::max(1.0, std::abs(med)), use_scale));
 
       // Build quantile / unique-value bin edges
       if (cs.is_constant) {
@@ -200,7 +221,7 @@ public:
         double last_u = vals[0];
         uniq.push_back(last_u);
         for (int i = 1; i < nf; ++i) {
-          if (vals[i] - last_u > 1e-11) {
+          if (vals[i] - last_u > rel_tol) {
             last_u = vals[i];
             uniq.push_back(last_u);
             if (static_cast<int>(uniq.size()) > max_bins + 1) break;
@@ -555,22 +576,27 @@ public:
     int b = static_cast<int>(bin);
     if (b + 1 >= static_cast<int>(cs.edges.size())) return;
     double thr_raw = cs.edges[b + 1];
-    float thr_z = static_cast<float>(math::soft_clip((thr_raw - cs.center) * cs.inv_scale, soft_clip_bound));
+    float thr_z = static_cast<float>(cs.transform_z(thr_raw, soft_clip_bound));
 
     for (auto& kn : discovered_knots) {
       if (kn.col == col && kn.bin == static_cast<uint8_t>(b)) {
         kn.gain_score += gain;
+        kn.n_hits += 1;
         return;
       }
     }
-    discovered_knots.push_back(SplitKnot{col, static_cast<uint8_t>(b), thr_z, gain, false});
+    discovered_knots.push_back(SplitKnot{col, static_cast<uint8_t>(b), thr_z, gain, false, 1});
   }
 
   std::vector<SplitKnot> top_knots(int max_knots) const {
     if (max_knots <= 0) return {};
+    auto cliff_priority = [](const SplitKnot& kn) noexcept -> double {
+      return kn.gain_score * (1.0 + 0.35 * std::log1p(static_cast<double>(std::max(0, kn.n_hits - 1))));
+    };
     std::vector<SplitKnot> sorted = discovered_knots;
-    std::sort(sorted.begin(), sorted.end(), [](const SplitKnot& a, const SplitKnot& b) {
-      if (a.gain_score != b.gain_score) return a.gain_score > b.gain_score;
+    std::sort(sorted.begin(), sorted.end(), [&](const SplitKnot& a, const SplitKnot& b) {
+      double pa = cliff_priority(a), pb = cliff_priority(b);
+      if (pa != pb) return pa > pb;
       return (a.col != b.col) ? (a.col < b.col) : (a.bin < b.bin);
     });
     if (static_cast<int>(sorted.size()) > max_knots) {
@@ -646,7 +672,8 @@ struct DiscreteTargetEncoder {
     }
     if ((any_nom_cat ? (N < 40) : (N < 60)) || D <= 0) return;
 
-    n_channels = (task == TaskType::Multiclass) ? std::min(std::max(2, out_dim), 6) : 1;
+    constexpr int kMaxTECh = 12;
+    n_channels = (task == TaskType::Multiclass) ? std::min(std::max(2, out_dim), kMaxTECh) : 1;
     Eigen::MatrixXd Y_ch(N, n_channels);
     if (task == TaskType::Multiclass) {
       Y_ch.setZero();
@@ -669,12 +696,12 @@ struct DiscreteTargetEncoder {
     } else {
       row_fold = math::make_stratified_folds(y_work.data(), task, N, k_cv_use, 137ULL);
     }
-    double tot_y_sum[6] = {0.0};
-    double fold_y_sum[5][6] = {};
+    double tot_y_sum[kMaxTECh] = {0.0};
+    double fold_y_sum[5][kMaxTECh] = {};
     double fold_w_n[5] = {};
     double tot_w_n = 0.0;
-    double y_var[6] = {0.0};
-    double y_mean_ch[6] = {0.0};
+    double y_var[kMaxTECh] = {0.0};
+    double y_mean_ch[kMaxTECh] = {0.0};
 
     for (int i = 0; i < N; ++i) {
       int f = row_fold[i];
@@ -770,7 +797,8 @@ struct DiscreteTargetEncoder {
       if (!use_bin && !use_hi) continue;
 
       int nb = use_hi ? static_cast<int>(cs.hi_card_keys.size()) : std::min(cs.n_bins, 254);
-      int ns = nb + 1;
+      // Separate hi-card missing (-1 -> nb) from unseen/tail (-2 -> nb+1)
+      int ns = use_hi ? (nb + 2) : (nb + 1);
       int hi_idx = use_hi ? cs.hi_card_idx : -1;
 
       std::vector<int> slots(N);
@@ -780,7 +808,7 @@ struct DiscreteTargetEncoder {
         const int16_t* hcol = grid.hi_card_col(hi_idx);
         for (int i = 0; i < N; ++i) {
           int16_t hv = hcol[i];
-          int s = (hv >= 0 && hv < nb) ? static_cast<int>(hv) : nb;
+          int s = (hv >= 0 && hv < nb) ? static_cast<int>(hv) : ((hv == -2) ? (nb + 1) : nb);
           slots[i] = s;
           double wi = sample_weight ? sample_weight[i] : 1.0;
           tot_cnt[s] += wi;
@@ -1261,9 +1289,10 @@ struct DiscreteTargetEncoder {
             int16_t hv = hcol[i];
             double raw_v;
             if (hv == -2) {
-              raw_v = 0.0;
+              raw_v = (ns >= 2) ? lk[ns - 1] : 0.0; // dedicated unseen/tail slot (nb + 1)
             } else {
-              int slot = (hv >= 0 && hv < ns - 1) ? static_cast<int>(hv) : (ns - 1);
+              int miss_s = (ns >= 2) ? (ns - 2) : (ns - 1);
+              int slot = (hv >= 0 && hv < miss_s) ? static_cast<int>(hv) : miss_s;
               raw_v = lk[slot];
             }
             dst[i] = math::soft_clip_f(static_cast<float>((raw_v - mu) * inv_s), 6.0f);
