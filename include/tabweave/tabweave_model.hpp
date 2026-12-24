@@ -943,7 +943,7 @@ public:
       }
       dt_cfg.k_pathways = (n_train < 600)
                               ? std::max(dt_cfg.k_pathways, 16)
-                              : ((n_train >= 30000) ? std::max(dt_cfg.k_pathways, 16) : std::max(dt_cfg.k_pathways, 24));
+                              : std::max(dt_cfg.k_pathways, 24);
       dt_cfg.dropout_mult = 0.35;
       dt_cfg.wd_mult = 0.45;
       dt_cfg.lr = std::min(1.15e-2, dt_cfg.lr * 1.18);
@@ -1053,7 +1053,7 @@ public:
     dt_cfg.is_final_stage5 = (cfg.stage == AblationStage::Stage5_FullBlend);
     dt_cfg.nn_arch_mode = (cfg.nn_arch_mode >= 1) ? 1 : 0;
     t_cfg.nn_arch_mode = (cfg.nn_arch_mode >= 2) ? 1 : 0;
-    const bool skip_res_large_n = (n_train >= 60000);
+    const bool skip_res_large_n = (eff_preset == 1 && n_train >= 60000);
 
     TrunkFitResult tr_res, dir_res;
     Eigen::MatrixXd eta_s3_combined = w1_aligned_oob;
@@ -1354,11 +1354,14 @@ public:
                        tname, total_steps, eval_lbl, mname, s4_m, t_trunk);
       } else {
         const char* mtl_tag = (tr_res.used_metal || dir_res.used_metal) ? " [Metal]" : "";
+        const int n_glu_pairs = static_cast<int>(std::max(trunk.tabglu_a.size(), direct_trunk.tabglu_a.size()));
+        char glu_tag[32] = "";
+        if (n_glu_pairs > 0) std::snprintf(glu_tag, sizeof(glu_tag), "+GLU(%d)", n_glu_pairs);
         const int res_max_ep = (tr_res.max_epochs > 0) ? tr_res.max_epochs : t_cfg.max_epochs;
         const int dir_max_ep = (dir_res.max_epochs > 0) ? dir_res.max_epochs : dt_cfg.max_epochs;
         math::log_line(cfg.log_fn,
-                       "    [TabWeave C++ %s] Step 3/%d (TabM-Dual%s) | res=%d/%d(ep=%d/%d/%d), dir=%d/%d(ep=%d/%d/%d, w_dir=%.2f), d_in=%d/%d, H=%d/%d | %s %s: %.6f (%.3fs)\n",
-                       tname, total_steps, mtl_tag,
+                       "    [TabWeave C++ %s] Step 3/%d (TabM-Dual%s%s) | res=%d/%d(ep=%d/%d/%d), dir=%d/%d(ep=%d/%d/%d, w_dir=%.2f), d_in=%d/%d, H=%d/%d | %s %s: %.6f (%.3fs)\n",
+                       tname, total_steps, mtl_tag, glu_tag,
                        tr_res.active_folds, trunk.k_folds, tr_res.avg_best_epoch, tr_res.avg_ran_epochs, res_max_ep,
                        dir_res.active_folds, direct_trunk.k_folds, dir_res.avg_best_epoch, dir_res.avg_ran_epochs, dir_max_ep,
                        s3_dir_blend, trunk.d_in, direct_trunk.d_in, trunk.H, direct_trunk.H, eval_lbl, mname, s4_m, t_trunk);
@@ -1439,11 +1442,10 @@ public:
     Eigen::MatrixXd d_glt_res_oob = Eigen::MatrixXd::Zero(n_train, out_dim);
     Eigen::MatrixXd d_glt_res_val = has_ext_val ? Eigen::MatrixXd::Zero(n_val, out_dim) : Eigen::MatrixXd(0, out_dim);
 
-    const bool large_fast_glt = (n_train > 25000 &&
-                                 (cfg.task != TaskType::Multiclass || out_dim <= 32) && eff_preset != 1);
     bool try_glt = (!s2_saturated) && (!time_expired()) && (n_train >= 40) &&
-                   ((n_train <= 25000 && !(eff_preset == 1 && n_train > 8000)) || large_fast_glt);
-    int glt_preset = large_fast_glt ? 1 : eff_preset;
+                   !(eff_preset == 1 && n_train > 8000) &&
+                   !(n_train > 25000 && cfg.task == TaskType::Multiclass && out_dim > 32);
+    int glt_preset = eff_preset;
     if (cfg.glt_mode == 0) {
       try_glt = false;
     } else if (cfg.glt_mode == 1) {
@@ -1474,7 +1476,7 @@ public:
       glt_ov.use_manifold_index = (cfg.glt_use_manifold_index < 0) ? true : (cfg.glt_use_manifold_index != 0);
       glt_ov.manifold_max_support = (cfg.glt_manifold_max_support > 0) ? cfg.glt_manifold_max_support : 16384;
       // Guard large-N folds from oversized HPO GLT overrides starving the budget
-      if (n_train > 50000 && (has_deadline || eff_preset != 2)) {
+      if (n_train > 50000 && has_deadline) {
         if (glt_ov.r_eval > 4096) glt_ov.r_eval = 4096;
         if (glt_ov.top_k > 64) glt_ov.top_k = 64;
         if (glt_ov.tangent_dim > 6) glt_ov.tangent_dim = 6;
@@ -2119,7 +2121,7 @@ public:
       // Wave 4: WeaveICL multi-space attention residual retrieval specialist
       const double icl_rem_sec = has_deadline ? std::chrono::duration<double>(deadline - Clock::now()).count() : 1e9;
       const bool try_icl = (!s2_saturated) && (!time_expired()) && (eff_preset != 1) &&
-                           (n_train >= 80 && n_train <= 50000) &&
+                           (n_train >= 80) &&
                            (!has_deadline || icl_rem_sec >= std::max(0.25, 0.08 * eff_budget_sec));
       if (try_icl) {
         std::vector<double> icl_comb(d_cols, 0.0);
@@ -2143,12 +2145,15 @@ public:
         const Eigen::MatrixXd* icl_psi_nn = (refine_psi_nn_src == 1)
                                                 ? &tr_res.train_psi_nn
                                                 : ((refine_psi_nn_src == 2) ? &dir_res.train_psi_nn : nullptr);
+        const int icl_max_sup = (eff_preset == 2)
+                                    ? ((n_train >= 50000) ? 6144 : ((n_train >= 16000) ? 4096 : 3072))
+                                    : ((n_train >= 50000) ? 4096 : ((n_train >= 16000) ? 3072 : 2048));
         Eigen::MatrixXd d_icl_oob = weave_icl.fit_and_oof(
             grid_spec, train_grid, n_train, out_dim, cfg.task, y_train, cons_oob_eta,
             icl_psi_nn, &w1.train_u_oob, &anchor.train_psi,
             shared_fold_of, k_cv_shared, K_act, icl_feat_order, w_ptr,
-            (eff_preset == 2) ? 3072 : 2048, use_ts, refine_psi_nn_src, cfg.eval_metric_code,
-            &icl_comb);
+            icl_max_sup, use_ts, refine_psi_nn_src, cfg.eval_metric_code,
+            &icl_comb, static_cast<uint64_t>(cfg.seed + 9137));
         if (weave_icl.active) {
           cons_oob_eta += d_icl_oob;
         }
@@ -2161,9 +2166,11 @@ public:
                         ? math::compute_eval_metric(cfg.task, n_val, out_dim, cons_val_eta.data(), y_val, use_ts, nullptr)
                         : eval_active_metric(cons_oob_eta);
       math::log_line(cfg.log_fn,
-                     "    [TabWeave C++ %s] Step 4/4 (FinalBlend) | refine=(obv=%d,ref=%d,glt=%d,rglt=%d,icl=%.2f), w=[%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,glt=%.2f,rglt=%.2f], gate=%+.2f, ngate=%+.2f | %s %s: %.6f (%.3fs)\n",
+                     "    [TabWeave C++ %s] Step 4/4 (FinalBlend) | refine=(obv=%d,ref=%d,glt=%d,rglt=%d,icl=%.2f,mca=%d,sws=%d), w=[%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,glt=%.2f,rglt=%.2f], gate=%+.2f, ngate=%+.2f | %s %s: %.6f (%.3fs)\n",
                      tname, wave1_obv_rounds, wave2_rounds, glt_specialist_active ? 1 : 0, glt_res_active ? 1 : 0,
                      weave_icl.active ? static_cast<double>(weave_icl.alpha_scale) : 0.0,
+                     manifold_mca.active ? manifold_mca.out_dim : 0,
+                     manifold_index.active ? manifold_index.k_coarse : 0,
                      cons_w[0], cons_w[1], cons_w[2], cons_w[3], cons_w[4], cons_w[5], cons_w_glt, cons_w_glt_res,
                      cons_w_gate, cons_w_neff_gate,
                      blend_shift ? "ExtVal" : "OOB", mname, s5_m, t_coevo);

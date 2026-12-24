@@ -1,6 +1,7 @@
 #ifndef TABWEAVE_WEAVE_ICL_HPP
 #define TABWEAVE_WEAVE_ICL_HPP
 
+#include "manifold_graph.hpp"
 #include "math_primitives.hpp"
 #include "quantized_grid.hpp"
 #include <Eigen/Dense>
@@ -372,7 +373,8 @@ struct WeaveICL {
                               bool use_ts = false,
                               int psi_src_arg = 0,
                               int eval_metric_code = 0,
-                              const std::vector<double>* feat_imp = nullptr) {
+                              const std::vector<double>* feat_imp = nullptr,
+                              uint64_t seed = 1729) {
     reset();
     out_dim = std::max(1, out_d);
     Eigen::MatrixXd delta_oof = Eigen::MatrixXd::Zero(N, out_dim);
@@ -476,17 +478,15 @@ struct WeaveICL {
       }
     }
 
-    // Stratified deterministic support selection (M <= max_support)
+    // Fold-balanced, target-stratified deterministic support selection (M <= max_support)
     const int M = std::min(N, std::max(64, max_support));
     std::vector<int> sup_idx;
     if (M == N) {
       sup_idx.resize(N);
       std::iota(sup_idx.begin(), sup_idx.end(), 0);
     } else {
-      sup_idx.reserve(M);
-      for (int i = 0; i < M; ++i) {
-        sup_idx.push_back(static_cast<int>((static_cast<int64_t>(i) * N) / M));
-      }
+      sup_idx = manifold::make_stratified_support_indices(
+          N, M, fold_of, std::max(2, k_folds), y_raw, task, out_dim, seed);
     }
     n_support = static_cast<int>(sup_idx.size());
     K_sup.resize(n_support, d_desc);
@@ -512,21 +512,39 @@ struct WeaveICL {
       sigma_sup(s) = std::clamp(dists[k_zm], 0.08f, 2.5f);
     }
 
+    // Strictly fold-masked active-fold evaluation rows (query only ev_rows when k_act < k_folds)
+    const int k_use = (k_act > 0 && k_act < k_folds) ? k_act : k_folds;
+    std::vector<int> ev_rows;
+    ev_rows.reserve(N);
+    for (int i = 0; i < N; ++i) {
+      if (i < static_cast<int>(fold_of.size()) && fold_of[i] < k_use) ev_rows.push_back(i);
+    }
+    const int Nev = static_cast<int>(ev_rows.size());
+    if (Nev < 40) { reset(); return delta_oof; }
+
+    Eigen::MatrixXf X_ev_buf;
+    const Eigen::MatrixXf* X_q_ptr = &X_all;
+    if (Nev != N) {
+      X_ev_buf.resize(Nev, d_desc);
+      for (int i = 0; i < Nev; ++i) X_ev_buf.row(i) = X_all.row(ev_rows[i]);
+      X_q_ptr = &X_ev_buf;
+    }
+
     // Multi-temperature {0.5, 1.0, 2.0} * sigma fold-masked attention retrieval in parallel deterministic chunks
     const float t_mult[3] = {0.5f, 1.0f, 2.0f};
     Eigen::MatrixXd raw_oof = Eigen::MatrixXd::Zero(N, out_dim);
     constexpr int kQBlk = 512;
-    const int n_qblk = (N + kQBlk - 1) / kQBlk;
+    const int n_qblk = (Nev + kQBlk - 1) / kQBlk;
     math::run_for_static(n_qblk, n_qblk >= 2, [&](int qb) {
       const int q0 = qb * kQBlk;
-      const int qn = std::min(kQBlk, N - q0);
-      Eigen::MatrixXf Sq = X_all.middleRows(q0, qn) * K_sup.transpose();
+      const int qn = std::min(kQBlk, Nev - q0);
+      Eigen::MatrixXf Sq = X_q_ptr->middleRows(q0, qn) * K_sup.transpose();
       std::vector<float> qd;
       qd.reserve(n_support);
       std::vector<float> wv(n_support, 0.0f);
       std::vector<double> acc_heap;
       for (int qi = 0; qi < qn; ++qi) {
-        const int r = q0 + qi;
+        const int r = ev_rows[q0 + qi];
         const int rf = (r < static_cast<int>(fold_of.size())) ? fold_of[r] : -1;
         qd.clear();
         for (int s = 0; s < n_support; ++s) {
@@ -573,15 +591,7 @@ struct WeaveICL {
       }
     });
 
-    // Strictly fold-masked OOF gating over alpha grid (evaluate active folds only when k_act < k_folds)
-    const int k_use = (k_act > 0 && k_act < k_folds) ? k_act : k_folds;
-    std::vector<int> ev_rows;
-    ev_rows.reserve(N);
-    for (int i = 0; i < N; ++i) {
-      if (i < static_cast<int>(fold_of.size()) && fold_of[i] < k_use) ev_rows.push_back(i);
-    }
-    const int Nev = static_cast<int>(ev_rows.size());
-    if (Nev < 40) { reset(); return delta_oof; }
+    // Strictly fold-masked OOF gating over alpha grid
 
     Eigen::MatrixXd ev_base(Nev, out_dim), ev_d(Nev, out_dim);
     std::vector<double> ev_y(Nev), ev_w;

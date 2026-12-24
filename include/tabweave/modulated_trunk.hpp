@@ -7047,7 +7047,7 @@ public:
       }
 
       // TabGLU: select up to 14 top continuous feature pairs for bilinear + SwiGLU gated inputs
-      if (cfg.nn_arch_mode >= 1 && N >= 64 && N <= 60000) {
+      if (cfg.nn_arch_mode >= 1 && N >= 64) {
         std::vector<int> top_c;
         top_c.reserve(7);
         for (int u = 0; u < b.n_cols && static_cast<int>(top_c.size()) < 7; ++u) {

@@ -596,20 +596,6 @@ class TabWeaveTabArenaModel(_AGAbstractModel):
         if "categorical_features" in kwargs and kwargs["categorical_features"] is not None:
             raw_params["categorical_features"] = kwargs["categorical_features"]
 
-        # Adaptive bag-child multi-fidelity CV inside AutoGluon bagging/holdout
-        n_rows_tr = int(len(X)) if hasattr(X, "__len__") else 0
-        if (
-            X_val is not None
-            and int(raw_params.get("k_folds", -1)) <= 0
-            and int(raw_params.get("active_folds", -1)) <= 0
-        ):
-            if n_rows_tr >= 30000:
-                raw_params["k_folds"] = 4
-                raw_params["active_folds"] = 2
-            elif n_rows_tr >= 5000:
-                raw_params["k_folds"] = 5
-                raw_params["active_folds"] = 3
-
         # Map AutoGluon eval_metric / stopping_metric into TabWeave objective & calibration
         metric_code = _resolve_metric_code(getattr(self, "eval_metric", None))
         if metric_code == 0:
