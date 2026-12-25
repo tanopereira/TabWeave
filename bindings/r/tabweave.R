@@ -1474,22 +1474,6 @@ glt_train <- function(X_train, y_train, X_val = NULL,
   }
 
   merged_extra_opts <- .tabweave_merge_extra_opts(extra_opts, list(...))
-  m_code <- .tabweave_resolve_metric_code(metric, task_id)
-  eff_m_code <- 0L
-  if (!is.null(merged_extra_opts) && !is.null(merged_extra_opts$eval_metric_code)) {
-    eff_m_code <- as.integer(merged_extra_opts$eval_metric_code[1L])
-  } else if (m_code > 0L) {
-    if (is.null(merged_extra_opts)) merged_extra_opts <- list()
-    merged_extra_opts$eval_metric_code <- as.integer(m_code)
-    eff_m_code <- m_code
-  }
-  if (eff_m_code %in% c(1L, 2L)) {
-    if (is.null(merged_extra_opts)) merged_extra_opts <- list()
-    ls_cur <- merged_extra_opts$nn_label_smoothing
-    if (is.null(ls_cur) || length(ls_cur) == 0L || is.na(ls_cur[1L]) || as.numeric(ls_cur[1L]) < 0.0) {
-      merged_extra_opts$nn_label_smoothing <- 0.0
-    }
-  }
   cat_arg <- if (length(cat_cols_0) > 0L) as.integer(cat_cols_0) else NULL
   raw <- .tw_call("r_glt_train",
                   X_tr, tgt$y_num, X_va,
