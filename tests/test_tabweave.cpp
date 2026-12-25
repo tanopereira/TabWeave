@@ -5053,6 +5053,176 @@ void run_test26_wave4_frontier_upgrades() {
                    d_1v4 == 0.0 && d_ser == 0.0,
                "Test26d TabGLU auto screens verified pairs & forced=14, R2>0.85, 1T==4T (0.0), TWV1 v14 ser (0.0)");
   }
+
+  // 26e-1: Entity-ID GroupCV, unseen-entity NaN neutralization & monotone ROC-AUC calibration
+  {
+    std::mt19937 rng(26005);
+    std::normal_distribution<double> nd(0.0, 1.0);
+    const int n_ent_tr = 100, rows_per_ent = 12;
+    const int n_ent_te = 30;
+    const int N_tr = n_ent_tr * rows_per_ent;
+    const int N_te = n_ent_te * rows_per_ent;
+    const int D = 6;
+
+    std::vector<double> X_tr(static_cast<size_t>(N_tr) * D, 0.0);
+    std::vector<double> y_tr(static_cast<size_t>(N_tr), 0.0);
+    std::vector<double> X_te(static_cast<size_t>(N_te) * D, 0.0);
+    std::vector<double> y_te(static_cast<size_t>(N_te), 0.0);
+
+    std::vector<int> tr_perm(N_tr);
+    std::iota(tr_perm.begin(), tr_perm.end(), 0);
+    std::shuffle(tr_perm.begin(), tr_perm.end(), rng);
+
+    for (int e = 0; e < n_ent_tr; ++e) {
+      double u0 = nd(rng), u1 = nd(rng), u2 = nd(rng);
+      double z_e = 1.6 * u0 - 1.3 * u1 + 0.9 * u0 * u1;
+      double y_e = (z_e + 0.35 * nd(rng) > 0.0) ? 1.0 : 0.0;
+      for (int t = 0; t < rows_per_ent; ++t) {
+        int r = tr_perm[static_cast<size_t>(e * rows_per_ent + t)];
+        X_tr[static_cast<size_t>(0) * N_tr + r] = static_cast<double>(e);
+        X_tr[static_cast<size_t>(1) * N_tr + r] = u0 + 0.15 * nd(rng);
+        X_tr[static_cast<size_t>(2) * N_tr + r] = u1 + 0.15 * nd(rng);
+        X_tr[static_cast<size_t>(3) * N_tr + r] = u2 + 0.25 * nd(rng);
+        X_tr[static_cast<size_t>(4) * N_tr + r] = nd(rng);
+        X_tr[static_cast<size_t>(5) * N_tr + r] = nd(rng);
+        y_tr[static_cast<size_t>(r)] = y_e;
+      }
+    }
+
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    for (int e = 0; e < n_ent_te; ++e) {
+      double u0 = nd(rng), u1 = nd(rng), u2 = nd(rng);
+      double z_e = 1.6 * u0 - 1.3 * u1 + 0.9 * u0 * u1;
+      double y_e = (z_e + 0.35 * nd(rng) > 0.0) ? 1.0 : 0.0;
+      for (int t = 0; t < rows_per_ent; ++t) {
+        int r = e * rows_per_ent + t;
+        // First half tests Python-style NaN unseen category codes; second half tests unseen raw IDs
+        X_te[static_cast<size_t>(0) * N_te + r] = (r < N_te / 2) ? qnan : static_cast<double>(500 + e);
+        X_te[static_cast<size_t>(1) * N_te + r] = u0 + 0.15 * nd(rng);
+        X_te[static_cast<size_t>(2) * N_te + r] = u1 + 0.15 * nd(rng);
+        X_te[static_cast<size_t>(3) * N_te + r] = u2 + 0.25 * nd(rng);
+        X_te[static_cast<size_t>(4) * N_te + r] = nd(rng);
+        X_te[static_cast<size_t>(5) * N_te + r] = nd(rng);
+        y_te[static_cast<size_t>(r)] = y_e;
+      }
+    }
+
+    tabweave::ModelConfig mc;
+    mc.task = tabweave::TaskType::Binary;
+    mc.stage = tabweave::AblationStage::Stage5_FullBlend;
+    mc.cat_cols = {0};
+    mc.eval_metric_code = 1;
+    mc.seed = 26005;
+    mc.n_threads = 1;
+    tabweave::TabWeaveModel m1;
+    m1.fit(X_tr.data(), y_tr.data(), N_tr, D, mc);
+    Eigen::MatrixXd p1 = m1.predict(X_te.data(), N_te, D);
+
+    mc.n_threads = 4;
+    tabweave::TabWeaveModel m4;
+    m4.fit(X_tr.data(), y_tr.data(), N_tr, D, mc);
+    Eigen::MatrixXd p4 = m4.predict(X_te.data(), N_te, D);
+
+    std::vector<uint8_t> blob = m4.serialize();
+    tabweave::TabWeaveModel md = tabweave::TabWeaveModel::deserialize(blob.data(), blob.size());
+    Eigen::MatrixXd pd = md.predict(X_te.data(), N_te, D);
+
+    int n_sat = 0;
+    for (int i = 0; i < N_te; ++i) {
+      double pv = p4(i, 0);
+      if (pv <= 1e-6 || pv >= 1.0 - 1e-6) ++n_sat;
+    }
+    int64_t pos = 0, neg = 0;
+    double concordant = 0.0;
+    for (int i = 0; i < N_te; ++i) {
+      if (y_te[static_cast<size_t>(i)] > 0.5) ++pos;
+      else ++neg;
+    }
+    for (int i = 0; i < N_te; ++i) {
+      if (y_te[static_cast<size_t>(i)] <= 0.5) continue;
+      for (int j = 0; j < N_te; ++j) {
+        if (y_te[static_cast<size_t>(j)] > 0.5) continue;
+        if (p4(i, 0) > p4(j, 0)) concordant += 1.0;
+        else if (p4(i, 0) == p4(j, 0)) concordant += 0.5;
+      }
+    }
+    double auc = (pos > 0 && neg > 0) ? (concordant / static_cast<double>(pos * neg)) : 0.0;
+    double d_1v4 = (p1 - p4).cwiseAbs().maxCoeff();
+    double d_ser = (p4 - pd).cwiseAbs().maxCoeff();
+    std::printf("  Test26e-1 (Entity-ID GroupCV) -> col0_const=%d col0_miss=%d beta_cal=%d AUC=%.4f sat=%d | |1-4|=%.1e |ser|=%.1e\n",
+                m4.grid_spec.cols[0].is_constant ? 1 : 0,
+                m4.grid_spec.cols[0].has_missing ? 1 : 0,
+                m4.use_beta_cal ? 1 : 0, auc, n_sat, d_1v4, d_ser);
+    check_cond(m4.grid_spec.cols[0].is_constant && !m4.grid_spec.cols[0].has_missing &&
+                   !m4.use_beta_cal && auc >= 0.88 && n_sat == 0 &&
+                   d_1v4 == 0.0 && d_ser == 0.0,
+               "Test26e-1 Entity-ID GroupCV neutralizes ID (incl. NaN unseen test), monotone cal, AUC>=0.88, sat=0, 1T==4T (0.0), ser (0.0)");
+  }
+
+  // 26e-2: Cap-free large-N (>65536) LSH entity-cluster detection & 1T==4T determinism
+  {
+    std::mt19937 rng(26006);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::normal_distribution<float> eps(0.0f, 0.01f);
+    const int n_ent = 7000, rows_per_ent = 10;
+    const int N = n_ent * rows_per_ent;
+    const int D = 8;
+
+    std::vector<int> perm(N);
+    std::iota(perm.begin(), perm.end(), 0);
+    std::shuffle(perm.begin(), perm.end(), rng);
+
+    Eigen::MatrixXf Z(N, D);
+    std::vector<double> y(static_cast<size_t>(N), 0.0);
+    std::vector<std::vector<int>> ent_rows(static_cast<size_t>(n_ent));
+    for (int e = 0; e < n_ent; ++e) {
+      float center[D];
+      for (int d = 0; d < D; ++d) center[d] = nd(rng);
+      double ye = (e % 2 == 0) ? 0.0 : 1.0;
+      ent_rows[static_cast<size_t>(e)].reserve(rows_per_ent);
+      for (int t = 0; t < rows_per_ent; ++t) {
+        int r = perm[static_cast<size_t>(e * rows_per_ent + t)];
+        for (int d = 0; d < D; ++d) Z(r, d) = center[d] + eps(rng);
+        y[static_cast<size_t>(r)] = ye;
+        ent_rows[static_cast<size_t>(e)].push_back(r);
+      }
+    }
+
+    tabweave::manifold::ClusterFoldDetectionResult res1, res4;
+    double dt_1t = 0.0, dt_4t = 0.0;
+    {
+      tabweave::math::OmpThreadsGuard g1(1);
+      auto t0 = std::chrono::steady_clock::now();
+      res1 = tabweave::manifold::detect_entity_cluster_folds_scalable(
+          Z, y.data(), tabweave::TaskType::Binary, 1, 3, 26006ULL, nullptr);
+      dt_1t = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    }
+    {
+      tabweave::math::OmpThreadsGuard g4(4);
+      auto t0 = std::chrono::steady_clock::now();
+      res4 = tabweave::manifold::detect_entity_cluster_folds_scalable(
+          Z, y.data(), tabweave::TaskType::Binary, 1, 3, 26006ULL, nullptr);
+      dt_4t = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    }
+
+    int pure_ents = 0;
+    if (res4.clustered && static_cast<int>(res4.fold_of.size()) == N) {
+      for (int e = 0; e < n_ent; ++e) {
+        int f0 = res4.fold_of[static_cast<size_t>(ent_rows[static_cast<size_t>(e)][0])];
+        bool ok = true;
+        for (int r : ent_rows[static_cast<size_t>(e)]) {
+          if (res4.fold_of[static_cast<size_t>(r)] != f0) { ok = false; break; }
+        }
+        if (ok) ++pure_ents;
+      }
+    }
+    double purity = static_cast<double>(pure_ents) / static_cast<double>(n_ent);
+    bool exact_1v4 = (res1.clustered == res4.clustered) && (res1.fold_of == res4.fold_of);
+    std::printf("  Test26e-2 (Large-N LSH ClusterCV N=%d) -> clustered=%d groups=%d purity=%.4f | 1T=%.3fs 4T=%.3fs | 1T==4T=%d\n",
+                N, res4.clustered ? 1 : 0, res4.n_groups, purity, dt_1t, dt_4t, exact_1v4 ? 1 : 0);
+    check_cond(res4.clustered && purity >= 0.95 && exact_1v4,
+               "Test26e-2 Large-N (70k) LSH ClusterCV detects shuffled entities with purity>=0.95 and bitwise 1T==4T");
+  }
 }
 
 } // namespace

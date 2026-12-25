@@ -411,6 +411,23 @@ public:
     auto t_g0 = Clock::now();
     grid_spec.fit(X_train_col_major, n_train, d_cols, 254, 0,
                   cfg.cat_cols.empty() ? nullptr : &cfg.cat_cols);
+
+    // 1. Shared Fold Plan & Cap-Free Entity-ID GroupCV Detection (before encoding so IDs are neutralized)
+    const int base_k_cv = (cfg.k_folds > 0)
+                            ? std::clamp(cfg.k_folds, 2, 10)
+                            : ((cfg.surrogate_mode && n_train < 24)
+                                   ? std::clamp(n_train / 3, 2, 4)
+                                   : ((n_train >= 45000) ? 3 : ((n_train >= 15000) ? 4 : 5)));
+    const int k_cv_shared = (eff_preset == 1 && cfg.k_folds <= 0) ? std::min(base_k_cv, 3) : base_k_cv;
+    const int K_act = (cfg.active_folds > 0) ? std::clamp(cfg.active_folds, 1, k_cv_shared) : k_cv_shared;
+    EntityIdGroupResult eid_res = detect_entity_id_group_folds(
+        X_train_col_major, y_train, n_train, d_cols, k_cv_shared,
+        static_cast<uint64_t>(cfg.seed + 701),
+        has_ext_val ? X_val_col_major : nullptr, has_ext_val ? n_val : 0);
+    if (eid_res.active) {
+      grid_spec.neutralize_columns(eid_res.matched_cols);
+    }
+
     EncodedGrid train_grid = grid_spec.encode(X_train_col_major, n_train, d_cols);
     EncodedGrid val_grid;
     if (has_ext_val) {
@@ -419,20 +436,21 @@ public:
     auto t_g1 = Clock::now();
     double t_grid = elapsed_s(t_g0, t_g1);
 
-    // 1. Step 1: Smooth Baseline (SmoothBase) & Cluster-Aware Shared Fold Plan
-    const int base_k_cv = (cfg.k_folds > 0)
-                            ? std::clamp(cfg.k_folds, 2, 10)
-                            : ((cfg.surrogate_mode && n_train < 24)
-                                   ? std::clamp(n_train / 3, 2, 4)
-                                   : ((n_train >= 45000) ? 3 : ((n_train >= 15000) ? 4 : 5)));
-    const int k_cv_shared = (eff_preset == 1 && cfg.k_folds <= 0) ? std::min(base_k_cv, 3) : base_k_cv;
-    const int K_act = (cfg.active_folds > 0) ? std::clamp(cfg.active_folds, 1, k_cv_shared) : k_cv_shared;
+    // Step 1: Smooth Baseline (SmoothBase) & Cluster-Aware Shared Fold Plan
     bool dup_clustered = false;
     int dup_clustered_rows = 0, dup_n_groups = 0;
-    const std::vector<int> shared_fold_of = detect_and_make_cluster_folds(
-        train_grid, y_train, n_train, k_cv_shared, static_cast<uint64_t>(cfg.seed + 701),
-        dup_clustered, &dup_clustered_rows, &dup_n_groups,
-        has_ext_val ? &val_grid : nullptr);
+    std::vector<int> shared_fold_of;
+    if (eid_res.active) {
+      dup_clustered = true;
+      dup_clustered_rows = eid_res.clustered_rows;
+      dup_n_groups = eid_res.n_groups;
+      shared_fold_of = std::move(eid_res.fold_of);
+    } else {
+      shared_fold_of = detect_and_make_cluster_folds(
+          train_grid, y_train, n_train, k_cv_shared, static_cast<uint64_t>(cfg.seed + 701),
+          dup_clustered, &dup_clustered_rows, &dup_n_groups,
+          has_ext_val ? &val_grid : nullptr);
+    }
     std::vector<int> eval_rows_act;
     if (K_act < k_cv_shared) {
       eval_rows_act.reserve(n_train);
@@ -476,7 +494,12 @@ public:
                has_ext_val ? &val_grid : nullptr,
                cfg.smooth_nystrom_mult, cfg.smooth_force_kernel,
                cfg.smooth_lambda_mult, cfg.smooth_max_pairs);
-    if (dup_clustered && cfg.verbose >= 1) {
+    if (eid_res.active && cfg.verbose >= 1) {
+      math::log_line(cfg.log_fn,
+                     "    [TabWeave C++ %s] Entity-ID GroupCV active on col %d (%d groups, %.1f rows/grp, %zu ID col%s neutralized) -> using entity-disjoint %d-fold CV\n",
+                     tname, eid_res.primary_col, eid_res.n_groups, eid_res.mean_rows_per_group,
+                     eid_res.matched_cols.size(), (eid_res.matched_cols.size() == 1u) ? "" : "s", k_cv_shared);
+    } else if (dup_clustered && cfg.verbose >= 1) {
       math::log_line(cfg.log_fn,
                      "    [TabWeave C++ %s] Detected near-duplicate entity clusters -> using grouped %d-fold CV (%d/%d rows in %d groups)\n",
                      tname, k_cv_shared, dup_clustered_rows, n_train, dup_n_groups);
@@ -2486,6 +2509,378 @@ public:
   }
 
 private:
+  struct EntityIdGroupResult {
+    bool active = false;
+    int primary_col = -1;
+    int n_groups = 0;
+    int clustered_rows = 0;
+    double mean_rows_per_group = 0.0;
+    std::vector<int> matched_cols;
+    std::vector<int> fold_of;
+  };
+
+  EntityIdGroupResult detect_entity_id_group_folds(const double* X_tr,
+                                                   const double* y_tr,
+                                                   int N,
+                                                   int D,
+                                                   int K_cv,
+                                                   uint64_t seed,
+                                                   const double* X_val = nullptr,
+                                                   int n_val = 0) const {
+    EntityIdGroupResult res;
+    if (N < 40 || D < 2 || K_cv < 2 || !X_tr || !y_tr ||
+        static_cast<int>(grid_spec.cols.size()) != D) {
+      return res;
+    }
+
+    std::vector<int> cont_cols;
+    for (int c = 0; c < D && static_cast<int>(cont_cols.size()) < 64; ++c) {
+      if (!grid_spec.cols[c].is_categorical && !grid_spec.cols[c].is_constant &&
+          grid_spec.cols[c].n_bins >= 16) {
+        cont_cols.push_back(c);
+      }
+    }
+
+    int best_col = -1;
+    bool best_is_crit_a = false;
+    double best_dup_frac = -1.0;
+    int best_k_dup = 0;
+    int best_n_dup_rows = 0;
+    double best_mean_cnt = 0.0;
+    std::vector<std::vector<int>> best_groups;
+
+    std::vector<std::pair<int64_t, int>> kv;
+    std::vector<int> miss_rows;
+    std::vector<int64_t> u_keys;
+    std::vector<std::pair<int, int>> dup_spans;
+
+    for (int j = 0; j < D; ++j) {
+      if (!grid_spec.cols[j].is_categorical || grid_spec.cols[j].is_constant) continue;
+      const double* col = X_tr + static_cast<size_t>(j) * static_cast<size_t>(N);
+      kv.clear();
+      miss_rows.clear();
+      kv.reserve(static_cast<size_t>(N));
+      for (int i = 0; i < N; ++i) {
+        double v = col[i];
+        if (std::isfinite(v) && std::abs(v - std::round(v)) <= 1e-6 && std::abs(v) <= 9e15) {
+          kv.emplace_back(static_cast<int64_t>(std::llround(v)), i);
+        } else {
+          miss_rows.push_back(i);
+        }
+      }
+      const int n_valid = static_cast<int>(kv.size());
+      if (n_valid < std::max(40, static_cast<int>(0.80 * N))) continue;
+
+      std::sort(kv.begin(), kv.end());
+      u_keys.clear();
+      dup_spans.clear();
+      int max_cnt = 0;
+      int n_dup_rows = 0;
+      for (int r0 = 0; r0 < n_valid; ) {
+        const int64_t key = kv[static_cast<size_t>(r0)].first;
+        int r1 = r0 + 1;
+        while (r1 < n_valid && kv[static_cast<size_t>(r1)].first == key) ++r1;
+        const int cnt = r1 - r0;
+        u_keys.push_back(key);
+        if (cnt > max_cnt) max_cnt = cnt;
+        if (cnt >= 2) {
+          dup_spans.emplace_back(r0, r1);
+          n_dup_rows += cnt;
+        }
+        r0 = r1;
+      }
+
+      const int K_u = static_cast<int>(u_keys.size());
+      const int K_dup = static_cast<int>(dup_spans.size());
+      if (K_u < std::max(16, 2 * K_cv) || K_u > n_valid / 2) continue;
+      if (K_dup < std::max(10, 2 * K_cv)) continue;
+      const int dof_within = n_dup_rows - K_dup;
+      if (dof_within < 40) continue;
+      const double dup_frac = static_cast<double>(n_dup_rows) / static_cast<double>(N);
+      if (dup_frac < 0.50) continue;
+      const double mean_cnt = static_cast<double>(n_valid) / static_cast<double>(K_u);
+      if (mean_cnt < 2.0 || mean_cnt > 500.0) continue;
+      if (max_cnt > std::max(64, N / 6)) continue;
+
+      // External validation overlap guard: recurring entities across train & val -> keep ID feature
+      if (X_val != nullptr && n_val >= 16) {
+        const double* vcol = X_val + static_cast<size_t>(j) * static_cast<size_t>(n_val);
+        int n_vf = 0, n_v_seen = 0;
+        for (int i = 0; i < n_val; ++i) {
+          double v = vcol[i];
+          if (std::isfinite(v) && std::abs(v - std::round(v)) <= 1e-6 && std::abs(v) <= 9e15) {
+            ++n_vf;
+            int64_t key_v = static_cast<int64_t>(std::llround(v));
+            if (std::binary_search(u_keys.begin(), u_keys.end(), key_v)) ++n_v_seen;
+          }
+        }
+        if (n_vf >= 16 && static_cast<double>(n_v_seen) / static_cast<double>(n_vf) >= 0.30) {
+          continue;
+        }
+      }
+
+      // Criterion A: Entity-level target invariance
+      bool crit_a = false;
+      if (cfg.task == TaskType::Regression || cfg.task == TaskType::Binary) {
+        double sum_y = 0.0;
+        for (int p = 0; p < n_valid; ++p) sum_y += y_tr[kv[static_cast<size_t>(p)].second];
+        const double ym = sum_y / static_cast<double>(n_valid);
+        double ss_tot = 0.0;
+        for (int p = 0; p < n_valid; ++p) {
+          double d = y_tr[kv[static_cast<size_t>(p)].second] - ym;
+          ss_tot += d * d;
+        }
+        const double y_var = ss_tot / static_cast<double>(n_valid);
+        if (y_var > 1e-12) {
+          double within_ss = 0.0;
+          for (const auto& sp : dup_spans) {
+            double gs = 0.0;
+            for (int p = sp.first; p < sp.second; ++p) gs += y_tr[kv[static_cast<size_t>(p)].second];
+            const double gm = gs / static_cast<double>(sp.second - sp.first);
+            for (int p = sp.first; p < sp.second; ++p) {
+              double d = y_tr[kv[static_cast<size_t>(p)].second] - gm;
+              within_ss += d * d;
+            }
+          }
+          const double wy_ratio = (within_ss / static_cast<double>(dof_within)) / y_var;
+          crit_a = (wy_ratio <= 0.02);
+        }
+      } else {
+        const int nc = std::max(2, out_dim);
+        std::vector<int> g_cnt(nc, 0);
+        for (int p = 0; p < n_valid; ++p) {
+          int cl = std::clamp(static_cast<int>(std::llround(y_tr[kv[static_cast<size_t>(p)].second])), 0, nc - 1);
+          g_cnt[static_cast<size_t>(cl)]++;
+        }
+        const int max_g = *std::max_element(g_cnt.begin(), g_cnt.end());
+        const double p_max = static_cast<double>(max_g) / static_cast<double>(n_valid);
+        std::vector<int> loc_cnt(nc, 0);
+        std::vector<int> touched;
+        touched.reserve(16);
+        int64_t modal_hits = 0;
+        for (const auto& sp : dup_spans) {
+          touched.clear();
+          int best_mc = 0;
+          for (int p = sp.first; p < sp.second; ++p) {
+            int cl = std::clamp(static_cast<int>(std::llround(y_tr[kv[static_cast<size_t>(p)].second])), 0, nc - 1);
+            int c_now = ++loc_cnt[static_cast<size_t>(cl)];
+            if (c_now == 1) touched.push_back(cl);
+            if (c_now > best_mc) best_mc = c_now;
+          }
+          for (int cl : touched) loc_cnt[static_cast<size_t>(cl)] = 0;
+          modal_hits += best_mc;
+        }
+        const double purity = static_cast<double>(modal_hits) / static_cast<double>(n_dup_rows);
+        crit_a = (purity >= 0.985 && purity >= std::min(0.995, p_max + 0.15));
+      }
+
+      // Criterion B: Longitudinal trajectory entity ID (entity-static + time-varying continuous covariates)
+      bool crit_b = false;
+      if (!crit_a && K_u >= 200 && K_dup >= 100 && mean_cnt >= 2.5 && mean_cnt <= 250.0 &&
+          dof_within >= 200 && cont_cols.size() >= 3u) {
+        const int M_grp = std::min(K_dup, 4096);
+        std::vector<std::pair<int, int>> samp_spans(static_cast<size_t>(M_grp));
+        for (int m = 0; m < M_grp; ++m) {
+          samp_spans[static_cast<size_t>(m)] = dup_spans[static_cast<size_t>((static_cast<int64_t>(m) * K_dup) / M_grp)];
+        }
+        int n_static_cont = 0;
+        int n_varying_cont = 0;
+        for (int c : cont_cols) {
+          const double* xcol = X_tr + static_cast<size_t>(c) * static_cast<size_t>(N);
+          double gx_sum = 0.0;
+          int64_t gx_cnt = 0;
+          for (const auto& sp : samp_spans) {
+            for (int p = sp.first; p < sp.second; ++p) {
+              double xv = xcol[kv[static_cast<size_t>(p)].second];
+              if (std::isfinite(xv)) {
+                gx_sum += xv;
+                ++gx_cnt;
+              }
+            }
+          }
+          if (gx_cnt < 100) continue;
+          const double gx_mean = gx_sum / static_cast<double>(gx_cnt);
+          double gx_ss = 0.0;
+          double wx_ss = 0.0;
+          int64_t xdof = 0;
+          for (const auto& sp : samp_spans) {
+            double gs = 0.0;
+            int gc = 0;
+            for (int p = sp.first; p < sp.second; ++p) {
+              double xv = xcol[kv[static_cast<size_t>(p)].second];
+              if (std::isfinite(xv)) {
+                double dg = xv - gx_mean;
+                gx_ss += dg * dg;
+                gs += xv;
+                ++gc;
+              }
+            }
+            if (gc >= 2) {
+              const double gm = gs / static_cast<double>(gc);
+              for (int p = sp.first; p < sp.second; ++p) {
+                double xv = xcol[kv[static_cast<size_t>(p)].second];
+                if (std::isfinite(xv)) {
+                  double dw = xv - gm;
+                  wx_ss += dw * dw;
+                }
+              }
+              xdof += (gc - 1);
+            }
+          }
+          const double x_var = gx_ss / static_cast<double>(gx_cnt);
+          if (xdof >= 100 && x_var > 1e-12) {
+            const double wx_ratio = (wx_ss / static_cast<double>(xdof)) / x_var;
+            if (grid_spec.cols[c].n_bins >= 32 && wx_ratio <= 0.001) ++n_static_cont;
+            if (wx_ratio >= 0.70) ++n_varying_cont;
+          }
+        }
+        crit_b = (n_static_cont >= 2 && n_varying_cont >= 1);
+      }
+
+      if (!crit_a && !crit_b) continue;
+      res.matched_cols.push_back(j);
+
+      const bool is_better = (best_col < 0) ||
+                             (crit_a && !best_is_crit_a) ||
+                             (crit_a == best_is_crit_a && dup_frac > best_dup_frac + 1e-12) ||
+                             (crit_a == best_is_crit_a && std::abs(dup_frac - best_dup_frac) <= 1e-12 && K_dup > best_k_dup);
+      if (is_better) {
+        best_col = j;
+        best_is_crit_a = crit_a;
+        best_dup_frac = dup_frac;
+        best_k_dup = K_dup;
+        best_n_dup_rows = n_dup_rows;
+        best_mean_cnt = mean_cnt;
+        best_groups.clear();
+        best_groups.reserve(static_cast<size_t>(K_u) + miss_rows.size());
+        for (int r0 = 0; r0 < n_valid; ) {
+          const int64_t key = kv[static_cast<size_t>(r0)].first;
+          int r1 = r0 + 1;
+          while (r1 < n_valid && kv[static_cast<size_t>(r1)].first == key) ++r1;
+          std::vector<int> grp;
+          grp.reserve(static_cast<size_t>(r1 - r0));
+          for (int p = r0; p < r1; ++p) grp.push_back(kv[static_cast<size_t>(p)].second);
+          std::sort(grp.begin(), grp.end());
+          best_groups.push_back(std::move(grp));
+          r0 = r1;
+        }
+        for (int mr : miss_rows) {
+          best_groups.push_back(std::vector<int>{mr});
+        }
+      }
+    }
+
+    if (res.matched_cols.empty()) return res;
+
+    const int n_grp = static_cast<int>(best_groups.size());
+    struct CompInfo {
+      int gid = 0;
+      int bucket = 0;
+      int size = 0;
+      int min_row = 0;
+      double reg_mean = 0.0;
+    };
+    std::vector<CompInfo> comps(static_cast<size_t>(n_grp));
+    for (int g = 0; g < n_grp; ++g) {
+      const auto& grp = best_groups[static_cast<size_t>(g)];
+      comps[static_cast<size_t>(g)].gid = g;
+      comps[static_cast<size_t>(g)].size = static_cast<int>(grp.size());
+      comps[static_cast<size_t>(g)].min_row = grp[0];
+      if (cfg.task == TaskType::Regression) {
+        double s = 0.0;
+        for (int r : grp) s += y_tr[r];
+        comps[static_cast<size_t>(g)].reg_mean = s / static_cast<double>(grp.size());
+      } else if (cfg.task == TaskType::Binary) {
+        int pos = 0;
+        for (int r : grp) {
+          if (y_tr[r] > 0.5) ++pos;
+        }
+        comps[static_cast<size_t>(g)].bucket = (pos == 0) ? 0 : ((pos == static_cast<int>(grp.size())) ? 2 : 1);
+      } else {
+        const int nc = std::max(2, out_dim);
+        std::vector<int> cnt(nc, 0);
+        for (int r : grp) cnt[static_cast<size_t>(std::clamp(static_cast<int>(std::llround(y_tr[r])), 0, nc - 1))]++;
+        comps[static_cast<size_t>(g)].bucket = static_cast<int>(std::max_element(cnt.begin(), cnt.end()) - cnt.begin());
+      }
+    }
+    if (cfg.task == TaskType::Regression) {
+      std::vector<int> rord(static_cast<size_t>(n_grp));
+      std::iota(rord.begin(), rord.end(), 0);
+      std::sort(rord.begin(), rord.end(), [&](int a, int b) noexcept {
+        if (comps[static_cast<size_t>(a)].reg_mean != comps[static_cast<size_t>(b)].reg_mean) {
+          return comps[static_cast<size_t>(a)].reg_mean < comps[static_cast<size_t>(b)].reg_mean;
+        }
+        return comps[static_cast<size_t>(a)].min_row < comps[static_cast<size_t>(b)].min_row;
+      });
+      const int n_bkt = std::min(10, std::max(2, n_grp / K_cv));
+      for (int pos = 0; pos < n_grp; ++pos) {
+        comps[static_cast<size_t>(rord[static_cast<size_t>(pos)])].bucket =
+            std::min(n_bkt - 1, static_cast<int>((static_cast<int64_t>(pos) * n_bkt) / n_grp));
+      }
+    }
+
+    std::sort(comps.begin(), comps.end(), [&](const CompInfo& a, const CompInfo& b) noexcept {
+      if (a.bucket != b.bucket) return a.bucket < b.bucket;
+      if (a.size != b.size) return a.size > b.size;
+      uint64_t ha = math::splitmix64(seed ^ static_cast<uint64_t>(a.min_row + 1));
+      uint64_t hb = math::splitmix64(seed ^ static_cast<uint64_t>(b.min_row + 1));
+      return (ha != hb) ? (ha < hb) : (a.min_row < b.min_row);
+    });
+
+    int max_bkt = 0;
+    for (const auto& c : comps) max_bkt = std::max(max_bkt, c.bucket);
+    std::vector<int> fold_tot(static_cast<size_t>(K_cv), 0);
+    std::vector<std::vector<int>> fold_bkt(static_cast<size_t>(K_cv), std::vector<int>(static_cast<size_t>(max_bkt + 1), 0));
+    res.fold_of.assign(static_cast<size_t>(N), 0);
+    for (const auto& c : comps) {
+      int best_f = 0;
+      for (int f = 1; f < K_cv; ++f) {
+        if (fold_bkt[static_cast<size_t>(f)][static_cast<size_t>(c.bucket)] <
+                fold_bkt[static_cast<size_t>(best_f)][static_cast<size_t>(c.bucket)] ||
+            (fold_bkt[static_cast<size_t>(f)][static_cast<size_t>(c.bucket)] ==
+                 fold_bkt[static_cast<size_t>(best_f)][static_cast<size_t>(c.bucket)] &&
+             fold_tot[static_cast<size_t>(f)] < fold_tot[static_cast<size_t>(best_f)])) {
+          best_f = f;
+        }
+      }
+      fold_tot[static_cast<size_t>(best_f)] += c.size;
+      fold_bkt[static_cast<size_t>(best_f)][static_cast<size_t>(c.bucket)] += c.size;
+      for (int r : best_groups[static_cast<size_t>(c.gid)]) {
+        res.fold_of[static_cast<size_t>(r)] = best_f;
+      }
+    }
+
+    if (cfg.task == TaskType::Multiclass && out_dim > 1) {
+      std::vector<int> tot_c(static_cast<size_t>(out_dim), 0);
+      std::vector<std::vector<int>> fc(static_cast<size_t>(K_cv), std::vector<int>(static_cast<size_t>(out_dim), 0));
+      for (int i = 0; i < N; ++i) {
+        int cl = std::clamp(static_cast<int>(std::llround(y_tr[i])), 0, out_dim - 1);
+        tot_c[static_cast<size_t>(cl)]++;
+        fc[static_cast<size_t>(res.fold_of[static_cast<size_t>(i)])][static_cast<size_t>(cl)]++;
+      }
+      bool ok_mc = true;
+      for (int f = 0; f < K_cv && ok_mc; ++f) {
+        for (int cl = 0; cl < out_dim; ++cl) {
+          if (tot_c[static_cast<size_t>(cl)] >= 2 &&
+              (tot_c[static_cast<size_t>(cl)] - fc[static_cast<size_t>(f)][static_cast<size_t>(cl)]) <= 0) {
+            ok_mc = false;
+            break;
+          }
+        }
+      }
+      if (!ok_mc) {
+        res.fold_of = math::make_stratified_folds(y_tr, cfg.task, N, K_cv, seed);
+      }
+    }
+
+    res.active = true;
+    res.primary_col = best_col;
+    res.n_groups = n_grp;
+    res.clustered_rows = best_n_dup_rows;
+    res.mean_rows_per_group = best_mean_cnt;
+    return res;
+  }
+
   std::vector<int> detect_and_make_cluster_folds(const EncodedGrid& grid,
                                                  const double* y_tr,
                                                  int N,
@@ -2558,69 +2953,6 @@ private:
       }
     }
 
-    if (N > 65536) {
-      // Scalable anchor-sample entity-cluster detection (> 65k rows)
-      const int n_anc = 32768;
-      Eigen::MatrixXf Z_anc(n_anc, D_chk);
-      std::vector<double> y_anc(n_anc, 0.0);
-      for (int k = 0; k < n_anc; ++k) {
-        int r = static_cast<int>((static_cast<int64_t>(k) * N) / n_anc);
-        Z_anc.row(k) = Z.row(r);
-        y_anc[k] = y_tr[r];
-      }
-      auto c_res = manifold::detect_entity_cluster_folds_scalable(
-          Z_anc, y_anc.data(), cfg.task, out_dim, K_cv, seed, nullptr);
-      if (!c_res.clustered || static_cast<int>(c_res.fold_of.size()) != n_anc) {
-        return math::make_stratified_folds(y_tr, cfg.task, N, K_cv, seed);
-      }
-      // Assign full N rows to nearest anchor's fold via compact random projection buckets
-      std::vector<int> full_fold(N, 0);
-      Eigen::VectorXf anc_sq = Z_anc.rowwise().squaredNorm();
-      constexpr int n_probe = 512;
-      Eigen::MatrixXf Z_probe(n_probe, D_chk);
-      std::vector<int> probe_fold(n_probe, 0);
-      for (int p = 0; p < n_probe; ++p) {
-        int a = static_cast<int>((static_cast<int64_t>(p) * n_anc) / n_probe);
-        Z_probe.row(p) = Z_anc.row(a);
-        probe_fold[p] = c_res.fold_of[a];
-      }
-      Eigen::VectorXf pr_sq = Z_probe.rowwise().squaredNorm();
-      Eigen::MatrixXf dot_p = Z * Z_probe.transpose();
-      for (int i = 0; i < N; ++i) {
-        float zi2 = Z.row(i).squaredNorm();
-        int best_p = 0;
-        float best_d2 = std::numeric_limits<float>::infinity();
-        for (int p = 0; p < n_probe; ++p) {
-          float d2 = zi2 + pr_sq(p) - 2.0f * dot_p(i, p);
-          if (d2 < best_d2) { best_d2 = d2; best_p = p; }
-        }
-        full_fold[i] = std::clamp(probe_fold[best_p], 0, K_cv - 1);
-      }
-      // Guard Multiclass: ensure every fold's training complement holds every class
-      if (cfg.task == TaskType::Multiclass && out_dim > 1) {
-        std::vector<int> tot_c(out_dim, 0);
-        std::vector<std::vector<int>> fc(K_cv, std::vector<int>(out_dim, 0));
-        for (int i = 0; i < N; ++i) {
-          int cl = std::clamp(static_cast<int>(std::llround(y_tr[i])), 0, out_dim - 1);
-          tot_c[cl]++;
-          fc[full_fold[i]][cl]++;
-        }
-        bool ok_mc = true;
-        for (int f = 0; f < K_cv && ok_mc; ++f) {
-          for (int cl = 0; cl < out_dim; ++cl) {
-            if (tot_c[cl] >= 2 && (tot_c[cl] - fc[f][cl]) <= 0) { ok_mc = false; break; }
-          }
-        }
-        if (!ok_mc) {
-          return math::make_stratified_folds(y_tr, cfg.task, N, K_cv, seed);
-        }
-      }
-      out_clustered = true;
-      if (out_clustered_rows) *out_clustered_rows = static_cast<int>((static_cast<int64_t>(c_res.clustered_rows) * N) / n_anc);
-      if (out_n_groups) *out_n_groups = c_res.n_groups;
-      return full_fold;
-    }
-
     Eigen::MatrixXf Z_val;
     const Eigen::MatrixXf* Z_val_ptr = nullptr;
     if (val_grid_ptr && val_grid_ptr->n_rows >= 16 && val_grid_ptr->n_cols == D) {
@@ -2642,6 +2974,30 @@ private:
 
     auto c_res = manifold::detect_entity_cluster_folds_scalable(
         Z, y_tr, cfg.task, out_dim, K_cv, seed, Z_val_ptr);
+    if (c_res.clustered && cfg.task == TaskType::Multiclass && out_dim > 1 &&
+        static_cast<int>(c_res.fold_of.size()) == N) {
+      std::vector<int> tot_c(static_cast<size_t>(out_dim), 0);
+      std::vector<std::vector<int>> fc(static_cast<size_t>(K_cv), std::vector<int>(static_cast<size_t>(out_dim), 0));
+      for (int i = 0; i < N; ++i) {
+        int cl = std::clamp(static_cast<int>(std::llround(y_tr[i])), 0, out_dim - 1);
+        tot_c[static_cast<size_t>(cl)]++;
+        fc[static_cast<size_t>(c_res.fold_of[static_cast<size_t>(i)])][static_cast<size_t>(cl)]++;
+      }
+      bool ok_mc = true;
+      for (int f = 0; f < K_cv && ok_mc; ++f) {
+        for (int cl = 0; cl < out_dim; ++cl) {
+          if (tot_c[static_cast<size_t>(cl)] >= 2 &&
+              (tot_c[static_cast<size_t>(cl)] - fc[static_cast<size_t>(f)][static_cast<size_t>(cl)]) <= 0) {
+            ok_mc = false;
+            break;
+          }
+        }
+      }
+      if (!ok_mc) {
+        out_clustered = false;
+        return math::make_stratified_folds(y_tr, cfg.task, N, K_cv, seed);
+      }
+    }
     out_clustered = c_res.clustered;
     if (out_clustered_rows) *out_clustered_rows = c_res.clustered_rows;
     if (out_n_groups) *out_n_groups = c_res.n_groups;
@@ -3416,20 +3772,41 @@ private:
     cal_beta_a = 1.0;
     cal_beta_b = 1.0;
     cal_bias.assign(out_dim, 0.0);
+    const bool is_ext_val = temp_scale_only;
     if (!cfg.use_ts_refinement || cfg.task == TaskType::Regression || n_train < 40 || cfg.cal_mode == 0) return;
     if (cfg.cal_mode == 1) temp_scale_only = true;
     else if (cfg.cal_mode == 2) temp_scale_only = false;
+    else if (cfg.eval_metric_code == 1) temp_scale_only = true; // ROC-AUC: strictly monotone temperature scaling prevents multi-bag 0/1 saturation without distorting rank
 
     if (temp_scale_only) {
-      constexpr int kFolds = 5;
-      std::vector<int> folds = math::make_stratified_folds(y_train, cfg.task, n_train, kFolds,
-                                                           static_cast<uint64_t>(cfg.seed + 919));
-      std::vector<std::vector<int>> tr_r(kFolds), va_r(kFolds);
+      int kFolds = 5;
+      std::vector<int> folds;
+      if (!is_ext_val && ext_fold_of && static_cast<int>(ext_fold_of->size()) == n_train && ext_k_cv >= 2) {
+        std::vector<int> cnt_f(static_cast<size_t>(ext_k_cv), 0);
+        bool ok_f = true;
+        for (int i = 0; i < n_train; ++i) {
+          int fi = (*ext_fold_of)[static_cast<size_t>(i)];
+          if (fi < 0 || fi >= ext_k_cv) { ok_f = false; break; }
+          cnt_f[static_cast<size_t>(fi)]++;
+        }
+        for (int f = 0; f < ext_k_cv && ok_f; ++f) {
+          if (cnt_f[static_cast<size_t>(f)] < 1) ok_f = false;
+        }
+        if (ok_f) {
+          kFolds = ext_k_cv;
+          folds = *ext_fold_of;
+        }
+      }
+      if (folds.empty()) {
+        folds = math::make_stratified_folds(y_train, cfg.task, n_train, kFolds,
+                                            static_cast<uint64_t>(cfg.seed + 919));
+      }
+      std::vector<std::vector<int>> tr_r(static_cast<size_t>(kFolds)), va_r(static_cast<size_t>(kFolds));
       for (int i = 0; i < n_train; ++i) {
-        int rf = folds[i];
-        va_r[rf].push_back(i);
+        int rf = folds[static_cast<size_t>(i)];
+        va_r[static_cast<size_t>(rf)].push_back(i);
         for (int f = 0; f < kFolds; ++f) {
-          if (f != rf) tr_r[f].push_back(i);
+          if (f != rf) tr_r[static_cast<size_t>(f)].push_back(i);
         }
       }
       Eigen::MatrixXd cv_eta(n_train, out_dim);
@@ -3437,9 +3814,9 @@ private:
       for (int f = 0; f < kFolds; ++f) {
         double bf = 1.0;
         math::fit_affine_calibration_on_rows(cfg.task, n_train, out_dim, final_oob_eta.data(), y_train,
-                                             tr_r[f], false, bf, dummy_bias, sample_weight);
+                                             tr_r[static_cast<size_t>(f)], false, bf, dummy_bias, sample_weight);
         bf = std::clamp(bf, 0.25, 4.0);
-        for (int r : va_r[f]) {
+        for (int r : va_r[static_cast<size_t>(f)]) {
           for (int c = 0; c < out_dim; ++c) cv_eta(r, c) = bf * final_oob_eta(r, c);
         }
       }
@@ -3459,8 +3836,10 @@ private:
       }
       if (cfg.verbose >= 1) {
         math::log_line(cfg.log_fn,
-                       "    [TabWeave C++ %s] Calibration (TempScale [ExtVal]) | T=%.3f (scale=%.3f) | CV ExtVal %s: %.6f -> %.6f\n",
-                       tname, 1.0 / temp_scale, temp_scale,
+                       "    [TabWeave C++ %s] Calibration (%s) | T=%.3f (scale=%.3f) | CV %s %s: %.6f -> %.6f\n",
+                       tname, is_ext_val ? "TempScale [ExtVal]" : "TempScale",
+                       1.0 / temp_scale, temp_scale,
+                       is_ext_val ? "ExtVal" : "OOB",
                        math::loss_metric_name(cfg.task, false), raw_l, cal_l);
       }
       return;

@@ -2099,10 +2099,172 @@ inline ClusterFoldDetectionResult detect_entity_cluster_folds_scalable(
     return res;
   }
 
-  // Build deterministic sparse k-NN graph (O(N log N) instead of O(N^2))
+  // Build deterministic sparse k-NN graph (NN-Descent for N<=65536, 3-table LSH for N>65536)
   const int k_nn = std::min(16, N - 1);
-  DeterministicNNDescent nn;
-  nn.build(sp, k_nn, seed ^ 0xA5A5A5A5ULL, 8, 0.003, 12, false);
+  std::vector<int32_t> knn_ids;
+  std::vector<float> knn_d2;
+  if (N <= 65536) {
+    DeterministicNNDescent nn;
+    nn.build(sp, k_nn, seed ^ 0xA5A5A5A5ULL, 8, 0.003, 12, false);
+    knn_ids = std::move(nn.knn_ids);
+    knn_d2 = std::move(nn.knn_d2);
+  } else {
+    constexpr int kTables = 3;
+    const int n_bits = std::clamp(static_cast<int>(std::ceil(std::log2(static_cast<double>(N) / 512.0))), 6, 12);
+    const int n_buckets = 1 << n_bits;
+    const int total_bits = kTables * n_bits;
+
+    Eigen::MatrixXf R_lsh(D, total_bits);
+    uint64_t rng_st = seed ^ 0x5F3759DFULL;
+    auto next_u01 = [&]() noexcept -> double {
+      rng_st += 0x9E3779B97F4A7C15ULL;
+      return static_cast<double>((math::splitmix64(rng_st) >> 11) + 1ULL) * (1.0 / 9007199254740994.0);
+    };
+    for (int b = 0; b < total_bits; ++b) {
+      float norm2 = 0.0f;
+      for (int d = 0; d < D; ++d) {
+        double u1 = next_u01(), u2 = next_u01();
+        float g = static_cast<float>(std::sqrt(-2.0 * std::log(u1)) * std::cos(6.2831853071795864769 * u2));
+        R_lsh(d, b) = g;
+        norm2 += g * g;
+      }
+      float inv_n = (norm2 > 1e-12f) ? (1.0f / std::sqrt(norm2)) : 1.0f;
+      R_lsh.col(b) *= inv_n;
+    }
+
+    Eigen::RowVectorXf z_mean = Eigen::RowVectorXf::Zero(D);
+    for (int d = 0; d < D; ++d) {
+      double s = 0.0;
+      const float* col = Z_scaled.col(d).data();
+      for (int i = 0; i < N; ++i) s += static_cast<double>(col[i]);
+      z_mean(d) = static_cast<float>(s / static_cast<double>(N));
+    }
+    const Eigen::RowVectorXf mean_proj = z_mean * R_lsh;
+
+    Eigen::MatrixXf Proj(N, total_bits);
+    const int n_pblk = (N + 4095) / 4096;
+    math::run_for_static(n_pblk, n_pblk >= 2, [&](int blk) {
+      math::ensure_blas_threading_for_call(true);
+      const int r0 = blk * 4096;
+      const int rn = std::min(4096, N - r0);
+      Proj.middleRows(r0, rn).noalias() = Z_scaled.middleRows(r0, rn) * R_lsh;
+      Proj.middleRows(r0, rn).rowwise() -= mean_proj;
+    });
+
+    std::vector<float> row_sq(static_cast<size_t>(N), 0.0f);
+    math::run_for_static(N, N >= 16384, [&](int i) {
+      row_sq[static_cast<size_t>(i)] = Z_scaled.row(i).squaredNorm();
+    });
+
+    knn_ids.assign(static_cast<size_t>(N) * static_cast<size_t>(k_nn), -1);
+    knn_d2.assign(static_cast<size_t>(N) * static_cast<size_t>(k_nn), std::numeric_limits<float>::infinity());
+
+    auto insert_cand = [&](int32_t row_i, int32_t cand_j, float d2) noexcept {
+      if (cand_j == row_i || !std::isfinite(d2)) return;
+      const size_t base = static_cast<size_t>(row_i) * static_cast<size_t>(k_nn);
+      const int last = k_nn - 1;
+      const float worst_d2 = knn_d2[base + last];
+      const int32_t worst_id = knn_ids[base + last];
+      if (d2 > worst_d2 || (d2 == worst_d2 && worst_id >= 0 && cand_j >= worst_id)) return;
+      for (int t = 0; t < k_nn; ++t) {
+        if (knn_ids[base + t] == cand_j) {
+          if (d2 < knn_d2[base + t]) {
+            knn_d2[base + t] = d2;
+            int p = t;
+            while (p > 0 && (knn_d2[base + p] < knn_d2[base + p - 1] ||
+                             (knn_d2[base + p] == knn_d2[base + p - 1] &&
+                              knn_ids[base + p] < knn_ids[base + p - 1]))) {
+              std::swap(knn_d2[base + p], knn_d2[base + p - 1]);
+              std::swap(knn_ids[base + p], knn_ids[base + p - 1]);
+              --p;
+            }
+          }
+          return;
+        }
+      }
+      int pos = last;
+      while (pos > 0 && (d2 < knn_d2[base + pos - 1] ||
+                         (d2 == knn_d2[base + pos - 1] &&
+                          (knn_ids[base + pos - 1] < 0 || cand_j < knn_ids[base + pos - 1])))) {
+        knn_d2[base + pos] = knn_d2[base + pos - 1];
+        knn_ids[base + pos] = knn_ids[base + pos - 1];
+        --pos;
+      }
+      knn_d2[base + pos] = d2;
+      knn_ids[base + pos] = cand_j;
+    };
+
+    const float exact_thr = 0.05f * med_pair;
+    std::vector<uint32_t> row_hash(static_cast<size_t>(N));
+    std::vector<int32_t> bucket_counts(static_cast<size_t>(n_buckets));
+    std::vector<int32_t> bucket_offs(static_cast<size_t>(n_buckets + 1));
+    std::vector<int32_t> bucket_cursor(static_cast<size_t>(n_buckets));
+    std::vector<int32_t> bucket_items(static_cast<size_t>(N));
+
+    for (int tb = 0; tb < kTables; ++tb) {
+      const int b0 = tb * n_bits;
+      std::fill(bucket_counts.begin(), bucket_counts.end(), 0);
+      for (int i = 0; i < N; ++i) {
+        uint32_t h = 0u;
+        for (int bit = 0; bit < n_bits; ++bit) {
+          if (Proj(i, b0 + bit) >= 0.0f) h |= (1u << bit);
+        }
+        row_hash[static_cast<size_t>(i)] = h;
+        bucket_counts[h]++;
+      }
+      bucket_offs[0] = 0;
+      for (int b = 0; b < n_buckets; ++b) {
+        bucket_offs[static_cast<size_t>(b + 1)] = bucket_offs[static_cast<size_t>(b)] + bucket_counts[static_cast<size_t>(b)];
+        bucket_cursor[static_cast<size_t>(b)] = bucket_offs[static_cast<size_t>(b)];
+      }
+      for (int i = 0; i < N; ++i) {
+        uint32_t h = row_hash[static_cast<size_t>(i)];
+        bucket_items[static_cast<size_t>(bucket_cursor[h]++)] = i;
+      }
+
+      const int b1 = b0 + 1;
+      math::run_blocks_dyn4(n_buckets, n_buckets >= 4, [&](int b) {
+        math::ensure_blas_threading_for_call(true);
+        int32_t* b_rows = bucket_items.data() + bucket_offs[static_cast<size_t>(b)];
+        const int sz = bucket_offs[static_cast<size_t>(b + 1)] - bucket_offs[static_cast<size_t>(b)];
+        if (sz < 2) return;
+        if (sz > 768) {
+          std::sort(b_rows, b_rows + sz, [&](int32_t a, int32_t c) noexcept {
+            float ka = Proj(a, b0) + 0.6180339f * Proj(a, b1);
+            float kc = Proj(c, b0) + 0.6180339f * Proj(c, b1);
+            return (ka != kc) ? (ka < kc) : (a < c);
+          });
+        }
+        Eigen::MatrixXf Z_blk;
+        Eigen::MatrixXf G;
+        std::vector<float> blk_sq;
+        for (int w0 = 0; w0 < sz; w0 += 512) {
+          const int wn = std::min(768, sz - w0);
+          if (w0 > 0 && wn <= 256) break;
+          Z_blk.resize(wn, D);
+          blk_sq.resize(static_cast<size_t>(wn));
+          for (int a = 0; a < wn; ++a) {
+            const int32_t r = b_rows[w0 + a];
+            Z_blk.row(a) = Z_scaled.row(r);
+            blk_sq[static_cast<size_t>(a)] = row_sq[static_cast<size_t>(r)];
+          }
+          G.resize(wn, wn);
+          G.noalias() = Z_blk * Z_blk.transpose();
+          for (int a = 0; a < wn; ++a) {
+            const int32_t ra = b_rows[w0 + a];
+            const float sq_a = blk_sq[static_cast<size_t>(a)];
+            for (int c = 0; c < wn; ++c) {
+              if (a == c) continue;
+              const int32_t rc = b_rows[w0 + c];
+              float d2 = std::max(0.0f, sq_a + blk_sq[static_cast<size_t>(c)] - 2.0f * G(a, c));
+              if (d2 < exact_thr) d2 = sp.dist_sq(ra, rc);
+              insert_cand(ra, rc, d2);
+            }
+          }
+        }
+      });
+    }
+  }
 
   double y_sd = 1.0;
   double base_agree = 0.28;
@@ -2146,9 +2308,9 @@ inline ClusterFoldDetectionResult detect_entity_cluster_folds_scalable(
   int n_close = 0, n_close_agree = 0, n_gap = 0;
   for (int i = 0; i < N; ++i) {
     const size_t base = static_cast<size_t>(i) * static_cast<size_t>(k_nn);
-    int32_t j = nn.knn_ids[base];
-    float d2 = nn.knn_d2[base];
-    float d2_far = nn.knn_d2[base + static_cast<size_t>(k_nn - 1)];
+    int32_t j = knn_ids[base];
+    float d2 = knn_d2[base];
+    float d2_far = knn_d2[base + static_cast<size_t>(k_nn - 1)];
     if (j >= 0 && d2 < thr_close) {
       ++n_close;
       if (same_y(i, j)) ++n_close_agree;
@@ -2212,8 +2374,8 @@ inline ClusterFoldDetectionResult detect_entity_cluster_folds_scalable(
   for (int i = 0; i < N; ++i) {
     const size_t base = static_cast<size_t>(i) * static_cast<size_t>(k_nn);
     for (int t = 0; t < k_nn; ++t) {
-      int32_t j = nn.knn_ids[base + static_cast<size_t>(t)];
-      float d2 = nn.knn_d2[base + static_cast<size_t>(t)];
+      int32_t j = knn_ids[base + static_cast<size_t>(t)];
+      float d2 = knn_d2[base + static_cast<size_t>(t)];
       if (j < 0 || d2 >= thr_close) break; // sorted ascending!
       if (i < j && same_y(i, j)) edges.push_back(PairEdge{d2, i, j});
       else if (j < i && same_y(i, j)) edges.push_back(PairEdge{d2, j, i});
@@ -2226,7 +2388,7 @@ inline ClusterFoldDetectionResult detect_entity_cluster_folds_scalable(
   });
 
   // Diameter-checked (rep-checked for large groups) Kruskal grouping
-  const int max_gsz = std::clamp(N / (10 * K_cv), 4, 32);
+  const int max_gsz = std::clamp(N / (10 * K_cv), 4, (N > 65536) ? 64 : 32);
   std::vector<int32_t> uf(N);
   std::iota(uf.begin(), uf.end(), 0);
   std::vector<std::vector<int32_t>> members(N);

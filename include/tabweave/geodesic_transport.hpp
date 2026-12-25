@@ -1688,7 +1688,7 @@ public:
           }
         }
       }
-    } else if (cfg.k_folds <= 0 && n_train > 2500 && n_train <= 65536 && (!fast_mode || n_train <= 12000)) {
+    } else if (cfg.k_folds <= 0 && n_train > 2500 && (!fast_mode || n_train <= 12000)) {
       std::vector<int> cont_chk_cols;
       for (int j = 0; j < d_cols && static_cast<int>(cont_chk_cols.size()) < 32; ++j) {
         const ColumnSummary& cs = grid_spec.cols[j];

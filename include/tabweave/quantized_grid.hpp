@@ -439,6 +439,43 @@ public:
     fit(X_col_major, N, D, max_b, max_sample);
   }
 
+  void neutralize_columns(const std::vector<int>& drop_cols) {
+    if (drop_cols.empty() || cols.empty()) return;
+    bool any = false;
+    for (int j : drop_cols) {
+      if (j < 0 || j >= n_cols || j >= static_cast<int>(cols.size())) continue;
+      ColumnSummary& cs = cols[j];
+      cs.is_constant = true;
+      cs.has_missing = false;
+      cs.missing_frac = 0.0;
+      cs.inv_scale = 0.0;
+      cs.use_skew_warp = false;
+      cs.n_bins = 1;
+      cs.n_unique = 1;
+      cs.is_discrete = false;
+      cs.is_categorical = false;
+      cs.is_hi_card_int = false;
+      cs.hi_card_idx = -1;
+      cs.hi_card_keys.clear();
+      cs.edges = {-1.0, 1.0};
+      any = true;
+    }
+    if (!any) return;
+    missing_cols.clear();
+    hi_card_cols.clear();
+    for (int j = 0; j < n_cols; ++j) {
+      if (cols[j].has_missing) {
+        missing_cols.push_back(j);
+      }
+      if (cols[j].is_hi_card_int) {
+        cols[j].hi_card_idx = static_cast<int>(hi_card_cols.size());
+        hi_card_cols.push_back(j);
+      } else {
+        cols[j].hi_card_idx = -1;
+      }
+    }
+  }
+
   EncodedGrid encode(const double* X_col_major, int N, int D, bool bins_only = false) const {
     return encode_chunk(X_col_major, N, 0, N, D, bins_only);
   }
@@ -491,6 +528,15 @@ public:
         if (dst_frac) std::fill(dst_frac, dst_frac + chunk_rows, 0.0f);
         if (dst_z) std::fill(dst_z, dst_z + chunk_rows, 0.0f);
         if (dst_miss) std::fill(dst_miss, dst_miss + chunk_rows, 1.0f);
+        if (dst_hi) std::fill(dst_hi, dst_hi + chunk_rows, static_cast<int16_t>(-1));
+        continue;
+      }
+
+      if (cs.is_constant && !cs.has_missing) {
+        std::fill(dst_bin, dst_bin + chunk_rows, static_cast<uint8_t>(0));
+        if (dst_frac) std::fill(dst_frac, dst_frac + chunk_rows, 0.5f);
+        if (dst_z) std::fill(dst_z, dst_z + chunk_rows, 0.0f);
+        if (dst_miss) std::fill(dst_miss, dst_miss + chunk_rows, 0.0f);
         if (dst_hi) std::fill(dst_hi, dst_hi + chunk_rows, static_cast<int16_t>(-1));
         continue;
       }

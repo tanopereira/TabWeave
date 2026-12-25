@@ -602,9 +602,9 @@ class TabWeaveTabArenaModel(_AGAbstractModel):
             metric_code = _resolve_metric_code(getattr(self, "stopping_metric", None))
         if metric_code > 0 and "eval_metric_code" in valid_param_names:
             raw_params["eval_metric_code"] = metric_code
-            if metric_code == 1:  # roc_auc / rank: avoid per-fold nonlinear BetaCal distortion under prob averaging
+            if metric_code == 1:  # roc_auc / rank: monotone scalar TempScale prevents multi-bag 0/1 prob saturation without nonlinear BetaCal rank distortion
                 if int(raw_params.get("cal_mode", -1)) < 0:
-                    raw_params["cal_mode"] = 0
+                    raw_params["cal_mode"] = 1
                 if float(raw_params.get("nn_label_smoothing", -1.0)) < 0.0:
                     raw_params["nn_label_smoothing"] = 0.0
             elif metric_code == 2:  # log_loss
