@@ -427,6 +427,13 @@ public:
     if (eid_res.active) {
       grid_spec.neutralize_columns(eid_res.matched_cols);
     }
+    EntityIdGroupResult coconst_res;
+    if (!eid_res.active) {
+      coconst_res = detect_coconstant_group_folds(
+          X_train_col_major, y_train, n_train, d_cols, k_cv_shared,
+          static_cast<uint64_t>(cfg.seed + 701),
+          has_ext_val ? X_val_col_major : nullptr, has_ext_val ? n_val : 0);
+    }
 
     EncodedGrid train_grid = grid_spec.encode(X_train_col_major, n_train, d_cols);
     EncodedGrid val_grid;
@@ -445,6 +452,11 @@ public:
       dup_clustered_rows = eid_res.clustered_rows;
       dup_n_groups = eid_res.n_groups;
       shared_fold_of = std::move(eid_res.fold_of);
+    } else if (coconst_res.active) {
+      dup_clustered = true;
+      dup_clustered_rows = coconst_res.clustered_rows;
+      dup_n_groups = coconst_res.n_groups;
+      shared_fold_of = std::move(coconst_res.fold_of);
     } else {
       shared_fold_of = detect_and_make_cluster_folds(
           train_grid, y_train, n_train, k_cv_shared, static_cast<uint64_t>(cfg.seed + 701),
@@ -499,6 +511,10 @@ public:
                      "    [TabWeave C++ %s] Entity-ID GroupCV active on col %d (%d groups, %.1f rows/grp, %zu ID col%s neutralized) -> using entity-disjoint %d-fold CV\n",
                      tname, eid_res.primary_col, eid_res.n_groups, eid_res.mean_rows_per_group,
                      eid_res.matched_cols.size(), (eid_res.matched_cols.size() == 1u) ? "" : "s", k_cv_shared);
+    } else if (coconst_res.active && cfg.verbose >= 1) {
+      math::log_line(cfg.log_fn,
+                     "    [TabWeave C++ %s] Co-constant GroupCV active (%zu static cols -> %d groups, %.1f rows/grp) -> using entity-disjoint %d-fold CV\n",
+                     tname, coconst_res.matched_cols.size(), coconst_res.n_groups, coconst_res.mean_rows_per_group, k_cv_shared);
     } else if (dup_clustered && cfg.verbose >= 1) {
       math::log_line(cfg.log_fn,
                      "    [TabWeave C++ %s] Detected near-duplicate entity clusters -> using grouped %d-fold CV (%d/%d rows in %d groups)\n",
@@ -2772,7 +2788,21 @@ private:
 
     if (res.matched_cols.empty()) return res;
 
-    const int n_grp = static_cast<int>(best_groups.size());
+    res.fold_of = build_stratified_group_folds(best_groups, y_tr, N, K_cv, seed);
+    res.active = true;
+    res.primary_col = best_col;
+    res.n_groups = static_cast<int>(best_groups.size());
+    res.clustered_rows = best_n_dup_rows;
+    res.mean_rows_per_group = best_mean_cnt;
+    return res;
+  }
+
+  std::vector<int> build_stratified_group_folds(const std::vector<std::vector<int>>& groups,
+                                                const double* y_tr,
+                                                int N,
+                                                int K_cv,
+                                                uint64_t seed) const {
+    const int n_grp = static_cast<int>(groups.size());
     struct CompInfo {
       int gid = 0;
       int bucket = 0;
@@ -2782,7 +2812,7 @@ private:
     };
     std::vector<CompInfo> comps(static_cast<size_t>(n_grp));
     for (int g = 0; g < n_grp; ++g) {
-      const auto& grp = best_groups[static_cast<size_t>(g)];
+      const auto& grp = groups[static_cast<size_t>(g)];
       comps[static_cast<size_t>(g)].gid = g;
       comps[static_cast<size_t>(g)].size = static_cast<int>(grp.size());
       comps[static_cast<size_t>(g)].min_row = grp[0];
@@ -2831,7 +2861,7 @@ private:
     for (const auto& c : comps) max_bkt = std::max(max_bkt, c.bucket);
     std::vector<int> fold_tot(static_cast<size_t>(K_cv), 0);
     std::vector<std::vector<int>> fold_bkt(static_cast<size_t>(K_cv), std::vector<int>(static_cast<size_t>(max_bkt + 1), 0));
-    res.fold_of.assign(static_cast<size_t>(N), 0);
+    std::vector<int> fold_of(static_cast<size_t>(N), 0);
     for (const auto& c : comps) {
       int best_f = 0;
       for (int f = 1; f < K_cv; ++f) {
@@ -2845,8 +2875,8 @@ private:
       }
       fold_tot[static_cast<size_t>(best_f)] += c.size;
       fold_bkt[static_cast<size_t>(best_f)][static_cast<size_t>(c.bucket)] += c.size;
-      for (int r : best_groups[static_cast<size_t>(c.gid)]) {
-        res.fold_of[static_cast<size_t>(r)] = best_f;
+      for (int r : groups[static_cast<size_t>(c.gid)]) {
+        fold_of[static_cast<size_t>(r)] = best_f;
       }
     }
 
@@ -2856,7 +2886,7 @@ private:
       for (int i = 0; i < N; ++i) {
         int cl = std::clamp(static_cast<int>(std::llround(y_tr[i])), 0, out_dim - 1);
         tot_c[static_cast<size_t>(cl)]++;
-        fc[static_cast<size_t>(res.fold_of[static_cast<size_t>(i)])][static_cast<size_t>(cl)]++;
+        fc[static_cast<size_t>(fold_of[static_cast<size_t>(i)])][static_cast<size_t>(cl)]++;
       }
       bool ok_mc = true;
       for (int f = 0; f < K_cv && ok_mc; ++f) {
@@ -2869,15 +2899,380 @@ private:
         }
       }
       if (!ok_mc) {
-        res.fold_of = math::make_stratified_folds(y_tr, cfg.task, N, K_cv, seed);
+        return math::make_stratified_folds(y_tr, cfg.task, N, K_cv, seed);
+      }
+    }
+    return fold_of;
+  }
+
+  EntityIdGroupResult detect_coconstant_group_folds(const double* X_tr,
+                                                    const double* y_tr,
+                                                    int N,
+                                                    int D,
+                                                    int K_cv,
+                                                    uint64_t seed,
+                                                    const double* X_val = nullptr,
+                                                    int n_val = 0) const {
+    EntityIdGroupResult res;
+    if (N < 40 || D < 3 || K_cv < 2 || !X_tr || !y_tr ||
+        static_cast<int>(grid_spec.cols.size()) != D) {
+      return res;
+    }
+
+    constexpr uint32_t kNanBits = 0x7FC00000u;
+    const int min_ku = std::max(12, 2 * K_cv);
+    const int min_kdup = std::max(8, 2 * K_cv);
+    const int min_dof = (N < 400) ? std::max(20, N / 10) : 40;
+    auto float_to_bits = [](double v) noexcept -> uint32_t {
+      if (!std::isfinite(v)) return kNanBits;
+      float fv = static_cast<float>(v);
+      if (fv == 0.0f) fv = 0.0f;
+      uint32_t b = 0;
+      std::memcpy(&b, &fv, sizeof(uint32_t));
+      return b;
+    };
+    auto mix64 = [](uint64_t h, uint64_t b) noexcept -> uint64_t {
+      return h ^ (b * 0x9E3779B97F4A7C15ULL + 0xBF58476D1CE4E5B9ULL + (h << 6) + (h >> 2));
+    };
+
+    // Step A: Parallel per-column candidate scan
+    struct CandCol {
+      bool ok = false;
+      int col = -1;
+      int has_frac = 0;
+      int dup_bkt = 0;
+      int ku = 0;
+      double dup_frac = 0.0;
+      std::vector<uint32_t> bits;
+    };
+    std::vector<CandCol> raw_cands(static_cast<size_t>(D));
+    math::run_for_static(D, D >= 4 && N >= 1024, [&](int j) {
+      if (grid_spec.cols[j].is_categorical || grid_spec.cols[j].is_constant ||
+          grid_spec.cols[j].n_bins < 8) {
+        return;
+      }
+      const double* col = X_tr + static_cast<size_t>(j) * static_cast<size_t>(N);
+      std::vector<uint32_t> col_b(static_cast<size_t>(N), kNanBits);
+      std::vector<uint32_t> fin_b;
+      fin_b.reserve(static_cast<size_t>(N));
+      int n_fin = 0;
+      for (int i = 0; i < N; ++i) {
+        uint32_t b = float_to_bits(col[i]);
+        col_b[static_cast<size_t>(i)] = b;
+        if (b != kNanBits) {
+          fin_b.push_back(b);
+          ++n_fin;
+        }
+      }
+      if (n_fin < std::max(30, static_cast<int>(0.75 * N))) return;
+
+      const int n_probe = std::min(N, 16384);
+      int nf_p = 0, n_ni = 0;
+      for (int s = 0; s < n_probe; ++s) {
+        int idx = static_cast<int>((static_cast<int64_t>(s) * N) / n_probe);
+        double v = col[idx];
+        if (std::isfinite(v)) {
+          ++nf_p;
+          if (std::abs(v - std::round(v)) > 1e-5) ++n_ni;
+        }
+      }
+      const double frac_non_int = (nf_p > 0) ? (static_cast<double>(n_ni) / static_cast<double>(nf_p)) : 0.0;
+
+      std::sort(fin_b.begin(), fin_b.end());
+      int ku = 0, k_dup = 0, n_dup_rows = 0, max_cnt = 0;
+      for (int r0 = 0; r0 < n_fin; ) {
+        uint32_t key = fin_b[static_cast<size_t>(r0)];
+        int r1 = r0 + 1;
+        while (r1 < n_fin && fin_b[static_cast<size_t>(r1)] == key) ++r1;
+        int cnt = r1 - r0;
+        ++ku;
+        if (cnt > max_cnt) max_cnt = cnt;
+        if (cnt >= 2) {
+          ++k_dup;
+          n_dup_rows += cnt;
+        }
+        r0 = r1;
+      }
+      if (ku < min_ku || ku > static_cast<int>(0.75 * n_fin)) return;
+      if (ku <= 32 && frac_non_int < 0.20) return;
+      if (k_dup < min_kdup) return;
+      const double dup_frac = static_cast<double>(n_dup_rows) / static_cast<double>(N);
+      if (dup_frac < 0.45 || max_cnt > std::max(32, static_cast<int>(0.85 * N))) return;
+
+      CandCol& cc = raw_cands[static_cast<size_t>(j)];
+      cc.ok = true;
+      cc.col = j;
+      cc.has_frac = (frac_non_int >= 0.20) ? 1 : 0;
+      cc.dup_bkt = static_cast<int>(std::llround(dup_frac * 1000.0));
+      cc.ku = ku;
+      cc.dup_frac = dup_frac;
+      cc.bits = std::move(col_b);
+    });
+
+    // Step B: Deterministic candidate compaction & ordering
+    std::vector<CandCol> cands;
+    for (int j = 0; j < D; ++j) {
+      if (raw_cands[static_cast<size_t>(j)].ok) {
+        cands.push_back(std::move(raw_cands[static_cast<size_t>(j)]));
+      }
+    }
+    std::sort(cands.begin(), cands.end(), [](const CandCol& a, const CandCol& b) noexcept {
+      if (a.has_frac != b.has_frac) return a.has_frac > b.has_frac;
+      if (a.dup_bkt != b.dup_bkt) return a.dup_bkt > b.dup_bkt;
+      if (a.ku != b.ku) return a.ku > b.ku;
+      return a.col < b.col;
+    });
+    if (cands.size() > 48u) cands.resize(48u);
+    if (cands.size() < 3u) return res;
+
+    // Step C: Precompute global target stats
+    double y_var = 0.0;
+    double p_max = 0.0;
+    const int nc = std::max(2, out_dim);
+    if (cfg.task == TaskType::Regression || cfg.task == TaskType::Binary) {
+      double ys = 0.0;
+      for (int i = 0; i < N; ++i) ys += y_tr[i];
+      const double ym = ys / static_cast<double>(N);
+      double ss = 0.0;
+      for (int i = 0; i < N; ++i) {
+        double d = y_tr[i] - ym;
+        ss += d * d;
+      }
+      y_var = ss / static_cast<double>(N);
+      if (!std::isfinite(y_var) || y_var <= 1e-12) return res;
+    } else {
+      std::vector<int> g_cnt(static_cast<size_t>(nc), 0);
+      for (int i = 0; i < N; ++i) {
+        g_cnt[static_cast<size_t>(std::clamp(static_cast<int>(std::llround(y_tr[i])), 0, nc - 1))]++;
+      }
+      p_max = static_cast<double>(*std::max_element(g_cnt.begin(), g_cnt.end())) / static_cast<double>(N);
+    }
+
+    // Step D: Greedy co-constant clique refinement across up to 16 unvisited seeds
+    const int n_cands = static_cast<int>(cands.size());
+    const int max_seeds = std::min(16, n_cands);
+    std::vector<uint8_t> visited(static_cast<size_t>(n_cands), 0u);
+    std::vector<uint64_t> h(static_cast<size_t>(N));
+    std::vector<uint64_t> h_try(static_cast<size_t>(N));
+    std::vector<uint64_t> h_fin;
+    h_fin.reserve(static_cast<size_t>(N));
+    std::vector<uint8_t> any_fin(static_cast<size_t>(N));
+    std::vector<uint8_t> both_fin(static_cast<size_t>(N));
+    std::vector<std::pair<uint64_t, int>> h_rows;
+    std::vector<uint64_t> u_keys;
+    std::vector<int> loc_cnt(static_cast<size_t>(nc), 0);
+    std::vector<int> touched;
+    touched.reserve(16);
+
+    bool has_best = false;
+    size_t best_clique_sz = 0;
+    double best_dup = -1.0;
+    int best_k_dup = 0;
+    int best_n_dup_rows = 0;
+    double best_mean_cnt = 0.0;
+    std::vector<int> best_cols;
+    std::vector<std::vector<int>> best_groups;
+
+    for (int s_idx = 0; s_idx < max_seeds; ++s_idx) {
+      if (visited[static_cast<size_t>(s_idx)]) continue;
+      const auto& b0_vec = cands[static_cast<size_t>(s_idx)].bits;
+      for (int i = 0; i < N; ++i) {
+        uint32_t b0 = b0_vec[static_cast<size_t>(i)];
+        h[static_cast<size_t>(i)] = (b0 != kNanBits) ? (static_cast<uint64_t>(b0) + 1ULL) : 0x9E3779B97F4A7C15ULL;
+        any_fin[static_cast<size_t>(i)] = (b0 != kNanBits) ? 1u : 0u;
+      }
+      std::vector<int> clique_idx = {s_idx};
+      double cur_dup = cands[static_cast<size_t>(s_idx)].dup_frac;
+
+      for (int c_idx = 0; c_idx < n_cands; ++c_idx) {
+        if (c_idx == s_idx) continue;
+        bool in_clique = false;
+        for (int existing : clique_idx) {
+          if (existing == c_idx) { in_clique = true; break; }
+        }
+        if (in_clique) continue;
+
+        const auto& b1_vec = cands[static_cast<size_t>(c_idx)].bits;
+        h_fin.clear();
+        for (int i = 0; i < N; ++i) {
+          uint32_t b1 = b1_vec[static_cast<size_t>(i)];
+          uint64_t v1 = (b1 != kNanBits) ? (static_cast<uint64_t>(b1) + 1ULL) : 0xBF58476D1CE4E5B9ULL;
+          uint64_t ht = mix64(h[static_cast<size_t>(i)], v1);
+          uint8_t bf = any_fin[static_cast<size_t>(i)] | ((b1 != kNanBits) ? 1u : 0u);
+          h_try[static_cast<size_t>(i)] = ht;
+          both_fin[static_cast<size_t>(i)] = bf;
+          if (bf != 0u) h_fin.push_back(ht);
+        }
+        if (h_fin.empty()) continue;
+        std::sort(h_fin.begin(), h_fin.end());
+        const int nf_t = static_cast<int>(h_fin.size());
+        int ku_t = 0, n_dup_t = 0;
+        for (int r0 = 0; r0 < nf_t; ) {
+          uint64_t key = h_fin[static_cast<size_t>(r0)];
+          int r1 = r0 + 1;
+          while (r1 < nf_t && h_fin[static_cast<size_t>(r1)] == key) ++r1;
+          ++ku_t;
+          if (r1 - r0 >= 2) n_dup_t += (r1 - r0);
+          r0 = r1;
+        }
+        const double dup_t = static_cast<double>(n_dup_t) / static_cast<double>(N);
+        const double min_req_dup = std::max(0.45, 0.78 * std::min(cur_dup, cands[static_cast<size_t>(c_idx)].dup_frac));
+        if (ku_t <= static_cast<int>(0.75 * nf_t) && dup_t >= min_req_dup) {
+          h.swap(h_try);
+          any_fin.swap(both_fin);
+          cur_dup = dup_t;
+          clique_idx.push_back(c_idx);
+          if (clique_idx.size() >= 8u) break;
+        }
+      }
+
+      if (clique_idx.size() < 3u) continue;
+      for (int ci : clique_idx) visited[static_cast<size_t>(ci)] = 1u;
+
+      h_rows.resize(static_cast<size_t>(N));
+      for (int i = 0; i < N; ++i) h_rows[static_cast<size_t>(i)] = {h[static_cast<size_t>(i)], i};
+      std::sort(h_rows.begin(), h_rows.end());
+
+      u_keys.clear();
+      int K_u = 0, K_dup = 0, n_dup_rows = 0, max_cnt_h = 0;
+      double sum_p2 = 0.0;
+      for (int r0 = 0; r0 < N; ) {
+        uint64_t key = h_rows[static_cast<size_t>(r0)].first;
+        int r1 = r0 + 1;
+        while (r1 < N && h_rows[static_cast<size_t>(r1)].first == key) ++r1;
+        int cnt = r1 - r0;
+        u_keys.push_back(key);
+        ++K_u;
+        if (cnt > max_cnt_h) max_cnt_h = cnt;
+        if (cnt >= 2) {
+          ++K_dup;
+          n_dup_rows += cnt;
+        }
+        double p = static_cast<double>(cnt) / static_cast<double>(N);
+        sum_p2 += p * p;
+        r0 = r1;
+      }
+      const int dof_w = n_dup_rows - K_dup;
+      const double mean_cnt = static_cast<double>(N) / static_cast<double>(std::max(1, K_u));
+      const double neff_h = 1.0 / std::max(1e-12, sum_p2);
+      if (K_u < min_ku || K_dup < min_kdup || dof_w < min_dof || mean_cnt < 1.5 || mean_cnt > 500.0) continue;
+      if (max_cnt_h > std::max(32, static_cast<int>(0.35 * N)) || neff_h < std::max(6.0, 1.5 * K_cv)) continue;
+
+      // External validation overlap guard
+      if (X_val != nullptr && n_val >= 16) {
+        int n_vf = 0, n_v_seen = 0;
+        const int c_len = static_cast<int>(clique_idx.size());
+        for (int i = 0; i < n_val; ++i) {
+          bool any_v = false;
+          uint64_t hv = 0ULL;
+          for (int k = 0; k < c_len; ++k) {
+            int col_k = cands[static_cast<size_t>(clique_idx[static_cast<size_t>(k)])].col;
+            double v = X_val[static_cast<size_t>(col_k) * static_cast<size_t>(n_val) + static_cast<size_t>(i)];
+            uint32_t bv = float_to_bits(v);
+            if (bv != kNanBits) any_v = true;
+            if (k == 0) {
+              hv = (bv != kNanBits) ? (static_cast<uint64_t>(bv) + 1ULL) : 0x9E3779B97F4A7C15ULL;
+            } else {
+              uint64_t vv = (bv != kNanBits) ? (static_cast<uint64_t>(bv) + 1ULL) : 0xBF58476D1CE4E5B9ULL;
+              hv = mix64(hv, vv);
+            }
+          }
+          if (any_v) {
+            ++n_vf;
+            if (std::binary_search(u_keys.begin(), u_keys.end(), hv)) ++n_v_seen;
+          }
+        }
+        if (n_vf >= 16 && static_cast<double>(n_v_seen) / static_cast<double>(n_vf) >= 0.30) {
+          continue;
+        }
+      }
+
+      // Criterion A: Entity-level target invariance
+      bool crit_a = false;
+      if (cfg.task == TaskType::Regression || cfg.task == TaskType::Binary) {
+        double within_ss = 0.0;
+        for (int r0 = 0; r0 < N; ) {
+          uint64_t key = h_rows[static_cast<size_t>(r0)].first;
+          int r1 = r0 + 1;
+          while (r1 < N && h_rows[static_cast<size_t>(r1)].first == key) ++r1;
+          const int cnt = r1 - r0;
+          if (cnt >= 2) {
+            double gs = 0.0;
+            for (int p = r0; p < r1; ++p) gs += y_tr[h_rows[static_cast<size_t>(p)].second];
+            const double gm = gs / static_cast<double>(cnt);
+            for (int p = r0; p < r1; ++p) {
+              double d = y_tr[h_rows[static_cast<size_t>(p)].second] - gm;
+              within_ss += d * d;
+            }
+          }
+          r0 = r1;
+        }
+        const double wy_ratio = (within_ss / static_cast<double>(dof_w)) / y_var;
+        crit_a = (wy_ratio <= 0.02);
+      } else {
+        int64_t modal_hits = 0;
+        for (int r0 = 0; r0 < N; ) {
+          uint64_t key = h_rows[static_cast<size_t>(r0)].first;
+          int r1 = r0 + 1;
+          while (r1 < N && h_rows[static_cast<size_t>(r1)].first == key) ++r1;
+          if (r1 - r0 >= 2) {
+            touched.clear();
+            int best_mc = 0;
+            for (int p = r0; p < r1; ++p) {
+              int cl = std::clamp(static_cast<int>(std::llround(y_tr[h_rows[static_cast<size_t>(p)].second])), 0, nc - 1);
+              int c_now = ++loc_cnt[static_cast<size_t>(cl)];
+              if (c_now == 1) touched.push_back(cl);
+              if (c_now > best_mc) best_mc = c_now;
+            }
+            for (int cl : touched) loc_cnt[static_cast<size_t>(cl)] = 0;
+            modal_hits += best_mc;
+          }
+          r0 = r1;
+        }
+        const double purity = static_cast<double>(modal_hits) / static_cast<double>(n_dup_rows);
+        crit_a = (purity >= 0.985 && purity >= std::min(0.995, p_max + 0.15));
+      }
+      if (!crit_a) continue;
+
+      const bool is_better = !has_best ||
+                             (clique_idx.size() > best_clique_sz) ||
+                             (clique_idx.size() == best_clique_sz && cur_dup > best_dup + 1e-12) ||
+                             (clique_idx.size() == best_clique_sz && std::abs(cur_dup - best_dup) <= 1e-12 && K_dup > best_k_dup);
+      if (is_better) {
+        has_best = true;
+        best_clique_sz = clique_idx.size();
+        best_dup = cur_dup;
+        best_k_dup = K_dup;
+        best_n_dup_rows = n_dup_rows;
+        best_mean_cnt = mean_cnt;
+        best_cols.clear();
+        best_cols.reserve(clique_idx.size());
+        for (int ci : clique_idx) best_cols.push_back(cands[static_cast<size_t>(ci)].col);
+        best_groups.clear();
+        best_groups.reserve(static_cast<size_t>(K_u));
+        for (int r0 = 0; r0 < N; ) {
+          uint64_t key = h_rows[static_cast<size_t>(r0)].first;
+          int r1 = r0 + 1;
+          while (r1 < N && h_rows[static_cast<size_t>(r1)].first == key) ++r1;
+          std::vector<int> grp;
+          grp.reserve(static_cast<size_t>(r1 - r0));
+          for (int p = r0; p < r1; ++p) grp.push_back(h_rows[static_cast<size_t>(p)].second);
+          std::sort(grp.begin(), grp.end());
+          best_groups.push_back(std::move(grp));
+          r0 = r1;
+        }
       }
     }
 
+    if (best_groups.empty()) return res;
+
+    res.fold_of = build_stratified_group_folds(best_groups, y_tr, N, K_cv, seed);
     res.active = true;
-    res.primary_col = best_col;
-    res.n_groups = n_grp;
+    res.primary_col = best_cols[0];
+    res.n_groups = static_cast<int>(best_groups.size());
     res.clustered_rows = best_n_dup_rows;
     res.mean_rows_per_group = best_mean_cnt;
+    res.matched_cols = std::move(best_cols);
     return res;
   }
 
@@ -2906,10 +3301,10 @@ private:
       float mean = 0.0f;
       float inv_sd = 1.0f;
     };
-    std::vector<ColStat> sel_cols;
-    sel_cols.reserve(std::min(32, D));
+    std::vector<ColStat> all_cols;
+    all_cols.reserve(D);
     int bin_hist[256];
-    for (int j = 0; j < D && static_cast<int>(sel_cols.size()) < 32; ++j) {
+    for (int j = 0; j < D; ++j) {
       if (j >= static_cast<int>(grid_spec.cols.size())) break;
       if (grid_spec.cols[j].is_categorical || grid_spec.cols[j].is_constant || grid_spec.cols[j].n_bins < 8) continue;
       const uint8_t* bcol = grid.bin_col(j);
@@ -2933,7 +3328,16 @@ private:
       double var = (ss / static_cast<double>(cnt)) - mean * mean;
       if (!std::isfinite(var) || var <= 1e-10) continue;
       float inv_sd = static_cast<float>(1.0 / std::sqrt(var));
-      sel_cols.push_back(ColStat{j, static_cast<float>(mean), inv_sd});
+      all_cols.push_back(ColStat{j, static_cast<float>(mean), inv_sd});
+    }
+    std::vector<ColStat> sel_cols;
+    if (all_cols.size() <= 32u) {
+      sel_cols = std::move(all_cols);
+    } else {
+      sel_cols.reserve(32);
+      for (int k = 0; k < 32; ++k) {
+        sel_cols.push_back(all_cols[static_cast<size_t>((static_cast<int64_t>(k) * all_cols.size()) / 32)]);
+      }
     }
     const int D_chk = static_cast<int>(sel_cols.size());
     if (D_chk < 4) {

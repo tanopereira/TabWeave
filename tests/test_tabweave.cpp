@@ -5223,6 +5223,120 @@ void run_test26_wave4_frontier_upgrades() {
     check_cond(res4.clustered && purity >= 0.95 && exact_1v4,
                "Test26e-2 Large-N (70k) LSH ClusterCV detects shuffled entities with purity>=0.95 and bitwise 1T==4T");
   }
+
+  // 26e-3: Co-constant continuous GroupCV for dropped-ID group aggregations
+  {
+    std::mt19937 rng(26007);
+    std::normal_distribution<double> nd(0.0, 1.0);
+    const int n_ent_tr = 100, n_ent_te = 30, rows_per_ent = 12;
+    const int N_tr = n_ent_tr * rows_per_ent;
+    const int N_te = n_ent_te * rows_per_ent;
+    const int D = 8;
+
+    auto gen_agg_panel = [&](int n_ent, std::vector<double>& X, std::vector<double>& y) {
+      const int N = n_ent * rows_per_ent;
+      X.assign(static_cast<size_t>(N) * D, 0.0);
+      y.assign(static_cast<size_t>(N), 0.0);
+      std::vector<int> perm(static_cast<size_t>(N));
+      std::iota(perm.begin(), perm.end(), 0);
+      std::shuffle(perm.begin(), perm.end(), rng);
+      for (int e = 0; e < n_ent; ++e) {
+        double u0 = nd(rng), u1 = nd(rng), u2 = nd(rng), u3 = nd(rng);
+        double z_e = 1.7 * u0 - 1.4 * u1 + 0.8 * u0 * u1;
+        double y_e = (z_e + 0.25 * nd(rng) > 0.0) ? 1.0 : 0.0;
+        double obs0[rows_per_ent], obs1[rows_per_ent], obs2[rows_per_ent], obs3[rows_per_ent];
+        double sum0 = 0.0, sum1 = 0.0, mx0 = -1e30, mx1 = -1e30;
+        for (int t = 0; t < rows_per_ent; ++t) {
+          obs0[t] = u0 + 0.75 * nd(rng);
+          obs1[t] = u1 + 0.75 * nd(rng);
+          obs2[t] = u2 + 0.75 * nd(rng);
+          obs3[t] = u3 + 0.75 * nd(rng);
+          sum0 += obs0[t];
+          sum1 += obs1[t];
+          mx0 = std::max(mx0, obs0[t]);
+          mx1 = std::max(mx1, obs1[t]);
+        }
+        const double mean0 = sum0 / static_cast<double>(rows_per_ent);
+        const double mean1 = sum1 / static_cast<double>(rows_per_ent);
+        for (int t = 0; t < rows_per_ent; ++t) {
+          int r = perm[static_cast<size_t>(e * rows_per_ent + t)];
+          X[static_cast<size_t>(0) * N + r] = obs0[t];
+          X[static_cast<size_t>(1) * N + r] = obs1[t];
+          X[static_cast<size_t>(2) * N + r] = obs2[t];
+          X[static_cast<size_t>(3) * N + r] = obs3[t];
+          X[static_cast<size_t>(4) * N + r] = mean0;
+          X[static_cast<size_t>(5) * N + r] = mean1;
+          X[static_cast<size_t>(6) * N + r] = mx0;
+          X[static_cast<size_t>(7) * N + r] = mx1;
+          y[static_cast<size_t>(r)] = y_e;
+        }
+      }
+    };
+
+    std::vector<double> X_tr, y_tr, X_te, y_te;
+    gen_agg_panel(n_ent_tr, X_tr, y_tr);
+    gen_agg_panel(n_ent_te, X_te, y_te);
+
+    static std::string cap_log;
+    cap_log.clear();
+    auto capture_cb = [](const char* msg) {
+      if (msg) cap_log += msg;
+    };
+
+    tabweave::ModelConfig mc;
+    mc.task = tabweave::TaskType::Binary;
+    mc.stage = tabweave::AblationStage::Stage5_FullBlend;
+    mc.eval_metric_code = 1;
+    mc.seed = 26007;
+    mc.n_threads = 1;
+    tabweave::TabWeaveModel m1;
+    m1.fit(X_tr.data(), y_tr.data(), N_tr, D, mc);
+    Eigen::MatrixXd p1 = m1.predict(X_te.data(), N_te, D);
+
+    mc.n_threads = 4;
+    mc.verbose = 1;
+    mc.log_fn = capture_cb;
+    tabweave::TabWeaveModel m4;
+    m4.fit(X_tr.data(), y_tr.data(), N_tr, D, mc);
+    Eigen::MatrixXd p4 = m4.predict(X_te.data(), N_te, D);
+
+    std::vector<uint8_t> blob = m4.serialize();
+    tabweave::TabWeaveModel md = tabweave::TabWeaveModel::deserialize(blob.data(), blob.size());
+    Eigen::MatrixXd pd = md.predict(X_te.data(), N_te, D);
+
+    bool all_non_const = true;
+    for (int j = 0; j < D; ++j) {
+      if (m4.grid_spec.cols[j].is_constant) all_non_const = false;
+    }
+    bool logged_coconst = (cap_log.find("Co-constant GroupCV active") != std::string::npos) &&
+                          (cap_log.find("100 groups") != std::string::npos);
+
+    int n_sat = 0;
+    int64_t pos = 0, neg = 0;
+    double concordant = 0.0;
+    for (int i = 0; i < N_te; ++i) {
+      double pv = p4(i, 0);
+      if (pv <= 1e-6 || pv >= 1.0 - 1e-6) ++n_sat;
+      if (y_te[static_cast<size_t>(i)] > 0.5) ++pos;
+      else ++neg;
+    }
+    for (int i = 0; i < N_te; ++i) {
+      if (y_te[static_cast<size_t>(i)] <= 0.5) continue;
+      for (int j = 0; j < N_te; ++j) {
+        if (y_te[static_cast<size_t>(j)] > 0.5) continue;
+        if (p4(i, 0) > p4(j, 0)) concordant += 1.0;
+        else if (p4(i, 0) == p4(j, 0)) concordant += 0.5;
+      }
+    }
+    double auc = (pos > 0 && neg > 0) ? (concordant / static_cast<double>(pos * neg)) : 0.0;
+    double d_1v4 = (p1 - p4).cwiseAbs().maxCoeff();
+    double d_ser = (p4 - pd).cwiseAbs().maxCoeff();
+    std::printf("  Test26e-3 (Co-constant GroupCV) -> logged=%d non_const=%d AUC=%.4f sat=%d | |1-4|=%.1e |ser|=%.1e\n",
+                logged_coconst ? 1 : 0, all_non_const ? 1 : 0, auc, n_sat, d_1v4, d_ser);
+    check_cond(logged_coconst && all_non_const && auc >= 0.88 && n_sat == 0 &&
+                   d_1v4 == 0.0 && d_ser == 0.0,
+               "Test26e-3 Co-constant GroupCV detects dropped-ID aggregations (100 groups), keeps all cols active, AUC>=0.88, sat=0, 1T==4T (0.0), ser (0.0)");
+  }
 }
 
 } // namespace

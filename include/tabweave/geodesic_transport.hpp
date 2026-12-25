@@ -1689,11 +1689,20 @@ public:
         }
       }
     } else if (cfg.k_folds <= 0 && n_train > 2500 && (!fast_mode || n_train <= 12000)) {
-      std::vector<int> cont_chk_cols;
-      for (int j = 0; j < d_cols && static_cast<int>(cont_chk_cols.size()) < 32; ++j) {
+      std::vector<int> all_chk_cols;
+      for (int j = 0; j < d_cols; ++j) {
         const ColumnSummary& cs = grid_spec.cols[j];
         if (!cs.is_constant && !cs.is_categorical && cs.n_bins >= 10) {
-          cont_chk_cols.push_back(j);
+          all_chk_cols.push_back(j);
+        }
+      }
+      std::vector<int> cont_chk_cols;
+      if (all_chk_cols.size() <= 32u) {
+        cont_chk_cols = std::move(all_chk_cols);
+      } else {
+        cont_chk_cols.reserve(32);
+        for (int k = 0; k < 32; ++k) {
+          cont_chk_cols.push_back(all_chk_cols[static_cast<size_t>((static_cast<int64_t>(k) * all_chk_cols.size()) / 32)]);
         }
       }
       const int C_chk = static_cast<int>(cont_chk_cols.size());
