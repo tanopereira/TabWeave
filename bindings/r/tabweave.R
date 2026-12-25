@@ -338,6 +338,34 @@ load_tabweave <- function(force_rebuild = FALSE, root_dir = NULL) {
   1L
 }
 
+.tabweave_resolve_metric_code <- function(metric = "auto", task_id = 0L) {
+  if (is.null(metric) || is.function(metric) || !is.character(metric) ||
+      length(metric) == 0L || is.na(metric[1L])) {
+    return(0L)
+  }
+  m <- tolower(trimws(metric[1L]))
+  if (task_id != 0L) {
+    if (m %in% c("auc", "roc_auc", "roc-auc", "auroc", "gini", "pr_auc", "prauc",
+                 "average_precision", "ap", "binary_auc", "multiclass_auc",
+                 "auc_mu", "classif.auc", "classif.prauc")) {
+      return(1L)
+    }
+    if (m %in% c("logloss", "log_loss", "binary_logloss", "multi_logloss",
+                 "mlogloss", "cross_entropy", "xent", "brier", "brier_score",
+                 "raw_logloss", "raw_mlogloss", "classif.logloss",
+                 "classif.bbrier", "classif.mbrier")) {
+      return(2L)
+    }
+  } else {
+    if (m %in% c("mae", "l1", "mean_absolute_error", "median_absolute_error",
+                 "medae", "pinball", "mape", "smape", "regr.mae",
+                 "regr.medae", "regr.mape", "regr.sae")) {
+      return(3L)
+    }
+  }
+  0L
+}
+
 .tabweave_prepare_target <- function(y, task_id, num_class = NULL, levels_target = NULL) {
   if (task_id == 0L) {
     yn <- as.double(y)
@@ -835,6 +863,22 @@ tabweave_train <- function(X_train, y_train, X_val = NULL,
   }
 
   merged_extra_opts <- .tabweave_merge_extra_opts(extra_opts, list(...))
+  m_code <- .tabweave_resolve_metric_code(metric, task_id)
+  eff_m_code <- 0L
+  if (!is.null(merged_extra_opts) && !is.null(merged_extra_opts$eval_metric_code)) {
+    eff_m_code <- as.integer(merged_extra_opts$eval_metric_code[1L])
+  } else if (m_code > 0L) {
+    if (is.null(merged_extra_opts)) merged_extra_opts <- list()
+    merged_extra_opts$eval_metric_code <- as.integer(m_code)
+    eff_m_code <- m_code
+  }
+  if (eff_m_code %in% c(1L, 2L)) {
+    if (is.null(merged_extra_opts)) merged_extra_opts <- list()
+    ls_cur <- merged_extra_opts$nn_label_smoothing
+    if (is.null(ls_cur) || length(ls_cur) == 0L || is.na(ls_cur[1L]) || as.numeric(ls_cur[1L]) < 0.0) {
+      merged_extra_opts$nn_label_smoothing <- 0.0
+    }
+  }
   cat_arg <- if (length(cat_cols_0) > 0L) as.integer(cat_cols_0) else NULL
   raw <- .tw_call("r_tabweave_train",
                   X_tr, tgt$y_num, X_va,
@@ -1060,7 +1104,9 @@ tabweave_fit_predict <- function(X_train, y_train, X_test,
   if (is.na(active_folds_int)) active_folds_int <- -1L
   tl <- suppressWarnings(as.double(time_limit_sec[1L]))
   if (!is.finite(tl) || tl < 0.0) tl <- 0.0
-  if (!is.null(weights) || preset_id != 0L || k_folds_int > 0L || tl > 0.0 || isTRUE(surrogate_mode) || active_folds_int > 0L) {
+  task_id <- .tabweave_task_id(task)
+  m_code <- .tabweave_resolve_metric_code(metric, task_id)
+  if (!is.null(weights) || preset_id != 0L || k_folds_int > 0L || tl > 0.0 || isTRUE(surrogate_mode) || active_folds_int > 0L || m_code > 0L) {
     fit <- tabweave_train(
       X_train = X_train,
       y_train = y_train,
@@ -1092,7 +1138,6 @@ tabweave_fit_predict <- function(X_train, y_train, X_test,
     return(fit$predictions)
   }
 
-  task_id <- .tabweave_task_id(task)
   use_ts <- .tabweave_resolve_use_ts(metric, task_id, use_ts_refinement = use_ts_refinement)
   verbose_int <- .tabweave_parse_verbose(verbose, 0L)
 
@@ -1429,6 +1474,22 @@ glt_train <- function(X_train, y_train, X_val = NULL,
   }
 
   merged_extra_opts <- .tabweave_merge_extra_opts(extra_opts, list(...))
+  m_code <- .tabweave_resolve_metric_code(metric, task_id)
+  eff_m_code <- 0L
+  if (!is.null(merged_extra_opts) && !is.null(merged_extra_opts$eval_metric_code)) {
+    eff_m_code <- as.integer(merged_extra_opts$eval_metric_code[1L])
+  } else if (m_code > 0L) {
+    if (is.null(merged_extra_opts)) merged_extra_opts <- list()
+    merged_extra_opts$eval_metric_code <- as.integer(m_code)
+    eff_m_code <- m_code
+  }
+  if (eff_m_code %in% c(1L, 2L)) {
+    if (is.null(merged_extra_opts)) merged_extra_opts <- list()
+    ls_cur <- merged_extra_opts$nn_label_smoothing
+    if (is.null(ls_cur) || length(ls_cur) == 0L || is.na(ls_cur[1L]) || as.numeric(ls_cur[1L]) < 0.0) {
+      merged_extra_opts$nn_label_smoothing <- 0.0
+    }
+  }
   cat_arg <- if (length(cat_cols_0) > 0L) as.integer(cat_cols_0) else NULL
   raw <- .tw_call("r_glt_train",
                   X_tr, tgt$y_num, X_va,
