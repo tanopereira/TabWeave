@@ -126,7 +126,7 @@ struct ModelConfig {
   int eval_metric_code = 0; // 0 = auto, 1 = roc_auc/rank, 2 = log_loss, 3 = rmse, 4 = mae
   double nn_plr_sigma = -1.0; // <0 keeps default PBLD/PLR sigma
   int target_transform_mode = -1; // -1 = auto (OOF-verified Yeo-Johnson on right-skewed regression), 0 = off, 1 = force on
-  int nn_arch_mode = 0; // -1 = auto (anchor.pairs-verified TabGLU on DirectTabM), 0 = off, 1 = force DirectTabM, 2 = both trunks
+  int nn_arch_mode = 1; // -1/1 = Real Adaptive SwiGLU on DirectTabM (default), 0 = RealMLP-SiLU, 2 = SwiGLU on both trunks
 };
 
 class TabWeaveModel {
@@ -180,6 +180,7 @@ public:
   double cons_w[6] = {1.0, 1.0, 1.0, 0.0, 0.0, 1.0};
   double cons_w_glt = 0.0;
   double cons_w_glt_res = 0.0;
+  double cons_w_icl = 0.0;
   double cons_w_gate = 0.0;
   double cons_w_neff_gate = 0.0;
   int cons_gate_src = 2;
@@ -286,6 +287,9 @@ public:
     cons_bias = 0.0;
     cons_w[0] = 1.0; cons_w[1] = 1.0; cons_w[2] = 1.0;
     cons_w[3] = 0.0; cons_w[4] = 0.0; cons_w[5] = 1.0;
+    cons_w_glt = 0.0;
+    cons_w_glt_res = 0.0;
+    cons_w_icl = 0.0;
     cons_w_gate = 0.0;
     cons_gate_src = 2;
     tree_std_mean = 0.0;
@@ -1123,6 +1127,8 @@ public:
     dt_cfg.is_final_stage5 = (cfg.stage == AblationStage::Stage5_FullBlend);
     dt_cfg.nn_arch_mode = (cfg.nn_arch_mode < 0) ? -1 : ((cfg.nn_arch_mode >= 1) ? 1 : 0);
     t_cfg.nn_arch_mode = (cfg.nn_arch_mode >= 2) ? 1 : 0;
+    dt_cfg.use_glu = (cfg.nn_arch_mode != 0);
+    t_cfg.use_glu = (cfg.nn_arch_mode >= 2);
     const bool skip_res_large_n = (eff_preset == 1 && n_train >= 60000);
 
     TrunkFitResult tr_res, dir_res;
@@ -1427,9 +1433,33 @@ public:
                        tname, total_steps, eval_lbl, mname, s4_m, t_trunk);
       } else {
         const char* mtl_tag = (tr_res.used_metal || dir_res.used_metal) ? " [Metal]" : "";
-        const int n_glu_pairs = static_cast<int>(std::max(trunk.tabglu_a.size(), direct_trunk.tabglu_a.size()));
-        char glu_tag[32] = "";
-        if (n_glu_pairs > 0) std::snprintf(glu_tag, sizeof(glu_tag), "+GLU(%d)", n_glu_pairs);
+        double glu_mu_sum = 0.0;
+        int glu_mu_cnt = 0;
+        auto accum_glu_mu = [&](const ModulatedTrunk& mt) {
+          for (const auto& ft : mt.fold_trunks) {
+            if (!ft.active || !ft.use_glu) continue;
+            for (int h = 0; h < ft.glu_beta2.val.rows(); ++h) {
+              double b = std::clamp(static_cast<double>(ft.glu_beta2.val(h, 0)), -10.0, 10.0);
+              glu_mu_sum += 1.0 / (1.0 + std::exp(-b));
+              glu_mu_cnt++;
+            }
+            if (ft.n_layers >= 3) {
+              for (int h = 0; h < ft.glu_beta3.val.rows(); ++h) {
+                double b = std::clamp(static_cast<double>(ft.glu_beta3.val(h, 0)), -10.0, 10.0);
+                glu_mu_sum += 1.0 / (1.0 + std::exp(-b));
+                glu_mu_cnt++;
+              }
+            }
+          }
+        };
+        accum_glu_mu(trunk);
+        accum_glu_mu(direct_trunk);
+        char glu_tag[48] = "";
+        if (glu_mu_cnt > 0) {
+          std::snprintf(glu_tag, sizeof(glu_tag), "+SwiGLU(mu=%.2f)", glu_mu_sum / static_cast<double>(glu_mu_cnt));
+        } else if (dt_cfg.use_glu || t_cfg.use_glu) {
+          std::snprintf(glu_tag, sizeof(glu_tag), "+SwiGLU");
+        }
         const int res_max_ep = (tr_res.max_epochs > 0) ? tr_res.max_epochs : t_cfg.max_epochs;
         const int dir_max_ep = (dir_res.max_epochs > 0) ? dir_res.max_epochs : dt_cfg.max_epochs;
         math::log_line(cfg.log_fn,
@@ -1590,7 +1620,8 @@ public:
         };
         double s3_beta = 1.0;
         double s3_loss = eval_glt_loss(g_s3, s3_beta);
-        const double glt_t_min = ((gN < 600) ? 1.50 : ((gN < 2000) ? 1.28 : 1.00)) + (non_iid_shift ? 0.25 : 0.0);
+        const double glt_t_min = 1.00 + 0.85 / (1.0 + std::sqrt(static_cast<double>(std::max(1, gN)) / 800.0)) +
+                                 (non_iid_shift ? 0.25 : 0.0);
 
         // Gate 1: Independent GLT Specialist (in Stage 5, let unified FinalBlend decide shrinkage weight)
         double best_alpha = 0.0;
@@ -2144,67 +2175,19 @@ public:
     }
 
     const bool blend_shift = non_iid_shift || (has_ext_val && w2a.non_iid_shift_detected);
-    Eigen::MatrixXd d_w1 = w1_aligned_oob - anchor.train_loo_eta;
-    Eigen::MatrixXd d_res_nn = s2_saturated ? Eigen::MatrixXd(Eigen::MatrixXd::Zero(n_train, out_dim))
-                                            : Eigen::MatrixXd(tr_res.train_oob_eta - w1_aligned_oob);
-    Eigen::MatrixXd d_dir_nn = s2_saturated ? Eigen::MatrixXd(Eigen::MatrixXd::Zero(n_train, out_dim))
-                                            : Eigen::MatrixXd(dir_res.train_oob_eta - w1_aligned_oob);
-    Eigen::MatrixXd d_obv = s2_saturated ? Eigen::MatrixXd(Eigen::MatrixXd::Zero(n_train, out_dim))
-                                         : Eigen::MatrixXd(w2a.train_oob_eta - w1_aligned_oob);
-    Eigen::MatrixXd d_reftrees = s2_saturated ? Eigen::MatrixXd(Eigen::MatrixXd::Zero(n_train, out_dim))
-                                              : Eigen::MatrixXd(w2b.train_oob_eta - eta_s3_combined);
-    Eigen::MatrixXd d_glt = (s2_saturated || !glt_specialist_active)
-                                ? Eigen::MatrixXd(Eigen::MatrixXd::Zero(n_train, out_dim))
-                                : Eigen::MatrixXd((anchor.train_loo_eta + d_glt_oob) - w1_aligned_oob);
-    Eigen::MatrixXd d_glt_res = (s2_saturated || !glt_res_active)
-                                    ? Eigen::MatrixXd(Eigen::MatrixXd::Zero(n_train, out_dim))
-                                    : d_glt_res_oob;
-    Eigen::MatrixXd cons_oob_eta;
-    Eigen::MatrixXd cons_val_eta;
-    if (blend_shift) {
-      Eigen::MatrixXd vd_w1 = w1_aligned_val - val_base_eta;
-      Eigen::MatrixXd vd_res_nn = s2_saturated ? Eigen::MatrixXd(Eigen::MatrixXd::Zero(n_val, out_dim))
-                                               : Eigen::MatrixXd(val_res_eta - w1_aligned_val);
-      Eigen::MatrixXd vd_dir_nn = s2_saturated ? Eigen::MatrixXd(Eigen::MatrixXd::Zero(n_val, out_dim))
-                                               : Eigen::MatrixXd(val_dir_eta - w1_aligned_val);
-      Eigen::MatrixXd vd_obv = s2_saturated ? Eigen::MatrixXd(Eigen::MatrixXd::Zero(n_val, out_dim))
-                                            : Eigen::MatrixXd(w2a.val_eta - w1_aligned_val);
-      Eigen::MatrixXd vd_reftrees = s2_saturated ? Eigen::MatrixXd(Eigen::MatrixXd::Zero(n_val, out_dim))
-                                                 : Eigen::MatrixXd(w2b.val_eta - eta_s3_val);
-      Eigen::MatrixXd vd_glt = (s2_saturated || !glt_specialist_active)
-                                   ? Eigen::MatrixXd(Eigen::MatrixXd::Zero(n_val, out_dim))
-                                   : Eigen::MatrixXd((val_base_eta + d_glt_val) - w1_aligned_val);
-      Eigen::MatrixXd vd_glt_res = (s2_saturated || !glt_res_active)
-                                       ? Eigen::MatrixXd(Eigen::MatrixXd::Zero(n_val, out_dim))
-                                       : d_glt_res_val;
-      fit_consolidation(n_val, y_val, val_base_eta, vd_w1, vd_res_nn, vd_dir_nn, vd_obv, vd_reftrees, vd_glt, vd_glt_res,
-                        s3_dir_blend, w1_val_std, glt_neff_val, &cons_val_eta, nullptr, true, nullptr);
-      cons_oob_eta = cons_w[0] * anchor.train_loo_eta + cons_w[1] * d_w1 + cons_w[2] * d_res_nn +
-                     cons_w[3] * d_dir_nn + cons_w[4] * d_obv + cons_w[5] * d_reftrees +
-                     cons_w_glt * d_glt + cons_w_glt_res * d_glt_res;
-      if (use_consolidation && std::abs(cons_w_gate) > 1e-9 && w1.train_tree_std.size() == n_train) {
-        Eigen::VectorXd u_g_tr = compute_uncertainty_gate(w1.train_tree_std);
-        const Eigen::MatrixXd& g_src = (cons_gate_src == 3) ? d_dir_nn : d_res_nn;
-        for (int c = 0; c < out_dim; ++c) cons_oob_eta.col(c).array() += cons_w_gate * u_g_tr.array() * g_src.col(c).array();
-      }
-      if (use_consolidation && std::abs(cons_w_neff_gate) > 1e-9 && glt_specialist_active && glt_neff_oob.size() == n_train) {
-        Eigen::VectorXd u_ng_tr = compute_neff_gate(glt_neff_oob);
-        for (int c = 0; c < out_dim; ++c) cons_oob_eta.col(c).array() += cons_w_neff_gate * u_ng_tr.array() * d_glt.col(c).array();
-      }
-      if (use_consolidation && (cfg.task == TaskType::Regression || cfg.task == TaskType::Binary)) {
-        cons_oob_eta.array() += cons_bias;
-      }
-    } else {
-      fit_consolidation(n_train, y_train, anchor.train_loo_eta, d_w1, d_res_nn, d_dir_nn, d_obv, d_reftrees, d_glt, d_glt_res,
-                        s3_dir_blend, w1.train_tree_std, glt_neff_oob, &cons_oob_eta, w_ptr, false,
-                        (K_act < k_cv_shared) ? &eval_rows_act : nullptr,
-                        dup_clustered ? &shared_fold_of : nullptr, dup_clustered ? k_cv_shared : -1);
-      // Wave 4: WeaveICL multi-space attention residual retrieval specialist
+
+    // Real Learned WeaveICL (TabR / ModernNCA full-modality multi-head metric attention specialist)
+    // Fitted strictly out-of-fold BEFORE FinalBlend so simplex + QP jointly optimize its weight (IID & shift)
+    Eigen::MatrixXd eta_icl_oob = Eigen::MatrixXd::Zero(n_train, out_dim);
+    Eigen::MatrixXd eta_icl_val = has_ext_val ? Eigen::MatrixXd::Zero(n_val, out_dim) : Eigen::MatrixXd(0, out_dim);
+    {
       const double icl_rem_sec = has_deadline ? std::chrono::duration<double>(deadline - Clock::now()).count() : 1e9;
       const bool try_icl = (!s2_saturated) && (!time_expired()) && (eff_preset != 1) &&
-                           (n_train >= 80) &&
-                           (!has_deadline || icl_rem_sec >= std::max(0.25, std::min(6.0, 0.08 * eff_budget_sec)));
+                           (n_train >= 60) &&
+                           !(n_train > 25000 && cfg.task == TaskType::Multiclass && out_dim > 32) &&
+                           (!has_deadline || icl_rem_sec >= std::max(0.5, std::min(8.0, 0.08 * eff_budget_sec)));
       if (try_icl) {
+        auto t_icl0 = Clock::now();
         std::vector<double> icl_comb(d_cols, 0.0);
         {
           double s_sum = 0.0, t_sum = 0.0;
@@ -2223,22 +2206,118 @@ public:
         std::sort(icl_feat_order.begin(), icl_feat_order.end(), [&](int a, int b) {
           return (icl_comb[a] != icl_comb[b]) ? (icl_comb[a] > icl_comb[b]) : (a < b);
         });
-        const Eigen::MatrixXd* icl_psi_nn = (refine_psi_nn_src == 1)
+        int res_act_f = 0, dir_act_f = 0;
+        for (const auto& ft : trunk.fold_trunks) {
+          if (ft.active) ++res_act_f;
+        }
+        for (const auto& ft : direct_trunk.fold_trunks) {
+          if (ft.active) ++dir_act_f;
+        }
+        const bool icl_dir_ok = direct_trunk.active_model && dir_res.train_psi_nn.cols() > 0 && (dir_act_f >= K_act);
+        const bool icl_res_ok = trunk.active_model && tr_res.train_psi_nn.cols() > 0 && (res_act_f >= K_act);
+        const int icl_psi_src = (icl_dir_ok && (!icl_res_ok || s3_dir_blend >= 0.5)) ? 2 : (icl_res_ok ? 1 : 0);
+        const Eigen::MatrixXd* icl_psi_nn = (icl_psi_src == 1)
                                                 ? &tr_res.train_psi_nn
-                                                : ((refine_psi_nn_src == 2) ? &dir_res.train_psi_nn : nullptr);
-        const int icl_max_sup = (eff_preset == 2)
-                                    ? ((n_train >= 50000) ? 6144 : ((n_train >= 16000) ? 4096 : 3072))
-                                    : ((n_train >= 50000) ? 4096 : ((n_train >= 16000) ? 3072 : 2048));
-        Eigen::MatrixXd d_icl_oob = weave_icl.fit_and_oof(
-            grid_spec, train_grid, n_train, out_dim, cfg.task, y_train, cons_oob_eta,
+                                                : ((icl_psi_src == 2) ? &dir_res.train_psi_nn : nullptr);
+        const Eigen::MatrixXd* val_icl_psi_nn = (icl_psi_src == 1)
+                                                    ? &val_res_psi_nn
+                                                    : ((icl_psi_src == 2) ? &val_dir_psi_nn : nullptr);
+        const int icl_max_sup = static_cast<int>(std::clamp(
+            std::lround(lerp_d((eff_preset == 2) ? 1536.0 : 1024.0, (eff_preset == 2) ? 3072.0 : 2048.0, u_log)),
+            512L, 3072L));
+        eta_icl_oob = weave_icl.fit_specialist(
+            grid_spec, train_grid, n_train, out_dim, cfg.task, y_train, &anchor.disc_te,
             icl_psi_nn, &w1.train_u_oob, &anchor.train_psi,
             shared_fold_of, k_cv_shared, K_act, icl_feat_order, w_ptr,
-            icl_max_sup, use_ts, refine_psi_nn_src, cfg.eval_metric_code,
-            &icl_comb, static_cast<uint64_t>(cfg.seed + 9137));
-        if (weave_icl.active) {
-          cons_oob_eta += d_icl_oob;
+            icl_max_sup, use_ts, icl_psi_src, cfg.eval_metric_code,
+            static_cast<uint64_t>(cfg.seed + 9137),
+            blend_shift ? &val_grid : nullptr,
+            blend_shift ? val_icl_psi_nn : nullptr,
+            blend_shift ? &w1_val_u : nullptr,
+            blend_shift ? &val_psi : nullptr,
+            blend_shift ? &eta_icl_val : nullptr);
+        if (weave_icl.active && cfg.verbose >= 1) {
+          double icl_m = blend_shift
+                             ? math::compute_eval_metric(cfg.task, n_val, out_dim, eta_icl_val.data(), y_val, use_ts, nullptr)
+                             : eval_active_metric(eta_icl_oob);
+          math::log_line(cfg.log_fn,
+                         "    [WeaveICL Specialist] Fit %d heads (d_in=%d [num=%d,te=%d,mca=%d,nn=%d], M=%d) | %s %s: %.6f (%.2fs)\n",
+                         static_cast<int>(weave_icl.heads.size()), weave_icl.d_in,
+                         static_cast<int>(weave_icl.raw_cols.size()), weave_icl.n_te_cols,
+                         weave_icl.icl_mca.active ? weave_icl.icl_mca.out_dim : 0, weave_icl.n_psi_nn_cols,
+                         weave_icl.n_support, blend_shift ? "ExtVal" : "OOB", mname, icl_m,
+                         elapsed_s(t_icl0, Clock::now()));
         }
       }
+    }
+
+    Eigen::MatrixXd d_w1 = w1_aligned_oob - anchor.train_loo_eta;
+    Eigen::MatrixXd d_res_nn = s2_saturated ? Eigen::MatrixXd(Eigen::MatrixXd::Zero(n_train, out_dim))
+                                            : Eigen::MatrixXd(tr_res.train_oob_eta - w1_aligned_oob);
+    Eigen::MatrixXd d_dir_nn = s2_saturated ? Eigen::MatrixXd(Eigen::MatrixXd::Zero(n_train, out_dim))
+                                            : Eigen::MatrixXd(dir_res.train_oob_eta - w1_aligned_oob);
+    Eigen::MatrixXd d_obv = s2_saturated ? Eigen::MatrixXd(Eigen::MatrixXd::Zero(n_train, out_dim))
+                                         : Eigen::MatrixXd(w2a.train_oob_eta - w1_aligned_oob);
+    Eigen::MatrixXd d_reftrees = s2_saturated ? Eigen::MatrixXd(Eigen::MatrixXd::Zero(n_train, out_dim))
+                                              : Eigen::MatrixXd(w2b.train_oob_eta - eta_s3_combined);
+    Eigen::MatrixXd d_glt = (s2_saturated || !glt_specialist_active)
+                                ? Eigen::MatrixXd(Eigen::MatrixXd::Zero(n_train, out_dim))
+                                : Eigen::MatrixXd((anchor.train_loo_eta + d_glt_oob) - w1_aligned_oob);
+    Eigen::MatrixXd d_glt_res = (s2_saturated || !glt_res_active)
+                                    ? Eigen::MatrixXd(Eigen::MatrixXd::Zero(n_train, out_dim))
+                                    : d_glt_res_oob;
+    Eigen::MatrixXd d_icl = (s2_saturated || !weave_icl.active)
+                                ? Eigen::MatrixXd(Eigen::MatrixXd::Zero(n_train, out_dim))
+                                : Eigen::MatrixXd(eta_icl_oob - w1_aligned_oob);
+    Eigen::MatrixXd cons_oob_eta;
+    Eigen::MatrixXd cons_val_eta;
+    if (blend_shift) {
+      Eigen::MatrixXd vd_w1 = w1_aligned_val - val_base_eta;
+      Eigen::MatrixXd vd_res_nn = s2_saturated ? Eigen::MatrixXd(Eigen::MatrixXd::Zero(n_val, out_dim))
+                                               : Eigen::MatrixXd(val_res_eta - w1_aligned_val);
+      Eigen::MatrixXd vd_dir_nn = s2_saturated ? Eigen::MatrixXd(Eigen::MatrixXd::Zero(n_val, out_dim))
+                                               : Eigen::MatrixXd(val_dir_eta - w1_aligned_val);
+      Eigen::MatrixXd vd_obv = s2_saturated ? Eigen::MatrixXd(Eigen::MatrixXd::Zero(n_val, out_dim))
+                                            : Eigen::MatrixXd(w2a.val_eta - w1_aligned_val);
+      Eigen::MatrixXd vd_reftrees = s2_saturated ? Eigen::MatrixXd(Eigen::MatrixXd::Zero(n_val, out_dim))
+                                                 : Eigen::MatrixXd(w2b.val_eta - eta_s3_val);
+      Eigen::MatrixXd vd_glt = (s2_saturated || !glt_specialist_active)
+                                   ? Eigen::MatrixXd(Eigen::MatrixXd::Zero(n_val, out_dim))
+                                   : Eigen::MatrixXd((val_base_eta + d_glt_val) - w1_aligned_val);
+      Eigen::MatrixXd vd_glt_res = (s2_saturated || !glt_res_active)
+                                       ? Eigen::MatrixXd(Eigen::MatrixXd::Zero(n_val, out_dim))
+                                       : d_glt_res_val;
+      Eigen::MatrixXd vd_icl = (s2_saturated || !weave_icl.active)
+                                   ? Eigen::MatrixXd(Eigen::MatrixXd::Zero(n_val, out_dim))
+                                   : Eigen::MatrixXd(eta_icl_val - w1_aligned_val);
+      fit_consolidation(n_val, y_val, val_base_eta, vd_w1, vd_res_nn, vd_dir_nn, vd_obv, vd_reftrees, vd_glt, vd_glt_res, vd_icl,
+                        s3_dir_blend, w1_val_std, glt_neff_val, &cons_val_eta, nullptr, true, nullptr);
+      cons_oob_eta = cons_w[0] * anchor.train_loo_eta + cons_w[1] * d_w1 + cons_w[2] * d_res_nn +
+                     cons_w[3] * d_dir_nn + cons_w[4] * d_obv + cons_w[5] * d_reftrees +
+                     cons_w_glt * d_glt + cons_w_glt_res * d_glt_res + cons_w_icl * d_icl;
+      if (use_consolidation && std::abs(cons_w_gate) > 1e-9 && w1.train_tree_std.size() == n_train) {
+        Eigen::VectorXd u_g_tr = compute_uncertainty_gate(w1.train_tree_std);
+        const Eigen::MatrixXd& g_src = (cons_gate_src == 3) ? d_dir_nn : d_res_nn;
+        for (int c = 0; c < out_dim; ++c) cons_oob_eta.col(c).array() += cons_w_gate * u_g_tr.array() * g_src.col(c).array();
+      }
+      if (use_consolidation && std::abs(cons_w_neff_gate) > 1e-9 && glt_specialist_active && glt_neff_oob.size() == n_train) {
+        Eigen::VectorXd u_ng_tr = compute_neff_gate(glt_neff_oob);
+        for (int c = 0; c < out_dim; ++c) cons_oob_eta.col(c).array() += cons_w_neff_gate * u_ng_tr.array() * d_glt.col(c).array();
+      }
+      if (use_consolidation && (cfg.task == TaskType::Regression || cfg.task == TaskType::Binary)) {
+        cons_oob_eta.array() += cons_bias;
+      }
+    } else {
+      fit_consolidation(n_train, y_train, anchor.train_loo_eta, d_w1, d_res_nn, d_dir_nn, d_obv, d_reftrees, d_glt, d_glt_res, d_icl,
+                        s3_dir_blend, w1.train_tree_std, glt_neff_oob, &cons_oob_eta, w_ptr, false,
+                        (K_act < k_cv_shared) ? &eval_rows_act : nullptr,
+                        dup_clustered ? &shared_fold_of : nullptr, dup_clustered ? k_cv_shared : -1);
+    }
+
+    // Prune WeaveICL when FinalBlend assigns zero weight (0 bytes serialized, 0 ms at test time)
+    if (weave_icl.active && (!use_consolidation || std::abs(cons_w_icl) <= 1e-12)) {
+      weave_icl.reset();
+      cons_w_icl = 0.0;
     }
 
     double t_coevo = elapsed_s(t_w20, Clock::now());
@@ -2247,12 +2326,12 @@ public:
                         ? math::compute_eval_metric(cfg.task, n_val, out_dim, cons_val_eta.data(), y_val, use_ts, nullptr)
                         : eval_active_metric(cons_oob_eta);
       math::log_line(cfg.log_fn,
-                     "    [TabWeave C++ %s] Step 4/4 (FinalBlend) | refine=(obv=%d,ref=%d,glt=%d,rglt=%d,icl=%.2f,mca=%d,sws=%d), w=[%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,glt=%.2f,rglt=%.2f], gate=%+.2f, ngate=%+.2f | %s %s: %.6f (%.3fs)\n",
+                     "    [TabWeave C++ %s] Step 4/4 (FinalBlend) | refine=(obv=%d,ref=%d,glt=%d,rglt=%d,icl=%.2f,mca=%d,sws=%d), w=[%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,glt=%.2f,rglt=%.2f,icl=%.2f], gate=%+.2f, ngate=%+.2f | %s %s: %.6f (%.3fs)\n",
                      tname, wave1_obv_rounds, wave2_rounds, glt_specialist_active ? 1 : 0, glt_res_active ? 1 : 0,
-                     weave_icl.active ? static_cast<double>(weave_icl.alpha_scale) : 0.0,
+                     weave_icl.active ? cons_w_icl : 0.0,
                      manifold_mca.active ? manifold_mca.out_dim : 0,
                      manifold_index.active ? manifold_index.k_coarse : 0,
-                     cons_w[0], cons_w[1], cons_w[2], cons_w[3], cons_w[4], cons_w[5], cons_w_glt, cons_w_glt_res,
+                     cons_w[0], cons_w[1], cons_w[2], cons_w[3], cons_w[4], cons_w[5], cons_w_glt, cons_w_glt_res, cons_w_icl,
                      cons_w_gate, cons_w_neff_gate,
                      blend_shift ? "ExtVal" : "OOB", mname, s5_m, t_coevo);
     }
@@ -3825,7 +3904,8 @@ private:
     const bool is_stage5 = (cfg.stage == AblationStage::Stage5_FullBlend);
     const bool run_w2_s5 = is_stage5 && (wave2_rounds > 0 && refine_n_cols > 0) &&
                            (!use_consolidation || std::abs(cons_w[5]) > 1e-12);
-    const bool run_icl_s5 = is_stage5 && weave_icl.active;
+    const bool run_icl_s5 = is_stage5 && weave_icl.active &&
+                            (weave_icl.legacy_residual_mode || !use_consolidation || std::abs(cons_w_icl) > 1e-12);
     const bool need_mf_s5 = manifold_index.active &&
                             ((run_w2_s5 && refine_uses_manifold) || (out_mf_ood != nullptr));
     const bool need_psi_nn_dir_s5 = (run_w2_s5 && (refine_psi_nn_src == 2)) ||
@@ -4143,10 +4223,15 @@ private:
       const Eigen::MatrixXd* icl_psi_nn = (weave_icl.psi_nn_src == 1)
                                               ? &psi_nn_res
                                               : ((weave_icl.psi_nn_src == 2) ? &psi_nn_dir : nullptr);
-      eta_out += weave_icl.predict_delta(
-          test_grid, n_test, icl_psi_nn,
+      Eigen::MatrixXd eta_icl = weave_icl.predict_eta(
+          test_grid, n_test, &anchor.disc_te, icl_psi_nn,
           weave_icl.uses_u_oob ? &u_leaf : nullptr,
           weave_icl.uses_psi0 ? &psi0 : nullptr);
+      if (weave_icl.legacy_residual_mode) {
+        eta_out += eta_icl;
+      } else {
+        eta_out += cons_w_icl * (eta_icl - eta_s2);
+      }
     }
     return eta_out;
   }
@@ -4371,6 +4456,7 @@ private:
                               const Eigen::MatrixXd& d5_reftrees,
                               const Eigen::MatrixXd& d_glt,
                               const Eigen::MatrixXd& d_glt_res,
+                              const Eigen::MatrixXd& d_icl,
                               double s3_dir_blend_prior,
                               const Eigen::VectorXd& train_tree_std,
                               const Eigen::VectorXd& train_glt_neff,
@@ -4386,6 +4472,7 @@ private:
     cons_w[4] = 0.0; cons_w[5] = 1.0;
     cons_w_glt = 0.0;
     cons_w_glt_res = 0.0;
+    cons_w_icl = 0.0;
     cons_w_gate = 0.0;
     cons_w_neff_gate = 0.0;
     cons_gate_src = 2;
@@ -4403,10 +4490,10 @@ private:
       return;
     }
 
-    const Eigen::MatrixXd* base_comps[8] = {
-        &d0_base, &d1_trees, &d2_res_nn, &d3_dir_nn, &d4_obv, &d5_reftrees, &d_glt, &d_glt_res};
-    bool base_active[8] = {};
-    for (int m = 0; m < 8; ++m) {
+    const Eigen::MatrixXd* base_comps[9] = {
+        &d0_base, &d1_trees, &d2_res_nn, &d3_dir_nn, &d4_obv, &d5_reftrees, &d_glt, &d_glt_res, &d_icl};
+    bool base_active[9] = {};
+    for (int m = 0; m < 9; ++m) {
       base_active[m] = (base_comps[m]->rows() == N && base_comps[m]->cols() == out_dim && base_comps[m]->size() > 0) &&
                        (base_comps[m]->cwiseAbs().maxCoeff() > 1e-12);
     }
@@ -4452,11 +4539,11 @@ private:
       }
     }
 
-    const Eigen::MatrixXd* comps[10] = {
+    const Eigen::MatrixXd* comps[11] = {
         &d0_base, &d1_trees, &d2_res_nn, &d3_dir_nn, &d4_obv, &d5_reftrees,
-        &d_glt, &d_glt_res, &d6_gate, &d7_neff_gate};
-    bool comp_active[10] = {};
-    for (int m = 0; m < 10; ++m) {
+        &d_glt, &d_glt_res, &d_icl, &d6_gate, &d7_neff_gate};
+    bool comp_active[11] = {};
+    for (int m = 0; m < 11; ++m) {
       comp_active[m] = (comps[m]->rows() == N && comps[m]->cols() == out_dim && comps[m]->size() > 0) &&
                        (comps[m]->cwiseAbs().maxCoeff() > 1e-12);
     }
@@ -4471,25 +4558,26 @@ private:
       for (int i = 0; i < N; ++i) y_norm[i] = y_raw[i];
     }
 
-    // Build exact full-prediction simplex basis f_0..f_5 + residuals r_0, r_1 + gates g_0, g_1
-    Eigen::MatrixXd f_mats[6];
+    // Build exact full-prediction simplex basis f_0..f_6 (f_6 = WeaveICL) + residuals r_0, r_1 + gates g_0, g_1
+    Eigen::MatrixXd f_mats[7];
     f_mats[0] = (d0_base.rows() == N && d0_base.cols() == out_dim) ? d0_base : Eigen::MatrixXd::Zero(N, out_dim);
     f_mats[1] = f_mats[0] + ((d1_trees.rows() == N && d1_trees.cols() == out_dim) ? d1_trees : Eigen::MatrixXd::Zero(N, out_dim));
     f_mats[2] = f_mats[1] + ((d2_res_nn.rows() == N && d2_res_nn.cols() == out_dim) ? d2_res_nn : Eigen::MatrixXd::Zero(N, out_dim));
     f_mats[3] = f_mats[1] + ((d3_dir_nn.rows() == N && d3_dir_nn.cols() == out_dim) ? d3_dir_nn : Eigen::MatrixXd::Zero(N, out_dim));
     f_mats[4] = f_mats[1] + ((d4_obv.rows() == N && d4_obv.cols() == out_dim) ? d4_obv : Eigen::MatrixXd::Zero(N, out_dim));
     f_mats[5] = f_mats[1] + ((d_glt.rows() == N && d_glt.cols() == out_dim) ? d_glt : Eigen::MatrixXd::Zero(N, out_dim));
+    f_mats[6] = f_mats[1] + ((d_icl.rows() == N && d_icl.cols() == out_dim) ? d_icl : Eigen::MatrixXd::Zero(N, out_dim));
 
-    const bool spec_active[6] = {
+    const bool spec_active[7] = {
         comp_active[0], comp_active[0] || comp_active[1],
-        comp_active[2], comp_active[3], comp_active[4], comp_active[6]};
+        comp_active[2], comp_active[3], comp_active[4], comp_active[6], comp_active[8]};
     // Strictly proper TS-Refined LogLoss is Bayes-optimal for ROC-AUC too (Neyman-Pearson) and preserves calibration + paired-t gating
     const bool use_auc_obj = false;
     const bool use_mae_obj = (cfg.task == TaskType::Regression && cfg.eval_metric_code == 4);
 
     // Optional dispersion matching for ROC-AUC Binary so mismatched logit scales blend fairly
-    double spec_scale[6] = {1.0, 1.0, 1.0, 1.0, 1.0, 1.0};
-    Eigen::MatrixXd f_scaled[6];
+    double spec_scale[7] = {1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0};
+    Eigen::MatrixXd f_scaled[7];
     if (use_auc_obj) {
       double ref_sd = 1.0;
       if (spec_active[1]) {
@@ -4497,7 +4585,7 @@ private:
         double var = (f_mats[1].col(0).array() - mu).square().mean();
         ref_sd = std::max(1e-4, std::sqrt(var));
       }
-      for (int m = 0; m < 6; ++m) {
+      for (int m = 0; m < 7; ++m) {
         if (spec_active[m]) {
           double mu = f_mats[m].col(0).mean();
           double var = (f_mats[m].col(0).array() - mu).square().mean();
@@ -4507,7 +4595,7 @@ private:
         f_scaled[m] = f_mats[m] * spec_scale[m];
       }
     } else {
-      for (int m = 0; m < 6; ++m) {
+      for (int m = 0; m < 7; ++m) {
         f_scaled[m] = (cfg.task == TaskType::Regression) ? ((f_mats[m].array() - y_m) / y_s).matrix() : f_mats[m];
       }
     }
@@ -4516,14 +4604,14 @@ private:
     Eigen::MatrixXd g0_norm = (cfg.task == TaskType::Regression) ? (d6_gate / y_s) : d6_gate;
     Eigen::MatrixXd g1_norm = (cfg.task == TaskType::Regression) ? (d7_neff_gate / y_s) : d7_neff_gate;
 
-    // Exact bijection: simplex theta (pi[0..5], alpha[0..1], gate[0..1], b) -> legacy cons_w
-    auto map_simplex_to_cons = [&](const double pi[6], double a0, double a1, double g0, double g1, double b_norm,
+    // Exact bijection: simplex theta (pi[0..6], alpha[0..1], gate[0..1], b) -> cons_w + cons_w_glt + cons_w_icl
+    auto map_simplex_to_cons = [&](const double pi[7], double a0, double a1, double g0, double g1, double b_norm,
                                    double& out_b, double out_w[6], double& out_glt, double& out_glt_res,
-                                   double& out_gate, double& out_neff_gate) {
-      double pe[6];
-      for (int m = 0; m < 6; ++m) pe[m] = pi[m] * spec_scale[m];
-      double sum_p = pe[0] + pe[1] + pe[2] + pe[3] + pe[4] + pe[5];
-      double sum_p1 = pe[1] + pe[2] + pe[3] + pe[4] + pe[5];
+                                   double& out_icl, double& out_gate, double& out_neff_gate) {
+      double pe[7];
+      for (int m = 0; m < 7; ++m) pe[m] = pi[m] * spec_scale[m];
+      double sum_p = pe[0] + pe[1] + pe[2] + pe[3] + pe[4] + pe[5] + pe[6];
+      double sum_p1 = pe[1] + pe[2] + pe[3] + pe[4] + pe[5] + pe[6];
       out_w[0] = sum_p;
       out_w[1] = sum_p1;
       out_w[2] = pe[2];
@@ -4532,6 +4620,7 @@ private:
       out_w[5] = a0;
       out_glt = pe[5];
       out_glt_res = a1;
+      out_icl = pe[6];
       out_gate = g0;
       out_neff_gate = g1;
       out_b = (cfg.task == TaskType::Regression) ? (b_norm * y_s + (1.0 - sum_p) * y_m) : b_norm;
@@ -4590,7 +4679,7 @@ private:
     };
 
     // Unified Stage-A simplex prior search anchored to Step 3 (includes fine 0.08/0.15 steps & pi_0 SmoothBase mix)
-    double pi_prior[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    double pi_prior[7] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
     if (comp_active[2] || comp_active[3]) {
       const double sd_eff = comp_active[3] ? std::clamp(s3_dir_blend_prior, 0.0, 1.0) : 0.0;
       pi_prior[2] = comp_active[2] ? (1.0 - sd_eff) : 0.0;
@@ -4603,9 +4692,9 @@ private:
     }
     double a_prior[2] = {0.0, 0.0};
 
-    auto make_simplex_ep = [&](const double pi[6], double a0, double a1) -> Eigen::MatrixXd {
+    auto make_simplex_ep = [&](const double pi[7], double a0, double a1) -> Eigen::MatrixXd {
       Eigen::MatrixXd ep = Eigen::MatrixXd::Zero(N, out_dim);
-      for (int m = 0; m < 6; ++m) {
+      for (int m = 0; m < 7; ++m) {
         if (pi[m] != 0.0) ep.noalias() += pi[m] * f_scaled[m];
       }
       if (a0 != 0.0 && comp_active[5]) ep.noalias() += a0 * r0_norm;
@@ -4628,7 +4717,7 @@ private:
     const double min_rel_imp = std::max(1e-12, 1e-5 * std::abs(base_loss));
 
     struct StageASimplexCand {
-      double pi[6];
+      double pi[7];
       double a0;
       double a1;
     };
@@ -4674,7 +4763,7 @@ private:
         }
       }
       if (best_ci >= 0) {
-        for (int m = 0; m < 6; ++m) pi_prior[m] = cands[best_ci].pi[m];
+        for (int m = 0; m < 7; ++m) pi_prior[m] = cands[best_ci].pi[m];
         a_prior[0] = cands[best_ci].a0;
         a_prior[1] = cands[best_ci].a1;
         best_ep = make_simplex_ep(pi_prior, a_prior[0], a_prior[1]);
@@ -4686,11 +4775,11 @@ private:
     for (int sweep = 0; sweep < 2; ++sweep) {
       std::vector<StageASimplexCand> cands;
       cands.reserve(64);
-      for (int m = 0; m < 6; ++m) {
+      for (int m = 0; m < 7; ++m) {
         if (!spec_active[m]) continue;
         for (double a : mix_grid) {
           StageASimplexCand sc;
-          for (int k = 0; k < 6; ++k) sc.pi[k] = (1.0 - a) * pi_prior[k];
+          for (int k = 0; k < 7; ++k) sc.pi[k] = (1.0 - a) * pi_prior[k];
           sc.pi[m] += a;
           sc.a0 = a_prior[0];
           sc.a1 = a_prior[1];
@@ -4704,7 +4793,7 @@ private:
       std::vector<StageASimplexCand> rc;
       for (double a0 : ar_grid) {
         StageASimplexCand sc;
-        for (int k = 0; k < 6; ++k) sc.pi[k] = pi_prior[k];
+        for (int k = 0; k < 7; ++k) sc.pi[k] = pi_prior[k];
         sc.a0 = a0;
         sc.a1 = a_prior[1];
         rc.push_back(sc);
@@ -4716,7 +4805,7 @@ private:
       std::vector<StageASimplexCand> rc;
       for (double a1 : ar_grid) {
         StageASimplexCand sc;
-        for (int k = 0; k < 6; ++k) sc.pi[k] = pi_prior[k];
+        for (int k = 0; k < 7; ++k) sc.pi[k] = pi_prior[k];
         sc.a0 = a_prior[0];
         sc.a1 = a1;
         rc.push_back(sc);
@@ -4725,7 +4814,7 @@ private:
     }
 
     map_simplex_to_cons(pi_prior, a_prior[0], a_prior[1], 0.0, 0.0, 0.0,
-                        cons_bias, cons_w, cons_w_glt, cons_w_glt_res, cons_w_gate, cons_w_neff_gate);
+                        cons_bias, cons_w, cons_w_glt, cons_w_glt_res, cons_w_icl, cons_w_gate, cons_w_neff_gate);
     cons_gate_src = (cons_w[3] > cons_w[2]) ? 3 : 2;
     if (conservative_ext_val) {
       if (out_cons_oob_eta) {
@@ -4778,39 +4867,40 @@ private:
     const double g_lim = (std::isfinite(cfg.blend_gate_max) && cfg.blend_gate_max >= 0.0)
                              ? std::clamp(cfg.blend_gate_max, 0.0, 1.0)
                              : 0.55;
-    const double lo[11] = {b_lo, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -g_lim, -g_lim};
-    const double hi[11] = {b_hi,
+    const double lo[12] = {b_lo, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -g_lim, -g_lim};
+    const double hi[12] = {b_hi,
                            spec_active[0] ? w_hi : 0.0, spec_active[1] ? w_hi : 0.0,
                            spec_active[2] ? w_hi : 0.0, spec_active[3] ? w_hi : 0.0,
                            spec_active[4] ? w_hi : 0.0, spec_active[5] ? w_hi : 0.0,
+                           spec_active[6] ? w_hi : 0.0,
                            comp_active[5] ? w_hi : 0.0, comp_active[7] ? w_hi : 0.0,
-                           comp_active[8] ? g_lim : 0.0, comp_active[9] ? g_lim : 0.0};
+                           comp_active[9] ? g_lim : 0.0, comp_active[10] ? g_lim : 0.0};
 
-    // Assemble unified 10-column matrix pointers for simplex QP (cols 0..5 = f_scaled, 6..7 = r0/r1, 8..9 = g0/g1)
-    const Eigen::MatrixXd* sx_cols[10] = {
-        &f_scaled[0], &f_scaled[1], &f_scaled[2], &f_scaled[3], &f_scaled[4], &f_scaled[5],
+    // Assemble unified 11-column matrix pointers for simplex QP (cols 0..6 = f_scaled, 7..8 = r0/r1, 9..10 = g0/g1)
+    const Eigen::MatrixXd* sx_cols[11] = {
+        &f_scaled[0], &f_scaled[1], &f_scaled[2], &f_scaled[3], &f_scaled[4], &f_scaled[5], &f_scaled[6],
         &r0_norm, &r1_norm, &g0_norm, &g1_norm};
-    const bool sx_act[10] = {
-        spec_active[0], spec_active[1], spec_active[2], spec_active[3], spec_active[4], spec_active[5],
-        comp_active[5], comp_active[7], comp_active[8], comp_active[9]};
-    double w_init[11] = {0.0, pi_prior[0], pi_prior[1], pi_prior[2], pi_prior[3], pi_prior[4], pi_prior[5],
+    const bool sx_act[11] = {
+        spec_active[0], spec_active[1], spec_active[2], spec_active[3], spec_active[4], spec_active[5], spec_active[6],
+        comp_active[5], comp_active[7], comp_active[9], comp_active[10]};
+    double w_init[12] = {0.0, pi_prior[0], pi_prior[1], pi_prior[2], pi_prior[3], pi_prior[4], pi_prior[5], pi_prior[6],
                          a_prior[0], a_prior[1], 0.0, 0.0};
 
-    auto apply_simplex_reg = [&](Eigen::Matrix<double, 11, 11>& H_mat,
-                                 Eigen::Matrix<double, 11, 1>& g_vec,
-                                 const double w_cur[11], double nr_d, double sum_h, double pen_rel) {
+    auto apply_simplex_reg = [&](Eigen::Matrix<double, 12, 12>& H_mat,
+                                 Eigen::Matrix<double, 12, 1>& g_vec,
+                                 const double w_cur[12], double nr_d, double sum_h, double pen_rel) {
       double h_sum_act = 0.0;
       int n_h_act = 0;
-      for (int a = 1; a <= 6; ++a) {
+      for (int a = 1; a <= 7; ++a) {
         if (sx_act[a - 1]) { h_sum_act += H_mat(a, a); ++n_h_act; }
       }
       const double lam_floor = 1e-4 * std::max(1.0, sum_h);
       const double rate = 0.002 + 0.85 / std::sqrt(std::max(16.0, nr_d));
       double h_diag_bar = std::max(lam_floor, (n_h_act > 0) ? (h_sum_act / n_h_act) : 1.0);
-      // Isotropic simplex ridge on full-prediction shares (1..6); per-parameter diagonal scaling on bias, residuals (7..8), and gates (9..10)
+      // Isotropic simplex ridge on full-prediction shares (1..7); per-parameter diagonal scaling on bias, residuals (8..9), and gates (10..11)
       double lam_bar = pen_rel * h_diag_bar * rate;
       double lam_sum = 0.25 * lam_bar;
-      double sum_pi = w_cur[1] + w_cur[2] + w_cur[3] + w_cur[4] + w_cur[5] + w_cur[6];
+      double sum_pi = w_cur[1] + w_cur[2] + w_cur[3] + w_cur[4] + w_cur[5] + w_cur[6] + w_cur[7];
 
       if (cfg.task == TaskType::Multiclass) {
         H_mat(0, 0) += 1.0;
@@ -4819,54 +4909,54 @@ private:
         H_mat(0, 0) += lam0;
         g_vec(0) += lam0 * w_cur[0];
       }
-      for (int a = 1; a <= 6; ++a) {
+      for (int a = 1; a <= 7; ++a) {
         double w_tgt = (cfg.blend_prior_mode == 1) ? 0.0 : w_init[a];
         H_mat(a, a) += lam_bar;
         g_vec(a) += lam_bar * (w_cur[a] - w_tgt);
         if (sx_act[a - 1]) {
           g_vec(a) += lam_sum * (sum_pi - 1.0);
-          for (int b = 1; b <= 6; ++b) {
+          for (int b = 1; b <= 7; ++b) {
             if (sx_act[b - 1]) H_mat(a, b) += lam_sum;
           }
         }
       }
-      for (int a = 7; a <= 8; ++a) {
+      for (int a = 8; a <= 9; ++a) {
         double w_tgt = (cfg.blend_prior_mode == 1) ? 0.0 : w_init[a];
         double lam_a = pen_rel * std::max(H_mat(a, a), lam_floor) * rate;
         H_mat(a, a) += lam_a;
         g_vec(a) += lam_a * (w_cur[a] - w_tgt);
       }
-      for (int a = 9; a <= 10; ++a) {
+      for (int a = 10; a <= 11; ++a) {
         double lam_a = 2.0 * pen_rel * std::max(H_mat(a, a), lam_floor) * rate;
         H_mat(a, a) += lam_a;
         g_vec(a) += lam_a * w_cur[a];
       }
     };
 
-    auto solve_reg_from_gram = [&](const Eigen::Matrix<double, 11, 11>& H_base,
-                                   const Eigen::Matrix<double, 11, 1>& g_base,
+    auto solve_reg_from_gram = [&](const Eigen::Matrix<double, 12, 12>& H_base,
+                                   const Eigen::Matrix<double, 12, 1>& g_base,
                                    double nr_d, double pen_rel,
-                                   double w_out[11]) {
-      for (int a = 0; a < 11; ++a) w_out[a] = w_init[a];
+                                   double w_out[12]) {
+      for (int a = 0; a < 12; ++a) w_out[a] = w_init[a];
       if (nr_d < 10.0) return;
-      Eigen::Matrix<double, 11, 11> H_mat = H_base;
-      Eigen::Matrix<double, 11, 1> w_eig;
-      for (int a = 0; a < 11; ++a) w_eig(a) = w_out[a];
-      Eigen::Matrix<double, 11, 1> g_vec = H_base * w_eig - g_base;
+      Eigen::Matrix<double, 12, 12> H_mat = H_base;
+      Eigen::Matrix<double, 12, 1> w_eig;
+      for (int a = 0; a < 12; ++a) w_eig(a) = w_out[a];
+      Eigen::Matrix<double, 12, 1> g_vec = H_base * w_eig - g_base;
       apply_simplex_reg(H_mat, g_vec, w_out, nr_d, nr_d, pen_rel);
-      double w_new[11];
-      math::solve_box_qp(11, H_mat.data(), g_vec.data(), w_out, lo, hi, w_new, 200);
-      for (int a = 0; a < 11; ++a) w_out[a] = w_new[a];
+      double w_new[12];
+      math::solve_box_qp(12, H_mat.data(), g_vec.data(), w_out, lo, hi, w_new, 200);
+      for (int a = 0; a < 12; ++a) w_out[a] = w_new[a];
     };
 
     // Weighted median intercept helper for MAE objective
-    auto weighted_median_shift = [&](const std::vector<int>& rows, const double w_cur[11]) -> double {
+    auto weighted_median_shift = [&](const std::vector<int>& rows, const double w_cur[12]) -> double {
       std::vector<std::pair<double, double>> rw;
       rw.reserve(rows.size());
       double sw = 0.0;
       for (int idx : rows) {
         double pred = 0.0;
-        for (int m = 0; m < 10; ++m) {
+        for (int m = 0; m < 11; ++m) {
           if (sx_act[m] && w_cur[m + 1] != 0.0) pred += w_cur[m + 1] * (*sx_cols[m])(idx, 0);
         }
         double wi = sample_weight ? sample_weight[idx] : 1.0;
@@ -4883,19 +4973,19 @@ private:
       return std::clamp(rw.back().first, b_lo, b_hi);
     };
 
-    auto solve_mae_fold = [&](const std::vector<int>& rows, double pen_rel, double w_out[11]) {
-      for (int a = 0; a < 11; ++a) w_out[a] = w_init[a];
+    auto solve_mae_fold = [&](const std::vector<int>& rows, double pen_rel, double w_out[12]) {
+      for (int a = 0; a < 12; ++a) w_out[a] = w_init[a];
       int nr = static_cast<int>(rows.size());
       if (nr < 10) return;
       for (int irls = 0; irls < 6; ++irls) {
-        Eigen::Matrix<double, 11, 11> H_base = Eigen::Matrix<double, 11, 11>::Zero();
-        Eigen::Matrix<double, 11, 1> g_base = Eigen::Matrix<double, 11, 1>::Zero();
+        Eigen::Matrix<double, 12, 12> H_base = Eigen::Matrix<double, 12, 12>::Zero();
+        Eigen::Matrix<double, 12, 1> g_base = Eigen::Matrix<double, 12, 1>::Zero();
         double sw_tot = 0.0;
         for (int idx : rows) {
-          double x[11];
+          double x[12];
           x[0] = 1.0;
           double pred = w_out[0];
-          for (int m = 0; m < 10; ++m) {
+          for (int m = 0; m < 11; ++m) {
             x[m + 1] = sx_act[m] ? (*sx_cols[m])(idx, 0) : 0.0;
             pred += w_out[m + 1] * x[m + 1];
           }
@@ -4903,19 +4993,19 @@ private:
           double wi = base_wi / std::max(std::abs(pred - y_norm[idx]), 0.05);
           sw_tot += wi;
           double yi = y_norm[idx];
-          for (int a = 0; a < 11; ++a) {
+          for (int a = 0; a < 12; ++a) {
             g_base(a) += wi * yi * x[a];
-            for (int b = a; b < 11; ++b) {
+            for (int b = a; b < 12; ++b) {
               double hv = wi * x[a] * x[b];
               H_base(a, b) += hv;
               if (a != b) H_base(b, a) += hv;
             }
           }
         }
-        double w_next[11];
+        double w_next[12];
         solve_reg_from_gram(H_base, g_base, sw_tot, pen_rel, w_next);
         double d2 = 0.0;
-        for (int a = 0; a < 11; ++a) {
+        for (int a = 0; a < 12; ++a) {
           double d = w_next[a] - w_out[a];
           d2 += d * d;
           w_out[a] = w_next[a];
@@ -4925,9 +5015,9 @@ private:
       w_out[0] = weighted_median_shift(rows, w_out);
     };
 
-    int act_m[10] = {};
+    int act_m[11] = {};
     int M_act = 0;
-    for (int m = 0; m < 10; ++m) {
+    for (int m = 0; m < 11; ++m) {
       if (sx_act[m]) act_m[M_act++] = m;
     }
     std::vector<double> flat_comp;
@@ -4953,8 +5043,8 @@ private:
       }
     }
 
-    auto solve_cls_fold = [&](const std::vector<int>& rows, double pen_rel, bool allow_block_par, double w_out[11]) {
-      for (int a = 0; a < 11; ++a) w_out[a] = w_init[a];
+    auto solve_cls_fold = [&](const std::vector<int>& rows, double pen_rel, bool allow_block_par, double w_out[12]) {
+      for (int a = 0; a < 12; ++a) w_out[a] = w_init[a];
       int nr = static_cast<int>(rows.size());
       if (nr < 10 || M_act == 0) return;
 
@@ -4963,12 +5053,12 @@ private:
       const bool par_blk = allow_block_par && (nr >= 16384) && (n_blk >= 2);
       const size_t row_stride = static_cast<size_t>(out_dim) * static_cast<size_t>(M_act);
 
-      std::vector<Eigen::Matrix<double, 11, 11>> blk_H(n_blk);
-      std::vector<Eigen::Matrix<double, 11, 1>> blk_g(n_blk);
+      std::vector<Eigen::Matrix<double, 12, 12>> blk_H(n_blk);
+      std::vector<Eigen::Matrix<double, 12, 1>> blk_g(n_blk);
       std::vector<double> blk_sh(n_blk, 0.0);
 
       for (int it = 0; it < 12; ++it) {
-        double wa[10];
+        double wa[11];
         for (int u = 0; u < M_act; ++u) wa[u] = w_out[act_m[u] + 1];
 
 #ifdef _OPENMP
@@ -4977,10 +5067,10 @@ private:
         for (int bi = 0; bi < n_blk; ++bi) {
           int k0 = bi * kBlk;
           int k1 = std::min(nr, k0 + kBlk);
-          double H_loc[10][10] = {};
-          double g_loc[10] = {};
+          double H_loc[11][11] = {};
+          double g_loc[11] = {};
           double H00 = 0.0, g0 = 0.0;
-          double H0_row[10] = {};
+          double H0_row[11] = {};
           double sh = 0.0;
           double e_st[32], p_st[32];
           std::vector<double> e_heap, p_heap;
@@ -4994,7 +5084,7 @@ private:
           }
 
           if (cfg.task == TaskType::Multiclass) {
-            double p_dot[10], df[10];
+            double p_dot[11], df[11];
             for (int k = k0; k < k1; ++k) {
               const int idx = rows[k];
               const double wi = sample_weight ? sample_weight[idx] : 1.0;
@@ -5059,8 +5149,8 @@ private:
             }
           }
 
-          Eigen::Matrix<double, 11, 11> Hb = Eigen::Matrix<double, 11, 11>::Zero();
-          Eigen::Matrix<double, 11, 1> gb = Eigen::Matrix<double, 11, 1>::Zero();
+          Eigen::Matrix<double, 12, 12> Hb = Eigen::Matrix<double, 12, 12>::Zero();
+          Eigen::Matrix<double, 12, 1> gb = Eigen::Matrix<double, 12, 1>::Zero();
           if (cfg.task == TaskType::Binary) {
             Hb(0, 0) = H00;
             gb(0) = g0;
@@ -5084,8 +5174,8 @@ private:
           blk_sh[bi] = sh;
         }
 
-        Eigen::Matrix<double, 11, 11> H_mat = Eigen::Matrix<double, 11, 11>::Zero();
-        Eigen::Matrix<double, 11, 1> g_vec = Eigen::Matrix<double, 11, 1>::Zero();
+        Eigen::Matrix<double, 12, 12> H_mat = Eigen::Matrix<double, 12, 12>::Zero();
+        Eigen::Matrix<double, 12, 1> g_vec = Eigen::Matrix<double, 12, 1>::Zero();
         double sum_h = 0.0;
         for (int bi = 0; bi < n_blk; ++bi) {
           H_mat += blk_H[bi];
@@ -5093,10 +5183,10 @@ private:
           sum_h += blk_sh[bi];
         }
         apply_simplex_reg(H_mat, g_vec, w_out, static_cast<double>(nr), sum_h, pen_rel);
-        double w_new[11];
-        math::solve_box_qp(11, H_mat.data(), g_vec.data(), w_out, lo, hi, w_new, 200);
+        double w_new[12];
+        math::solve_box_qp(12, H_mat.data(), g_vec.data(), w_out, lo, hi, w_new, 200);
         double step_sq = 0.0;
-        for (int a = 0; a < 11; ++a) {
+        for (int a = 0; a < 12; ++a) {
           double d = w_new[a] - w_out[a];
           step_sq += d * d;
           w_out[a] = w_new[a];
@@ -5117,37 +5207,37 @@ private:
         for (int pf = 0; pf < total_cv; ++pf) {
           int pi = pf / K_cv;
           int f = pf % K_cv;
-          double wf[11];
+          double wf[12];
           solve_mae_fold(tr_r[f], pen_grid[pi], wf);
           for (int idx : va_r[f]) {
             double ev = wf[0];
-            for (int m = 0; m < 10; ++m) {
+            for (int m = 0; m < 11; ++m) {
               if (sx_act[m] && wf[m + 1] != 0.0) ev += wf[m + 1] * (*sx_cols[m])(idx, 0);
             }
             cv_etas[pi](idx, 0) = ev;
           }
         }
       } else {
-        std::vector<Eigen::Matrix<double, 11, 11>> H_f(K_cv, Eigen::Matrix<double, 11, 11>::Zero());
-        std::vector<Eigen::Matrix<double, 11, 1>> g_f(K_cv, Eigen::Matrix<double, 11, 1>::Zero());
+        std::vector<Eigen::Matrix<double, 12, 12>> H_f(K_cv, Eigen::Matrix<double, 12, 12>::Zero());
+        std::vector<Eigen::Matrix<double, 12, 1>> g_f(K_cv, Eigen::Matrix<double, 12, 1>::Zero());
         std::vector<double> w_f(K_cv, 0.0);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 1) if (K_cv >= 2 && N >= 256)
 #endif
         for (int f = 0; f < K_cv; ++f) {
-          Eigen::Matrix<double, 11, 11> Hf = Eigen::Matrix<double, 11, 11>::Zero();
-          Eigen::Matrix<double, 11, 1> gf = Eigen::Matrix<double, 11, 1>::Zero();
+          Eigen::Matrix<double, 12, 12> Hf = Eigen::Matrix<double, 12, 12>::Zero();
+          Eigen::Matrix<double, 12, 1> gf = Eigen::Matrix<double, 12, 1>::Zero();
           double wf = 0.0;
           for (int idx : va_r[f]) {
             double wi = sample_weight ? sample_weight[idx] : 1.0;
             wf += wi;
-            double x[11];
+            double x[12];
             x[0] = 1.0;
-            for (int m = 0; m < 10; ++m) x[m + 1] = sx_act[m] ? (*sx_cols[m])(idx, 0) : 0.0;
+            for (int m = 0; m < 11; ++m) x[m + 1] = sx_act[m] ? (*sx_cols[m])(idx, 0) : 0.0;
             double yi = y_norm[idx];
-            for (int a = 0; a < 11; ++a) {
+            for (int a = 0; a < 12; ++a) {
               gf(a) += wi * yi * x[a];
-              for (int b = a; b < 11; ++b) {
+              for (int b = a; b < 12; ++b) {
                 double hv = wi * x[a] * x[b];
                 Hf(a, b) += hv;
                 if (a != b) Hf(b, a) += hv;
@@ -5156,8 +5246,8 @@ private:
           }
           H_f[f] = Hf; g_f[f] = gf; w_f[f] = wf;
         }
-        Eigen::Matrix<double, 11, 11> H_tot = Eigen::Matrix<double, 11, 11>::Zero();
-        Eigen::Matrix<double, 11, 1> g_tot = Eigen::Matrix<double, 11, 1>::Zero();
+        Eigen::Matrix<double, 12, 12> H_tot = Eigen::Matrix<double, 12, 12>::Zero();
+        Eigen::Matrix<double, 12, 1> g_tot = Eigen::Matrix<double, 12, 1>::Zero();
         double w_tot = 0.0;
         for (int f = 0; f < K_cv; ++f) { H_tot += H_f[f]; g_tot += g_f[f]; w_tot += w_f[f]; }
 #ifdef _OPENMP
@@ -5166,12 +5256,12 @@ private:
         for (int pf = 0; pf < total_cv; ++pf) {
           int pi = pf / K_cv;
           int f = pf % K_cv;
-          double wf[11];
+          double wf[12];
           double nr_tr = sample_weight ? (w_tot - w_f[f]) : static_cast<double>(tr_r[f].size());
           solve_reg_from_gram(H_tot - H_f[f], g_tot - g_f[f], nr_tr, pen_grid[pi], wf);
           for (int idx : va_r[f]) {
             double ev = wf[0];
-            for (int m = 0; m < 10; ++m) {
+            for (int m = 0; m < 11; ++m) {
               if (sx_act[m] && wf[m + 1] != 0.0) ev += wf[m + 1] * (*sx_cols[m])(idx, 0);
             }
             cv_etas[pi](idx, 0) = ev;
@@ -5189,11 +5279,11 @@ private:
           }
         }
         if (best_pi >= 0) {
-          double w_fin[11];
+          double w_fin[12];
           solve_reg_from_gram(H_tot, g_tot, sample_weight ? w_tot : static_cast<double>(N),
                               pen_grid[best_pi], w_fin);
-          map_simplex_to_cons(w_fin + 1, w_fin[7], w_fin[8], w_fin[9], w_fin[10], w_fin[0],
-                              cons_bias, cons_w, cons_w_glt, cons_w_glt_res, cons_w_gate, cons_w_neff_gate);
+          map_simplex_to_cons(w_fin + 1, w_fin[8], w_fin[9], w_fin[10], w_fin[11], w_fin[0],
+                              cons_bias, cons_w, cons_w_glt, cons_w_glt_res, cons_w_icl, cons_w_gate, cons_w_neff_gate);
           cons_gate_src = (cons_w[3] > cons_w[2]) ? 3 : 2;
           if (out_cons_oob_eta) *out_cons_oob_eta = cv_etas[best_pi].array() * y_s + y_m;
           return;
@@ -5215,10 +5305,10 @@ private:
       if (best_pi >= 0) {
         std::vector<int> all_rows(N);
         std::iota(all_rows.begin(), all_rows.end(), 0);
-        double w_fin[11];
+        double w_fin[12];
         solve_mae_fold(all_rows, pen_grid[best_pi], w_fin);
-        map_simplex_to_cons(w_fin + 1, w_fin[7], w_fin[8], w_fin[9], w_fin[10], w_fin[0],
-                            cons_bias, cons_w, cons_w_glt, cons_w_glt_res, cons_w_gate, cons_w_neff_gate);
+        map_simplex_to_cons(w_fin + 1, w_fin[8], w_fin[9], w_fin[10], w_fin[11], w_fin[0],
+                            cons_bias, cons_w, cons_w_glt, cons_w_glt_res, cons_w_icl, cons_w_gate, cons_w_neff_gate);
         cons_gate_src = (cons_w[3] > cons_w[2]) ? 3 : 2;
         if (out_cons_oob_eta) *out_cons_oob_eta = cv_etas[best_pi].array() * y_s + y_m;
         return;
@@ -5234,9 +5324,9 @@ private:
     for (int pf = 0; pf < total_cv; ++pf) {
       int pi = pf / K_cv;
       int f = pf % K_cv;
-      double wf[11];
+      double wf[12];
       solve_cls_fold(tr_r[f], pen_grid[pi], false, wf);
-      double fwa[10];
+      double fwa[11];
       for (int u = 0; u < M_act; ++u) fwa[u] = wf[act_m[u] + 1];
       for (int idx : va_r[f]) {
         const double* row_f = (M_act > 0) ? (flat_comp.data() + static_cast<size_t>(idx) * eval_row_stride) : nullptr;
@@ -5273,10 +5363,10 @@ private:
     if (best_pen > 0.0) {
       std::vector<int> all_rows(N);
       std::iota(all_rows.begin(), all_rows.end(), 0);
-      double w_fin[11];
+      double w_fin[12];
       solve_cls_fold(all_rows, best_pen, true, w_fin);
-      map_simplex_to_cons(w_fin + 1, w_fin[7], w_fin[8], w_fin[9], w_fin[10], w_fin[0],
-                          cons_bias, cons_w, cons_w_glt, cons_w_glt_res, cons_w_gate, cons_w_neff_gate);
+      map_simplex_to_cons(w_fin + 1, w_fin[8], w_fin[9], w_fin[10], w_fin[11], w_fin[0],
+                          cons_bias, cons_w, cons_w_glt, cons_w_glt_res, cons_w_icl, cons_w_gate, cons_w_neff_gate);
       cons_gate_src = (cons_w[3] > cons_w[2]) ? 3 : 2;
       if (out_cons_oob_eta) *out_cons_oob_eta = std::move(cv_etas[best_pi]);
     } else if (out_cons_oob_eta) {
@@ -5293,6 +5383,7 @@ private:
                          const Eigen::MatrixXd& d5_reftrees,
                          const Eigen::MatrixXd& d_glt,
                          const Eigen::MatrixXd& d_glt_res,
+                         const Eigen::MatrixXd& d_icl,
                          double s3_dir_blend_prior,
                          const Eigen::VectorXd& train_tree_std,
                          const Eigen::VectorXd& train_glt_neff,
@@ -5304,7 +5395,7 @@ private:
                          int ext_k_cv = -1) {
     if (!eval_rows_ptr || conservative_ext_val || static_cast<int>(eval_rows_ptr->size()) >= N ||
         eval_rows_ptr->empty()) {
-      fit_consolidation_core(N, y_raw, d0_base, d1_trees, d2_res_nn, d3_dir_nn, d4_obv, d5_reftrees, d_glt, d_glt_res,
+      fit_consolidation_core(N, y_raw, d0_base, d1_trees, d2_res_nn, d3_dir_nn, d4_obv, d5_reftrees, d_glt, d_glt_res, d_icl,
                              s3_dir_blend_prior, train_tree_std, train_glt_neff,
                              out_cons_oob_eta, sample_weight, conservative_ext_val,
                              ext_fold_of, ext_k_cv);
@@ -5351,7 +5442,7 @@ private:
     fit_consolidation_core(n_ev, y_ev.data(),
                            compact_m(d0_base), compact_m(d1_trees), compact_m(d2_res_nn),
                            compact_m(d3_dir_nn), compact_m(d4_obv), compact_m(d5_reftrees),
-                           compact_m(d_glt), compact_m(d_glt_res), s3_dir_blend_prior,
+                           compact_m(d_glt), compact_m(d_glt_res), compact_m(d_icl), s3_dir_blend_prior,
                            compact_v(train_tree_std), compact_v(train_glt_neff),
                            &cons_ev_eta, sample_weight ? sw_ev.data() : nullptr, false,
                            (ev_k_cv >= 2) ? &ev_fold_of : nullptr, ev_k_cv);
@@ -5359,7 +5450,7 @@ private:
     if (out_cons_oob_eta) {
       *out_cons_oob_eta = cons_w[0] * d0_base + cons_w[1] * d1_trees + cons_w[2] * d2_res_nn +
                           cons_w[3] * d3_dir_nn + cons_w[4] * d4_obv + cons_w[5] * d5_reftrees +
-                          cons_w_glt * d_glt + cons_w_glt_res * d_glt_res;
+                          cons_w_glt * d_glt + cons_w_glt_res * d_glt_res + cons_w_icl * d_icl;
       if (use_consolidation && std::abs(cons_w_gate) > 1e-9 && train_tree_std.size() == N) {
         Eigen::VectorXd u_g = compute_uncertainty_gate(train_tree_std);
         const Eigen::MatrixXd& g_src = (cons_gate_src == 3) ? d3_dir_nn : d2_res_nn;

@@ -456,10 +456,14 @@ static inline void eval_fused_silu_skip_rmsnorm_r(
     float* __restrict__ dst_h, int h_ld,
     float* __restrict__ dst_nr, int nr_ld,
     int B, int H, float inv_H_f,
-    const float* __restrict__ alpha_h = nullptr) noexcept {
+    const float* __restrict__ alpha_h = nullptr,
+    const float* __restrict__ g_in = nullptr, int g_ld = 0,
+    const float* __restrict__ bias_g_k = nullptr,
+    const float* __restrict__ glu_beta_h = nullptr) noexcept {
   constexpr int kTile = 64;
   alignas(64) float ms[kTile];
   alignas(64) float inv_r[kTile];
+  const bool use_glu = (g_in != nullptr && bias_g_k != nullptr && glu_beta_h != nullptr);
   for (int b0 = 0; b0 < B; b0 += kTile) {
     const int bt = std::min(kTile, B - b0);
     std::memset(ms, 0, static_cast<size_t>(bt) * sizeof(float));
@@ -503,14 +507,35 @@ static inline void eval_fused_silu_skip_rmsnorm_r(
       for (int c = 0; c < H; ++c) {
         const float bk = bias_k[c];
         const float al = alpha_h ? alpha_h[c] : 1.0f;
+        const float bgk = use_glu ? bias_g_k[c] : 0.0f;
+        const float mu = use_glu ? (1.0f / (1.0f + std::exp(-std::clamp(glu_beta_h[c], -10.0f, 10.0f)))) : 0.0f;
+        const float om_mu = 1.0f - mu;
         const float* __restrict__ ac = a_in + static_cast<size_t>(c) * static_cast<size_t>(a_ld) + b0;
+        const float* __restrict__ gcol = use_glu ? (g_in + static_cast<size_t>(c) * static_cast<size_t>(g_ld) + b0) : nullptr;
         const float* __restrict__ pc = prev_skip + static_cast<size_t>(c) * static_cast<size_t>(prev_ld) + b0;
         float* __restrict__ hc = dst_h + static_cast<size_t>(c) * static_cast<size_t>(h_ld) + b0;
         int t = 0;
 #if defined(__aarch64__)
         const float32x4_t vbk = vdupq_n_f32(bk);
         const float32x4_t vhalf = vdupq_n_f32(0.5f);
-        if (alpha_h) {
+        if (use_glu) {
+          const float32x4_t val = vdupq_n_f32(al);
+          const float32x4_t vone = vdupq_n_f32(1.0f);
+          const float32x4_t vbgk = vdupq_n_f32(bgk);
+          const float32x4_t vmu = vdupq_n_f32(mu);
+          const float32x4_t vom_mu = vdupq_n_f32(om_mu);
+          for (; t + 3 < bt; t += 4) {
+            float32x4_t zv = vaddq_f32(vld1q_f32(ac + t), vbk);
+            float32x4_t sg = vfast_sigmoid_clamped20_f32(zv);
+            float32x4_t av = alpha_h ? vfmaq_f32(zv, val, vmulq_f32(zv, vsubq_f32(sg, vone))) : vmulq_f32(zv, sg);
+            float32x4_t gv = vaddq_f32(vld1q_f32(gcol + t), vbgk);
+            float32x4_t sgg = vfast_sigmoid_clamped20_f32(gv);
+            float32x4_t sv = vfmaq_f32(vmulq_f32(vom_mu, av), vmu, vmulq_f32(vmulq_f32(gv, sgg), zv));
+            float32x4_t hv = vfmaq_f32(sv, vld1q_f32(pc + t), vhalf);
+            vst1q_f32(hc + t, hv);
+            vst1q_f32(ms + t, vfmaq_f32(vld1q_f32(ms + t), hv, hv));
+          }
+        } else if (alpha_h) {
           const float32x4_t val = vdupq_n_f32(al);
           const float32x4_t vone = vdupq_n_f32(1.0f);
           for (; t + 3 < bt; t += 4) {
@@ -535,6 +560,11 @@ static inline void eval_fused_silu_skip_rmsnorm_r(
           float z = ac[t] + bk;
           float sg = fast_sigmoid_clamped20(z);
           float s = alpha_h ? (z + al * z * (sg - 1.0f)) : (z * sg);
+          if (use_glu) {
+            float g = gcol[t] + bgk;
+            float sgg = fast_sigmoid_clamped20(g);
+            s = om_mu * s + mu * ((g * sgg) * z);
+          }
           float h = s + 0.5f * pc[t];
           hc[t] = h;
           ms[t] += h * h;
@@ -564,7 +594,7 @@ static inline void eval_fused_silu_skip_rmsnorm_r(
   }
 }
 
-// Fused last-layer inference: dst = silu(A + B) * (1 + Gamma) + Beta + 0.5 * prev_skip (or without FiLM)
+// Fused last-layer inference: dst = silu_or_swiglu(A + B, G + B_g) * (1 + Gamma) + Beta + 0.5 * prev_skip
 static inline void eval_fused_last_silu_film_skip(
     float* __restrict__ a_inout, int a_ld,
     const float* __restrict__ prev_skip, int prev_ld,
@@ -572,12 +602,20 @@ static inline void eval_fused_last_silu_film_skip(
     const float* __restrict__ gamma_b, int g_ld,
     const float* __restrict__ beta_b, int b_ld,
     int B, int H,
-    const float* __restrict__ alpha_h = nullptr) noexcept {
+    const float* __restrict__ alpha_h = nullptr,
+    const float* __restrict__ g_in = nullptr, int gin_ld = 0,
+    const float* __restrict__ bias_g_k = nullptr,
+    const float* __restrict__ glu_beta_h = nullptr) noexcept {
+  const bool use_glu = (g_in != nullptr && bias_g_k != nullptr && glu_beta_h != nullptr);
   if (gamma_b != nullptr) {
     for (int c = 0; c < H; ++c) {
       const float bk = bias_k[c];
       const float al = alpha_h ? alpha_h[c] : 1.0f;
+      const float bgk = use_glu ? bias_g_k[c] : 0.0f;
+      const float mu = use_glu ? (1.0f / (1.0f + std::exp(-std::clamp(glu_beta_h[c], -10.0f, 10.0f)))) : 0.0f;
+      const float om_mu = 1.0f - mu;
       float* __restrict__ ac = a_inout + static_cast<size_t>(c) * static_cast<size_t>(a_ld);
+      const float* __restrict__ gcol = use_glu ? (g_in + static_cast<size_t>(c) * static_cast<size_t>(gin_ld)) : nullptr;
       const float* __restrict__ pc = prev_skip + static_cast<size_t>(c) * static_cast<size_t>(prev_ld);
       const float* __restrict__ gc = gamma_b + static_cast<size_t>(c) * static_cast<size_t>(g_ld);
       const float* __restrict__ bc = beta_b + static_cast<size_t>(c) * static_cast<size_t>(b_ld);
@@ -586,7 +624,23 @@ static inline void eval_fused_last_silu_film_skip(
       const float32x4_t vbk = vdupq_n_f32(bk);
       const float32x4_t vone = vdupq_n_f32(1.0f);
       const float32x4_t vhalf = vdupq_n_f32(0.5f);
-      if (alpha_h) {
+      if (use_glu) {
+        const float32x4_t val = vdupq_n_f32(al);
+        const float32x4_t vbgk = vdupq_n_f32(bgk);
+        const float32x4_t vmu = vdupq_n_f32(mu);
+        const float32x4_t vom_mu = vdupq_n_f32(om_mu);
+        for (; i + 3 < B; i += 4) {
+          float32x4_t zv = vaddq_f32(vld1q_f32(ac + i), vbk);
+          float32x4_t sg = vfast_sigmoid_clamped20_f32(zv);
+          float32x4_t av = alpha_h ? vfmaq_f32(zv, val, vmulq_f32(zv, vsubq_f32(sg, vone))) : vmulq_f32(zv, sg);
+          float32x4_t gv = vaddq_f32(vld1q_f32(gcol + i), vbgk);
+          float32x4_t sgg = vfast_sigmoid_clamped20_f32(gv);
+          float32x4_t sv = vfmaq_f32(vmulq_f32(vom_mu, av), vmu, vmulq_f32(vmulq_f32(gv, sgg), zv));
+          float32x4_t hv = vfmaq_f32(vld1q_f32(bc + i), sv, vaddq_f32(vone, vld1q_f32(gc + i)));
+          hv = vfmaq_f32(hv, vld1q_f32(pc + i), vhalf);
+          vst1q_f32(ac + i, hv);
+        }
+      } else if (alpha_h) {
         const float32x4_t val = vdupq_n_f32(al);
         for (; i + 3 < B; i += 4) {
           float32x4_t zv = vaddq_f32(vld1q_f32(ac + i), vbk);
@@ -610,6 +664,11 @@ static inline void eval_fused_last_silu_film_skip(
         float z = ac[i] + bk;
         float sg = fast_sigmoid_clamped20(z);
         float s = alpha_h ? (z + al * z * (sg - 1.0f)) : (z * sg);
+        if (use_glu) {
+          float g = gcol[i] + bgk;
+          float sgg = fast_sigmoid_clamped20(g);
+          s = om_mu * s + mu * ((g * sgg) * z);
+        }
         ac[i] = s * (1.0f + gc[i]) + bc[i] + 0.5f * pc[i];
       }
     }
@@ -617,13 +676,32 @@ static inline void eval_fused_last_silu_film_skip(
     for (int c = 0; c < H; ++c) {
       const float bk = bias_k[c];
       const float al = alpha_h ? alpha_h[c] : 1.0f;
+      const float bgk = use_glu ? bias_g_k[c] : 0.0f;
+      const float mu = use_glu ? (1.0f / (1.0f + std::exp(-std::clamp(glu_beta_h[c], -10.0f, 10.0f)))) : 0.0f;
+      const float om_mu = 1.0f - mu;
       float* __restrict__ ac = a_inout + static_cast<size_t>(c) * static_cast<size_t>(a_ld);
+      const float* __restrict__ gcol = use_glu ? (g_in + static_cast<size_t>(c) * static_cast<size_t>(gin_ld)) : nullptr;
       const float* __restrict__ pc = prev_skip + static_cast<size_t>(c) * static_cast<size_t>(prev_ld);
       int i = 0;
 #if defined(__aarch64__)
       const float32x4_t vbk = vdupq_n_f32(bk);
       const float32x4_t vhalf = vdupq_n_f32(0.5f);
-      if (alpha_h) {
+      if (use_glu) {
+        const float32x4_t val = vdupq_n_f32(al);
+        const float32x4_t vone = vdupq_n_f32(1.0f);
+        const float32x4_t vbgk = vdupq_n_f32(bgk);
+        const float32x4_t vmu = vdupq_n_f32(mu);
+        const float32x4_t vom_mu = vdupq_n_f32(om_mu);
+        for (; i + 3 < B; i += 4) {
+          float32x4_t zv = vaddq_f32(vld1q_f32(ac + i), vbk);
+          float32x4_t sg = vfast_sigmoid_clamped20_f32(zv);
+          float32x4_t av = alpha_h ? vfmaq_f32(zv, val, vmulq_f32(zv, vsubq_f32(sg, vone))) : vmulq_f32(zv, sg);
+          float32x4_t gv = vaddq_f32(vld1q_f32(gcol + i), vbgk);
+          float32x4_t sgg = vfast_sigmoid_clamped20_f32(gv);
+          float32x4_t sv = vfmaq_f32(vmulq_f32(vom_mu, av), vmu, vmulq_f32(vmulq_f32(gv, sgg), zv));
+          vst1q_f32(ac + i, vfmaq_f32(sv, vld1q_f32(pc + i), vhalf));
+        }
+      } else if (alpha_h) {
         const float32x4_t val = vdupq_n_f32(al);
         const float32x4_t vone = vdupq_n_f32(1.0f);
         for (; i + 3 < B; i += 4) {
@@ -644,6 +722,11 @@ static inline void eval_fused_last_silu_film_skip(
         float z = ac[i] + bk;
         float sg = fast_sigmoid_clamped20(z);
         float s = alpha_h ? (z + al * z * (sg - 1.0f)) : (z * sg);
+        if (use_glu) {
+          float g = gcol[i] + bgk;
+          float sgg = fast_sigmoid_clamped20(g);
+          s = om_mu * s + mu * ((g * sgg) * z);
+        }
         ac[i] = s + 0.5f * pc[i];
       }
     }
@@ -665,12 +748,13 @@ struct EvalThreadScratch {
   std::vector<float> buf0;        // chunk_ld * H
   std::vector<float> buf1;        // chunk_ld * H
   std::vector<float> buf2;        // chunk_ld * H
+  std::vector<float> buf_g;       // chunk_ld * H (when use_glu)
   std::vector<float> eta_k;       // K * chunk * out_dim
   std::vector<double> h_sum;      // chunk * H (only if out_h_raw || q_nn_use > 0)
   std::vector<double> z_chunk;    // chunk * q_nn_use
 
   void ensure(int chunk, int chunk_ld, int K, int H, int d_in, int n_per, int k_freq, int d_proj,
-              int out_dim, bool use_film, bool need_h, int q_nn_use) {
+              int out_dim, bool use_film, bool need_h, int q_nn_use, bool use_glu = false) {
     auto grow_f = [](std::vector<float>& v, size_t need) {
       if (v.size() < need) v.resize(need);
     };
@@ -692,6 +776,7 @@ struct EvalThreadScratch {
     grow_f(buf0, bh);
     grow_f(buf1, bh);
     grow_f(buf2, bh);
+    if (use_glu) grow_f(buf_g, bh);
     grow_f(eta_k, static_cast<size_t>(K) * static_cast<size_t>(chunk) * static_cast<size_t>(out_dim));
     if (need_h) {
       grow_d(h_sum, static_cast<size_t>(chunk) * static_cast<size_t>(H));
@@ -773,12 +858,17 @@ static inline void train_fused_silu_skip_rmsnorm_drop_r_fwd(
     uint32_t drop_thresh24, float inv_keep,
     uint64_t batch_salt, uint32_t layer_tag, uint32_t k_id,
     const float* __restrict__ alpha_h = nullptr,
-    float* __restrict__ dst_z = nullptr, int z_ld = 0) noexcept {
+    float* __restrict__ dst_z = nullptr, int z_ld = 0,
+    float* __restrict__ g_inout = nullptr, int g_ld = 0,
+    const float* __restrict__ bias_g_k = nullptr,
+    const float* __restrict__ glu_beta_h = nullptr,
+    float* __restrict__ dst_sig_g = nullptr, int sg_ld = 0) noexcept {
   constexpr int kTile = 64;
   alignas(64) float ms[kTile];
   alignas(64) float inv_r[kTile];
   alignas(64) uint32_t rs[kTile];
   const uint32_t base_l = (drop_thresh24 > 0u) ? lowbias32_base(batch_salt, layer_tag) : 0u;
+  const bool use_glu = (g_inout != nullptr && bias_g_k != nullptr && glu_beta_h != nullptr && dst_sig_g != nullptr);
   for (int b0 = 0; b0 < B; b0 += kTile) {
     const int bt = std::min(kTile, B - b0);
     std::memset(ms, 0, static_cast<size_t>(bt) * sizeof(float));
@@ -831,16 +921,42 @@ static inline void train_fused_silu_skip_rmsnorm_drop_r_fwd(
       for (int c = 0; c < H; ++c) {
         const float bk = bias_k[c];
         const float al = alpha_h ? alpha_h[c] : 1.0f;
+        const float bgk = use_glu ? bias_g_k[c] : 0.0f;
+        const float mu = use_glu ? (1.0f / (1.0f + std::exp(-std::clamp(glu_beta_h[c], -10.0f, 10.0f)))) : 0.0f;
+        const float om_mu = 1.0f - mu;
         const float* __restrict__ ac = a_in + static_cast<size_t>(c) * static_cast<size_t>(a_ld) + b0;
         const float* __restrict__ pc = prev_skip + static_cast<size_t>(c) * static_cast<size_t>(prev_ld) + b0;
         float* __restrict__ hc = dst_h + static_cast<size_t>(c) * static_cast<size_t>(h_ld) + b0;
         float* __restrict__ sc = dst_sig + static_cast<size_t>(c) * static_cast<size_t>(sig_ld) + b0;
         float* __restrict__ zc = dst_z ? (dst_z + static_cast<size_t>(c) * static_cast<size_t>(z_ld) + b0) : nullptr;
+        float* __restrict__ gc = use_glu ? (g_inout + static_cast<size_t>(c) * static_cast<size_t>(g_ld) + b0) : nullptr;
+        float* __restrict__ sgc = use_glu ? (dst_sig_g + static_cast<size_t>(c) * static_cast<size_t>(sg_ld) + b0) : nullptr;
         int t = 0;
 #if defined(__aarch64__)
         const float32x4_t vbk = vdupq_n_f32(bk);
         const float32x4_t vhalf = vdupq_n_f32(0.5f);
-        if (alpha_h) {
+        if (use_glu) {
+          const float32x4_t val = vdupq_n_f32(al);
+          const float32x4_t vone = vdupq_n_f32(1.0f);
+          const float32x4_t vbgk = vdupq_n_f32(bgk);
+          const float32x4_t vmu = vdupq_n_f32(mu);
+          const float32x4_t vom_mu = vdupq_n_f32(om_mu);
+          for (; t + 3 < bt; t += 4) {
+            float32x4_t zv = vaddq_f32(vld1q_f32(ac + t), vbk);
+            float32x4_t sg = vfast_sigmoid_clamped20_f32(zv);
+            float32x4_t av = alpha_h ? vfmaq_f32(zv, val, vmulq_f32(zv, vsubq_f32(sg, vone))) : vmulq_f32(zv, sg);
+            float32x4_t gv = vaddq_f32(vld1q_f32(gc + t), vbgk);
+            float32x4_t sgg = vfast_sigmoid_clamped20_f32(gv);
+            float32x4_t sv = vfmaq_f32(vmulq_f32(vom_mu, av), vmu, vmulq_f32(vmulq_f32(gv, sgg), zv));
+            float32x4_t hv = vfmaq_f32(sv, vld1q_f32(pc + t), vhalf);
+            if (zc) vst1q_f32(zc + t, zv);
+            vst1q_f32(sc + t, sg);
+            vst1q_f32(gc + t, gv);
+            vst1q_f32(sgc + t, sgg);
+            vst1q_f32(hc + t, hv);
+            vst1q_f32(ms + t, vfmaq_f32(vld1q_f32(ms + t), hv, hv));
+          }
+        } else if (alpha_h) {
           const float32x4_t val = vdupq_n_f32(al);
           const float32x4_t vone = vdupq_n_f32(1.0f);
           for (; t + 3 < bt; t += 4) {
@@ -869,6 +985,13 @@ static inline void train_fused_silu_skip_rmsnorm_drop_r_fwd(
           float z = ac[t] + bk;
           float sg = fast_sigmoid_clamped20(z);
           float sv = alpha_h ? (z + al * z * (sg - 1.0f)) : (z * sg);
+          if (use_glu) {
+            float g = gc[t] + bgk;
+            float sgg = fast_sigmoid_clamped20(g);
+            gc[t] = g;
+            sgc[t] = sgg;
+            sv = om_mu * sv + mu * ((g * sgg) * z);
+          }
           float h = sv + 0.5f * pc[t];
           if (zc) zc[t] = z;
           sc[t] = sg;
@@ -987,17 +1110,27 @@ static inline void train_fused_last_silu_film_skip_drop_fwd(
     uint32_t drop_thresh24, float inv_keep,
     uint64_t batch_salt, uint32_t layer_tag, uint32_t k_id,
     const float* __restrict__ alpha_h = nullptr,
-    float* __restrict__ dst_z = nullptr, int z_ld = 0) noexcept {
+    float* __restrict__ dst_z = nullptr, int z_ld = 0,
+    float* __restrict__ g_inout = nullptr, int gin_ld = 0,
+    const float* __restrict__ bias_g_k = nullptr,
+    const float* __restrict__ glu_beta_h = nullptr,
+    float* __restrict__ dst_sig_g = nullptr, int sg_ld = 0) noexcept {
   const bool has_film = (gamma_b != nullptr);
+  const bool use_glu = (g_inout != nullptr && bias_g_k != nullptr && glu_beta_h != nullptr && dst_sig_g != nullptr);
   if (drop_thresh24 == 0u) {
     for (int c = 0; c < H; ++c) {
       const float bk = bias_k[c];
       const float al = alpha_h ? alpha_h[c] : 1.0f;
+      const float bgk = use_glu ? bias_g_k[c] : 0.0f;
+      const float mu = use_glu ? (1.0f / (1.0f + std::exp(-std::clamp(glu_beta_h[c], -10.0f, 10.0f)))) : 0.0f;
+      const float om_mu = 1.0f - mu;
       const float* __restrict__ ac = a_in + static_cast<size_t>(c) * static_cast<size_t>(a_ld);
       const float* __restrict__ pc = prev_skip + static_cast<size_t>(c) * static_cast<size_t>(prev_ld);
       float* __restrict__ sgc = dst_sig + static_cast<size_t>(c) * static_cast<size_t>(sig_ld);
       float* __restrict__ sc = dst_s + static_cast<size_t>(c) * static_cast<size_t>(s_ld);
       float* __restrict__ zc = dst_z ? (dst_z + static_cast<size_t>(c) * static_cast<size_t>(z_ld)) : nullptr;
+      float* __restrict__ gcol = use_glu ? (g_inout + static_cast<size_t>(c) * static_cast<size_t>(gin_ld)) : nullptr;
+      float* __restrict__ sggc = use_glu ? (dst_sig_g + static_cast<size_t>(c) * static_cast<size_t>(sg_ld)) : nullptr;
       float* __restrict__ hdc = dst_h_drop + static_cast<size_t>(c) * static_cast<size_t>(hd_ld);
       const float* __restrict__ gc = has_film ? (gamma_b + static_cast<size_t>(c) * static_cast<size_t>(g_ld)) : nullptr;
       const float* __restrict__ bc = has_film ? (beta_b + static_cast<size_t>(c) * static_cast<size_t>(b_ld)) : nullptr;
@@ -1007,11 +1140,21 @@ static inline void train_fused_last_silu_film_skip_drop_fwd(
       const float32x4_t vhalf = vdupq_n_f32(0.5f);
       const float32x4_t vone = vdupq_n_f32(1.0f);
       const float32x4_t val = vdupq_n_f32(al);
+      const float32x4_t vbgk = vdupq_n_f32(bgk);
+      const float32x4_t vmu = vdupq_n_f32(mu);
+      const float32x4_t vom_mu = vdupq_n_f32(om_mu);
       if (has_film) {
         for (; i + 3 < B; i += 4) {
           float32x4_t zv = vaddq_f32(vld1q_f32(ac + i), vbk);
           float32x4_t sg = vfast_sigmoid_clamped20_f32(zv);
           float32x4_t sv = alpha_h ? vfmaq_f32(zv, val, vmulq_f32(zv, vsubq_f32(sg, vone))) : vmulq_f32(zv, sg);
+          if (use_glu) {
+            float32x4_t gv = vaddq_f32(vld1q_f32(gcol + i), vbgk);
+            float32x4_t sgg = vfast_sigmoid_clamped20_f32(gv);
+            vst1q_f32(gcol + i, gv);
+            vst1q_f32(sggc + i, sgg);
+            sv = vfmaq_f32(vmulq_f32(vom_mu, sv), vmu, vmulq_f32(vmulq_f32(gv, sgg), zv));
+          }
           if (zc) vst1q_f32(zc + i, zv);
           vst1q_f32(sgc + i, sg);
           vst1q_f32(sc + i, sv);
@@ -1023,6 +1166,13 @@ static inline void train_fused_last_silu_film_skip_drop_fwd(
           float32x4_t zv = vaddq_f32(vld1q_f32(ac + i), vbk);
           float32x4_t sg = vfast_sigmoid_clamped20_f32(zv);
           float32x4_t sv = alpha_h ? vfmaq_f32(zv, val, vmulq_f32(zv, vsubq_f32(sg, vone))) : vmulq_f32(zv, sg);
+          if (use_glu) {
+            float32x4_t gv = vaddq_f32(vld1q_f32(gcol + i), vbgk);
+            float32x4_t sgg = vfast_sigmoid_clamped20_f32(gv);
+            vst1q_f32(gcol + i, gv);
+            vst1q_f32(sggc + i, sgg);
+            sv = vfmaq_f32(vmulq_f32(vom_mu, sv), vmu, vmulq_f32(vmulq_f32(gv, sgg), zv));
+          }
           if (zc) vst1q_f32(zc + i, zv);
           vst1q_f32(sgc + i, sg);
           vst1q_f32(sc + i, sv);
@@ -1034,6 +1184,13 @@ static inline void train_fused_last_silu_film_skip_drop_fwd(
         float z = ac[i] + bk;
         float sg = fast_sigmoid_clamped20(z);
         float sv = alpha_h ? (z + al * z * (sg - 1.0f)) : (z * sg);
+        if (use_glu) {
+          float g = gcol[i] + bgk;
+          float sgg = fast_sigmoid_clamped20(g);
+          gcol[i] = g;
+          sggc[i] = sgg;
+          sv = om_mu * sv + mu * ((g * sgg) * z);
+        }
         if (zc) zc[i] = z;
         sgc[i] = sg;
         sc[i] = sv;
@@ -1063,8 +1220,14 @@ static inline void train_fused_last_silu_film_skip_drop_fwd(
     for (int c = 0; c < H; ++c) {
       const float bk = bias_k[c];
       const float al = alpha_h ? alpha_h[c] : 1.0f;
+      const float bgk = use_glu ? bias_g_k[c] : 0.0f;
+      const float mu = use_glu ? (1.0f / (1.0f + std::exp(-std::clamp(glu_beta_h[c], -10.0f, 10.0f)))) : 0.0f;
+      const float om_mu = 1.0f - mu;
       const float32x4_t vbk = vdupq_n_f32(bk);
       const float32x4_t val = vdupq_n_f32(al);
+      const float32x4_t vbgk = vdupq_n_f32(bgk);
+      const float32x4_t vmu = vdupq_n_f32(mu);
+      const float32x4_t vom_mu = vdupq_n_f32(om_mu);
       const uint32_t coord_mix = (k_base + static_cast<uint32_t>(c)) * 0xc2b2ae35u;
       const uint32x4_t vcm = vdupq_n_u32(coord_mix);
       const float* __restrict__ ac = a_in + static_cast<size_t>(c) * static_cast<size_t>(a_ld) + b0;
@@ -1072,6 +1235,8 @@ static inline void train_fused_last_silu_film_skip_drop_fwd(
       float* __restrict__ sgc = dst_sig + static_cast<size_t>(c) * static_cast<size_t>(sig_ld) + b0;
       float* __restrict__ sc = dst_s + static_cast<size_t>(c) * static_cast<size_t>(s_ld) + b0;
       float* __restrict__ zc = dst_z ? (dst_z + static_cast<size_t>(c) * static_cast<size_t>(z_ld) + b0) : nullptr;
+      float* __restrict__ gcol = use_glu ? (g_inout + static_cast<size_t>(c) * static_cast<size_t>(gin_ld) + b0) : nullptr;
+      float* __restrict__ sggc = use_glu ? (dst_sig_g + static_cast<size_t>(c) * static_cast<size_t>(sg_ld) + b0) : nullptr;
       float* __restrict__ hdc = dst_h_drop + static_cast<size_t>(c) * static_cast<size_t>(hd_ld) + b0;
       uint8_t* __restrict__ mcol = dst_mask + static_cast<size_t>(c) * static_cast<size_t>(mask_col_bytes) + byte_off;
       const float* __restrict__ gc = has_film ? (gamma_b + static_cast<size_t>(c) * static_cast<size_t>(g_ld) + b0) : nullptr;
@@ -1086,6 +1251,18 @@ static inline void train_fused_last_silu_film_skip_drop_fwd(
         float32x4_t sg1 = vfast_sigmoid_clamped20_f32(z1);
         float32x4_t sv0 = alpha_h ? vfmaq_f32(z0, val, vmulq_f32(z0, vsubq_f32(sg0, vone))) : vmulq_f32(z0, sg0);
         float32x4_t sv1 = alpha_h ? vfmaq_f32(z1, val, vmulq_f32(z1, vsubq_f32(sg1, vone))) : vmulq_f32(z1, sg1);
+        if (use_glu) {
+          float32x4_t gv0 = vaddq_f32(vld1q_f32(gcol + t), vbgk);
+          float32x4_t gv1 = vaddq_f32(vld1q_f32(gcol + t + 4), vbgk);
+          float32x4_t sgg0 = vfast_sigmoid_clamped20_f32(gv0);
+          float32x4_t sgg1 = vfast_sigmoid_clamped20_f32(gv1);
+          vst1q_f32(gcol + t, gv0);
+          vst1q_f32(gcol + t + 4, gv1);
+          vst1q_f32(sggc + t, sgg0);
+          vst1q_f32(sggc + t + 4, sgg1);
+          sv0 = vfmaq_f32(vmulq_f32(vom_mu, sv0), vmu, vmulq_f32(vmulq_f32(gv0, sgg0), z0));
+          sv1 = vfmaq_f32(vmulq_f32(vom_mu, sv1), vmu, vmulq_f32(vmulq_f32(gv1, sgg1), z1));
+        }
         if (zc) {
           vst1q_f32(zc + t, z0);
           vst1q_f32(zc + t + 4, z1);
@@ -1117,6 +1294,13 @@ static inline void train_fused_last_silu_film_skip_drop_fwd(
           float z = ac[t] + bk;
           float sg = fast_sigmoid_clamped20(z);
           float sv = alpha_h ? (z + al * z * (sg - 1.0f)) : (z * sg);
+          if (use_glu) {
+            float g = gcol[t] + bgk;
+            float sgg = fast_sigmoid_clamped20(g);
+            gcol[t] = g;
+            sggc[t] = sgg;
+            sv = om_mu * sv + mu * ((g * sgg) * z);
+          }
           if (zc) zc[t] = z;
           sgc[t] = sg;
           sc[t] = sv;
@@ -1131,12 +1315,17 @@ static inline void train_fused_last_silu_film_skip_drop_fwd(
     for (int c = 0; c < H; ++c) {
       const float bk = bias_k[c];
       const float al = alpha_h ? alpha_h[c] : 1.0f;
+      const float bgk = use_glu ? bias_g_k[c] : 0.0f;
+      const float mu = use_glu ? (1.0f / (1.0f + std::exp(-std::clamp(glu_beta_h[c], -10.0f, 10.0f)))) : 0.0f;
+      const float om_mu = 1.0f - mu;
       const uint32_t coord_mix = (k_base + static_cast<uint32_t>(c)) * 0xc2b2ae35u;
       const float* __restrict__ ac = a_in + static_cast<size_t>(c) * static_cast<size_t>(a_ld) + b0;
       const float* __restrict__ pc = prev_skip + static_cast<size_t>(c) * static_cast<size_t>(prev_ld) + b0;
       float* __restrict__ sgc = dst_sig + static_cast<size_t>(c) * static_cast<size_t>(sig_ld) + b0;
       float* __restrict__ sc = dst_s + static_cast<size_t>(c) * static_cast<size_t>(s_ld) + b0;
       float* __restrict__ zc = dst_z ? (dst_z + static_cast<size_t>(c) * static_cast<size_t>(z_ld) + b0) : nullptr;
+      float* __restrict__ gcol = use_glu ? (g_inout + static_cast<size_t>(c) * static_cast<size_t>(gin_ld) + b0) : nullptr;
+      float* __restrict__ sggc = use_glu ? (dst_sig_g + static_cast<size_t>(c) * static_cast<size_t>(sg_ld) + b0) : nullptr;
       float* __restrict__ hdc = dst_h_drop + static_cast<size_t>(c) * static_cast<size_t>(hd_ld) + b0;
       uint8_t* __restrict__ mcol = dst_mask + static_cast<size_t>(c) * static_cast<size_t>(mask_col_bytes) + byte_off;
       const float* __restrict__ gc = has_film ? (gamma_b + static_cast<size_t>(c) * static_cast<size_t>(g_ld) + b0) : nullptr;
@@ -1150,6 +1339,13 @@ static inline void train_fused_last_silu_film_skip_drop_fwd(
           float z = ac[idx] + bk;
           float sg = fast_sigmoid_clamped20(z);
           float sv = alpha_h ? (z + al * z * (sg - 1.0f)) : (z * sg);
+          if (use_glu) {
+            float g = gcol[idx] + bgk;
+            float sgg = fast_sigmoid_clamped20(g);
+            gcol[idx] = g;
+            sggc[idx] = sgg;
+            sv = om_mu * sv + mu * ((g * sgg) * z);
+          }
           if (zc) zc[idx] = z;
           sgc[idx] = sg;
           sc[idx] = sv;
@@ -1167,6 +1363,13 @@ static inline void train_fused_last_silu_film_skip_drop_fwd(
           float z = ac[t] + bk;
           float sg = fast_sigmoid_clamped20(z);
           float sv = alpha_h ? (z + al * z * (sg - 1.0f)) : (z * sg);
+          if (use_glu) {
+            float g = gcol[t] + bgk;
+            float sgg = fast_sigmoid_clamped20(g);
+            gcol[t] = g;
+            sggc[t] = sgg;
+            sv = om_mu * sv + mu * ((g * sgg) * z);
+          }
           if (zc) zc[t] = z;
           sgc[t] = sg;
           sc[t] = sv;
@@ -1181,7 +1384,7 @@ static inline void train_fused_last_silu_film_skip_drop_fwd(
   }
 }
 
-// Single-pass fused Head + Drop + FiLM + SiLU backward for out_dim == 1 (ZERO RNG, reads 1-bit mask!)
+// Single-pass fused Head + Drop + FiLM + SiLU/SwiGLU backward for out_dim == 1 (ZERO RNG, reads 1-bit mask!)
 static inline void train_fused_head_drop_film_silu_bwd_dim1(
     const float* __restrict__ h_drop, int hd_ld,
     const float* __restrict__ d_eta,
@@ -1200,7 +1403,13 @@ static inline void train_fused_head_drop_film_silu_bwd_dim1(
     int B, int H,
     const float* __restrict__ z_last = nullptr, int z_ld = 0,
     const float* __restrict__ alpha_h = nullptr,
-    float* __restrict__ ga_last_acc = nullptr) noexcept {
+    float* __restrict__ ga_last_acc = nullptr,
+    const float* __restrict__ g_last = nullptr, int gl_ld = 0,
+    const float* __restrict__ sig_g_last = nullptr, int sgl_ld = 0,
+    const float* __restrict__ glu_beta_h = nullptr,
+    float* __restrict__ dst_dg = nullptr, int dg_ld = 0,
+    float* __restrict__ gbg_last_acc = nullptr,
+    float* __restrict__ ggb_last_acc = nullptr) noexcept {
   // Accumulate grad_b_out
   float bsum = 0.0f;
   for (int i = 0; i < B; ++i) bsum += d_eta[i];
@@ -1208,6 +1417,8 @@ static inline void train_fused_head_drop_film_silu_bwd_dim1(
 
   const bool has_film = (gamma_b != nullptr);
   const bool use_pa = (alpha_h != nullptr && z_last != nullptr);
+  const bool use_glu = (g_last != nullptr && sig_g_last != nullptr && glu_beta_h != nullptr &&
+                        dst_dg != nullptr && z_last != nullptr);
 #if defined(__aarch64__)
   const float32x4_t vone = vdupq_n_f32(1.0f);
   const float32x4_t vzero = vdupq_n_f32(0.0f);
@@ -1219,8 +1430,14 @@ static inline void train_fused_head_drop_film_silu_bwd_dim1(
     const float* __restrict__ hdc = h_drop + static_cast<size_t>(c) * static_cast<size_t>(hd_ld);
     const float* __restrict__ sgc = sig_last + static_cast<size_t>(c) * static_cast<size_t>(sig_ld);
     const float* __restrict__ sc = s_last + static_cast<size_t>(c) * static_cast<size_t>(s_ld);
-    const float* __restrict__ zc = use_pa ? (z_last + static_cast<size_t>(c) * static_cast<size_t>(z_ld)) : nullptr;
+    const float* __restrict__ zc = (use_pa || use_glu) ? (z_last + static_cast<size_t>(c) * static_cast<size_t>(z_ld)) : nullptr;
     const float al = use_pa ? alpha_h[c] : 1.0f;
+    const float* __restrict__ glc = use_glu ? (g_last + static_cast<size_t>(c) * static_cast<size_t>(gl_ld)) : nullptr;
+    const float* __restrict__ sglc = use_glu ? (sig_g_last + static_cast<size_t>(c) * static_cast<size_t>(sgl_ld)) : nullptr;
+    float* __restrict__ dglc = use_glu ? (dst_dg + static_cast<size_t>(c) * static_cast<size_t>(dg_ld)) : nullptr;
+    const float mu = use_glu ? (1.0f / (1.0f + std::exp(-std::clamp(glu_beta_h[c], -10.0f, 10.0f)))) : 0.0f;
+    const float om_mu = 1.0f - mu;
+    const float dmu = mu * om_mu;
     float* __restrict__ dhc = dst_dh + static_cast<size_t>(c) * static_cast<size_t>(dh_ld);
     float* __restrict__ dac = dst_da + static_cast<size_t>(c) * static_cast<size_t>(da_ld);
     const float* __restrict__ gc = has_film ? (gamma_b + static_cast<size_t>(c) * static_cast<size_t>(g_ld)) : nullptr;
@@ -1235,8 +1452,13 @@ static inline void train_fused_head_drop_film_silu_bwd_dim1(
     float32x4_t gw0 = vzero, gw1 = vzero;
     float32x4_t gb0 = vzero, gb1 = vzero;
     float32x4_t ga0 = vzero, ga1 = vzero;
+    float32x4_t gbg0 = vzero, gbg1 = vzero;
+    float32x4_t ggb0 = vzero, ggb1 = vzero;
     const float32x4_t vwd = vdupq_n_f32(wc_drop);
     const float32x4_t val = vdupq_n_f32(al);
+    const float32x4_t vmu = vdupq_n_f32(mu);
+    const float32x4_t vom_mu = vdupq_n_f32(om_mu);
+    const float32x4_t vdmu = vdupq_n_f32(dmu);
     for (; i + 7 < B; i += 8) {
       float32x4_t de0 = vld1q_f32(d_eta + i);
       float32x4_t de1 = vld1q_f32(d_eta + i + 4);
@@ -1269,7 +1491,40 @@ static inline void train_fused_head_drop_film_silu_bwd_dim1(
         ds1 = vmulq_f32(dh1, vaddq_f32(vone, gv1));
       }
       float32x4_t da0, da1;
-      if (use_pa) {
+      if (use_glu) {
+        float32x4_t z0 = vld1q_f32(zc + i);
+        float32x4_t z1 = vld1q_f32(zc + i + 4);
+        float32x4_t silu0 = vmulq_f32(z0, sg0);
+        float32x4_t silu1 = vmulq_f32(z1, sg1);
+        float32x4_t av0 = use_pa ? vfmaq_f32(z0, val, vmulq_f32(z0, vsubq_f32(sg0, vone))) : silu0;
+        float32x4_t av1 = use_pa ? vfmaq_f32(z1, val, vmulq_f32(z1, vsubq_f32(sg1, vone))) : silu1;
+        float32x4_t dsilu0 = vfmaq_f32(sg0, silu0, vsubq_f32(vone, sg0));
+        float32x4_t dsilu1 = vfmaq_f32(sg1, silu1, vsubq_f32(vone, sg1));
+        float32x4_t dphi0 = use_pa ? vfmaq_f32(vone, val, vsubq_f32(dsilu0, vone)) : dsilu0;
+        float32x4_t dphi1 = use_pa ? vfmaq_f32(vone, val, vsubq_f32(dsilu1, vone)) : dsilu1;
+        float32x4_t gl0 = vld1q_f32(glc + i);
+        float32x4_t gl1 = vld1q_f32(glc + i + 4);
+        float32x4_t sgg0 = vld1q_f32(sglc + i);
+        float32x4_t sgg1 = vld1q_f32(sglc + i + 4);
+        float32x4_t silug0 = vmulq_f32(gl0, sgg0);
+        float32x4_t silug1 = vmulq_f32(gl1, sgg1);
+        float32x4_t dsilug0 = vfmaq_f32(sgg0, silug0, vsubq_f32(vone, sgg0));
+        float32x4_t dsilug1 = vfmaq_f32(sgg1, silug1, vsubq_f32(vone, sgg1));
+        da0 = vmulq_f32(ds0, vfmaq_f32(vmulq_f32(vom_mu, dphi0), vmu, silug0));
+        da1 = vmulq_f32(ds1, vfmaq_f32(vmulq_f32(vom_mu, dphi1), vmu, silug1));
+        float32x4_t dg0 = vmulq_f32(vmulq_f32(ds0, vmu), vmulq_f32(z0, dsilug0));
+        float32x4_t dg1 = vmulq_f32(vmulq_f32(ds1, vmu), vmulq_f32(z1, dsilug1));
+        vst1q_f32(dglc + i, dg0);
+        vst1q_f32(dglc + i + 4, dg1);
+        gbg0 = vaddq_f32(gbg0, dg0);
+        gbg1 = vaddq_f32(gbg1, dg1);
+        if (use_pa) {
+          ga0 = vfmaq_f32(ga0, vmulq_f32(ds0, vom_mu), vmulq_f32(z0, vsubq_f32(sg0, vone)));
+          ga1 = vfmaq_f32(ga1, vmulq_f32(ds1, vom_mu), vmulq_f32(z1, vsubq_f32(sg1, vone)));
+        }
+        ggb0 = vfmaq_f32(ggb0, vmulq_f32(ds0, vdmu), vsubq_f32(vmulq_f32(silug0, z0), av0));
+        ggb1 = vfmaq_f32(ggb1, vmulq_f32(ds1, vdmu), vsubq_f32(vmulq_f32(silug1, z1), av1));
+      } else if (use_pa) {
         float32x4_t z0 = vld1q_f32(zc + i);
         float32x4_t z1 = vld1q_f32(zc + i + 4);
         float32x4_t silu0 = vmulq_f32(z0, sg0);
@@ -1294,8 +1549,10 @@ static inline void train_fused_head_drop_film_silu_bwd_dim1(
     float gws = vaddvq_f32(vaddq_f32(gw0, gw1));
     float gbs = vaddvq_f32(vaddq_f32(gb0, gb1));
     float gas = vaddvq_f32(vaddq_f32(ga0, ga1));
+    float gbgs = vaddvq_f32(vaddq_f32(gbg0, gbg1));
+    float ggbs = vaddvq_f32(vaddq_f32(ggb0, ggb1));
 #else
-    float gws = 0.0f, gbs = 0.0f, gas = 0.0f;
+    float gws = 0.0f, gbs = 0.0f, gas = 0.0f, gbgs = 0.0f, ggbs = 0.0f;
 #endif
     for (; i < B; ++i) {
       const float de = d_eta[i];
@@ -1313,7 +1570,22 @@ static inline void train_fused_head_drop_film_silu_bwd_dim1(
         ds = dh * (1.0f + gv);
       }
       float da;
-      if (use_pa) {
+      if (use_glu) {
+        const float z = zc[i];
+        const float a_v = use_pa ? (z + al * z * (sg - 1.0f)) : (z * sg);
+        const float dsilu = sg + (z * sg) * (1.0f - sg);
+        const float dphi = use_pa ? (1.0f + al * (dsilu - 1.0f)) : dsilu;
+        const float gl = glc[i];
+        const float sgg = sglc[i];
+        const float silu_g = gl * sgg;
+        const float dsilu_g = sgg + silu_g * (1.0f - sgg);
+        da = ds * (om_mu * dphi + mu * silu_g);
+        const float dg = ds * mu * z * dsilu_g;
+        dglc[i] = dg;
+        gbgs += dg;
+        if (use_pa) gas += ds * om_mu * z * (sg - 1.0f);
+        ggbs += ds * (silu_g * z - a_v) * dmu;
+      } else if (use_pa) {
         const float z = zc[i];
         const float dsilu = sg + (z * sg) * (1.0f - sg);
         da = ds * (1.0f + al * (dsilu - 1.0f));
@@ -1327,10 +1599,14 @@ static inline void train_fused_head_drop_film_silu_bwd_dim1(
     gw_out_acc[c] += gws * inv_sqrt_H;
     gb_last_acc[c] += gbs;
     if (ga_last_acc && use_pa) ga_last_acc[c] += gas;
+    if (use_glu) {
+      if (gbg_last_acc) gbg_last_acc[c] += gbgs;
+      if (ggb_last_acc) ggb_last_acc[c] += ggbs;
+    }
   }
 }
 
-// General (out_dim > 1) fused Drop + FiLM + SiLU backward (dH_last already in dst_dh from GEMM)
+// General (out_dim > 1) fused Drop + FiLM + SiLU/SwiGLU backward (dH_last already in dst_dh from GEMM)
 static inline void train_fused_drop_film_silu_bwd_general(
     float* __restrict__ dh_inout, int dh_ld,
     const float* __restrict__ sig_last, int sig_ld,
@@ -1344,9 +1620,17 @@ static inline void train_fused_drop_film_silu_bwd_general(
     int B, int H,
     const float* __restrict__ z_last = nullptr, int z_ld = 0,
     const float* __restrict__ alpha_h = nullptr,
-    float* __restrict__ ga_last_acc = nullptr) noexcept {
+    float* __restrict__ ga_last_acc = nullptr,
+    const float* __restrict__ g_last = nullptr, int gl_ld = 0,
+    const float* __restrict__ sig_g_last = nullptr, int sgl_ld = 0,
+    const float* __restrict__ glu_beta_h = nullptr,
+    float* __restrict__ dst_dg = nullptr, int dg_ld = 0,
+    float* __restrict__ gbg_last_acc = nullptr,
+    float* __restrict__ ggb_last_acc = nullptr) noexcept {
   const bool has_film = (gamma_b != nullptr);
   const bool use_pa = (alpha_h != nullptr && z_last != nullptr);
+  const bool use_glu = (g_last != nullptr && sig_g_last != nullptr && glu_beta_h != nullptr &&
+                        dst_dg != nullptr && z_last != nullptr);
 #if defined(__aarch64__)
   const float32x4_t vone = vdupq_n_f32(1.0f);
   const float32x4_t vzero = vdupq_n_f32(0.0f);
@@ -1358,8 +1642,14 @@ static inline void train_fused_drop_film_silu_bwd_general(
     float* __restrict__ dhc = dh_inout + static_cast<size_t>(c) * static_cast<size_t>(dh_ld);
     const float* __restrict__ sgc = sig_last + static_cast<size_t>(c) * static_cast<size_t>(sig_ld);
     const float* __restrict__ sc = s_last + static_cast<size_t>(c) * static_cast<size_t>(s_ld);
-    const float* __restrict__ zc = use_pa ? (z_last + static_cast<size_t>(c) * static_cast<size_t>(z_ld)) : nullptr;
+    const float* __restrict__ zc = (use_pa || use_glu) ? (z_last + static_cast<size_t>(c) * static_cast<size_t>(z_ld)) : nullptr;
     const float al = use_pa ? alpha_h[c] : 1.0f;
+    const float* __restrict__ glc = use_glu ? (g_last + static_cast<size_t>(c) * static_cast<size_t>(gl_ld)) : nullptr;
+    const float* __restrict__ sglc = use_glu ? (sig_g_last + static_cast<size_t>(c) * static_cast<size_t>(sgl_ld)) : nullptr;
+    float* __restrict__ dglc = use_glu ? (dst_dg + static_cast<size_t>(c) * static_cast<size_t>(dg_ld)) : nullptr;
+    const float mu = use_glu ? (1.0f / (1.0f + std::exp(-std::clamp(glu_beta_h[c], -10.0f, 10.0f)))) : 0.0f;
+    const float om_mu = 1.0f - mu;
+    const float dmu = mu * om_mu;
     float* __restrict__ dac = dst_da + static_cast<size_t>(c) * static_cast<size_t>(da_ld);
     const float* __restrict__ gc = has_film ? (gamma_b + static_cast<size_t>(c) * static_cast<size_t>(g_ld)) : nullptr;
     float* __restrict__ dgc = has_film ? (dst_dctx + static_cast<size_t>(c) * static_cast<size_t>(dctx_ld)) : nullptr;
@@ -1369,7 +1659,12 @@ static inline void train_fused_drop_film_silu_bwd_general(
 #if defined(__aarch64__)
     float32x4_t gb0 = vzero, gb1 = vzero;
     float32x4_t ga0 = vzero, ga1 = vzero;
+    float32x4_t gbg0 = vzero, gbg1 = vzero;
+    float32x4_t ggb0 = vzero, ggb1 = vzero;
     const float32x4_t val = vdupq_n_f32(al);
+    const float32x4_t vmu = vdupq_n_f32(mu);
+    const float32x4_t vom_mu = vdupq_n_f32(om_mu);
+    const float32x4_t vdmu = vdupq_n_f32(dmu);
     for (; i + 7 < B; i += 8) {
       float32x4_t dh0 = vld1q_f32(dhc + i);
       float32x4_t dh1 = vld1q_f32(dhc + i + 4);
@@ -1398,7 +1693,40 @@ static inline void train_fused_drop_film_silu_bwd_general(
         ds1 = vmulq_f32(dh1, vaddq_f32(vone, gv1));
       }
       float32x4_t da0, da1;
-      if (use_pa) {
+      if (use_glu) {
+        float32x4_t z0 = vld1q_f32(zc + i);
+        float32x4_t z1 = vld1q_f32(zc + i + 4);
+        float32x4_t silu0 = vmulq_f32(z0, sg0);
+        float32x4_t silu1 = vmulq_f32(z1, sg1);
+        float32x4_t av0 = use_pa ? vfmaq_f32(z0, val, vmulq_f32(z0, vsubq_f32(sg0, vone))) : silu0;
+        float32x4_t av1 = use_pa ? vfmaq_f32(z1, val, vmulq_f32(z1, vsubq_f32(sg1, vone))) : silu1;
+        float32x4_t dsilu0 = vfmaq_f32(sg0, silu0, vsubq_f32(vone, sg0));
+        float32x4_t dsilu1 = vfmaq_f32(sg1, silu1, vsubq_f32(vone, sg1));
+        float32x4_t dphi0 = use_pa ? vfmaq_f32(vone, val, vsubq_f32(dsilu0, vone)) : dsilu0;
+        float32x4_t dphi1 = use_pa ? vfmaq_f32(vone, val, vsubq_f32(dsilu1, vone)) : dsilu1;
+        float32x4_t gl0 = vld1q_f32(glc + i);
+        float32x4_t gl1 = vld1q_f32(glc + i + 4);
+        float32x4_t sgg0 = vld1q_f32(sglc + i);
+        float32x4_t sgg1 = vld1q_f32(sglc + i + 4);
+        float32x4_t silug0 = vmulq_f32(gl0, sgg0);
+        float32x4_t silug1 = vmulq_f32(gl1, sgg1);
+        float32x4_t dsilug0 = vfmaq_f32(sgg0, silug0, vsubq_f32(vone, sgg0));
+        float32x4_t dsilug1 = vfmaq_f32(sgg1, silug1, vsubq_f32(vone, sgg1));
+        da0 = vmulq_f32(ds0, vfmaq_f32(vmulq_f32(vom_mu, dphi0), vmu, silug0));
+        da1 = vmulq_f32(ds1, vfmaq_f32(vmulq_f32(vom_mu, dphi1), vmu, silug1));
+        float32x4_t dg0 = vmulq_f32(vmulq_f32(ds0, vmu), vmulq_f32(z0, dsilug0));
+        float32x4_t dg1 = vmulq_f32(vmulq_f32(ds1, vmu), vmulq_f32(z1, dsilug1));
+        vst1q_f32(dglc + i, dg0);
+        vst1q_f32(dglc + i + 4, dg1);
+        gbg0 = vaddq_f32(gbg0, dg0);
+        gbg1 = vaddq_f32(gbg1, dg1);
+        if (use_pa) {
+          ga0 = vfmaq_f32(ga0, vmulq_f32(ds0, vom_mu), vmulq_f32(z0, vsubq_f32(sg0, vone)));
+          ga1 = vfmaq_f32(ga1, vmulq_f32(ds1, vom_mu), vmulq_f32(z1, vsubq_f32(sg1, vone)));
+        }
+        ggb0 = vfmaq_f32(ggb0, vmulq_f32(ds0, vdmu), vsubq_f32(vmulq_f32(silug0, z0), av0));
+        ggb1 = vfmaq_f32(ggb1, vmulq_f32(ds1, vdmu), vsubq_f32(vmulq_f32(silug1, z1), av1));
+      } else if (use_pa) {
         float32x4_t z0 = vld1q_f32(zc + i);
         float32x4_t z1 = vld1q_f32(zc + i + 4);
         float32x4_t silu0 = vmulq_f32(z0, sg0);
@@ -1422,8 +1750,10 @@ static inline void train_fused_drop_film_silu_bwd_general(
     }
     float gbs = vaddvq_f32(vaddq_f32(gb0, gb1));
     float gas = vaddvq_f32(vaddq_f32(ga0, ga1));
+    float gbgs = vaddvq_f32(vaddq_f32(gbg0, gbg1));
+    float ggbs = vaddvq_f32(vaddq_f32(ggb0, ggb1));
 #else
-    float gbs = 0.0f, gas = 0.0f;
+    float gbs = 0.0f, gas = 0.0f, gbgs = 0.0f, ggbs = 0.0f;
 #endif
     for (; i < B; ++i) {
       float dh = dhc[i];
@@ -1441,7 +1771,22 @@ static inline void train_fused_drop_film_silu_bwd_general(
         ds = dh * (1.0f + gv);
       }
       float da;
-      if (use_pa) {
+      if (use_glu) {
+        const float z = zc[i];
+        const float a_v = use_pa ? (z + al * z * (sg - 1.0f)) : (z * sg);
+        const float dsilu = sg + (z * sg) * (1.0f - sg);
+        const float dphi = use_pa ? (1.0f + al * (dsilu - 1.0f)) : dsilu;
+        const float gl = glc[i];
+        const float sgg = sglc[i];
+        const float silu_g = gl * sgg;
+        const float dsilu_g = sgg + silu_g * (1.0f - sgg);
+        da = ds * (om_mu * dphi + mu * silu_g);
+        const float dg = ds * mu * z * dsilu_g;
+        dglc[i] = dg;
+        gbgs += dg;
+        if (use_pa) gas += ds * om_mu * z * (sg - 1.0f);
+        ggbs += ds * (silu_g * z - a_v) * dmu;
+      } else if (use_pa) {
         const float z = zc[i];
         const float dsilu = sg + (z * sg) * (1.0f - sg);
         da = ds * (1.0f + al * (dsilu - 1.0f));
@@ -1454,10 +1799,14 @@ static inline void train_fused_drop_film_silu_bwd_general(
     }
     gb_last_acc[c] += gbs;
     if (ga_last_acc && use_pa) ga_last_acc[c] += gas;
+    if (use_glu) {
+      if (gbg_last_acc) gbg_last_acc[c] += gbgs;
+      if (ggb_last_acc) ggb_last_acc[c] += ggbs;
+    }
   }
 }
 
-// L1-tiled fused RMSNorm + R-adapter + Drop(1-bit mask) + Skip(0.5*dH_next) + SiLU backward
+// L1-tiled fused RMSNorm + R-adapter + Drop(1-bit mask) + Skip(0.5*dH_next) + SiLU/SwiGLU backward
 // Note: dhn_inout is overwritten in-place with g_yn; dst_dh may alias dh_next (safe: elementwise read-then-write).
 static inline void train_fused_rmsnorm_r_drop_skip_silu_bwd(
     float* __restrict__ dhn_inout, int dhn_ld,
@@ -1476,7 +1825,13 @@ static inline void train_fused_rmsnorm_r_drop_skip_silu_bwd(
     int B, int H, float inv_H_f,
     const float* __restrict__ z_cur = nullptr, int z_ld = 0,
     const float* __restrict__ alpha_h = nullptr,
-    float* __restrict__ ga_acc = nullptr) noexcept {
+    float* __restrict__ ga_acc = nullptr,
+    const float* __restrict__ g_cur = nullptr, int gc_ld = 0,
+    const float* __restrict__ sig_g_cur = nullptr, int sgc_ld = 0,
+    const float* __restrict__ glu_beta_h = nullptr,
+    float* __restrict__ dst_dg = nullptr, int dg_ld = 0,
+    float* __restrict__ gbg_acc = nullptr,
+    float* __restrict__ ggb_acc = nullptr) noexcept {
   constexpr int kTile = 64;
   alignas(64) float ms[kTile];
 #if defined(__aarch64__)
@@ -1558,15 +1913,23 @@ static inline void train_fused_rmsnorm_r_drop_skip_silu_bwd(
 
     for (int t = 0; t < bt; ++t) ms[t] *= inv_H_f;
 
-    // Pass 2: RMSNorm bwd + Skip(0.5*dH_next) + SiLU bwd + grad_B (all buffers hot in L1!)
+    // Pass 2: RMSNorm bwd + Skip(0.5*dH_next) + SiLU/SwiGLU bwd + grad_B (all buffers hot in L1!)
     const bool use_pa = (alpha_h != nullptr && z_cur != nullptr);
+    const bool use_glu = (g_cur != nullptr && sig_g_cur != nullptr && glu_beta_h != nullptr &&
+                          dst_dg != nullptr && z_cur != nullptr);
     for (int c = 0; c < H; ++c) {
       const float* __restrict__ gyc = dhn_inout + static_cast<size_t>(c) * static_cast<size_t>(dhn_ld) + b0;
       const float* __restrict__ hc = h_cur + static_cast<size_t>(c) * static_cast<size_t>(h_ld) + b0;
       const float* __restrict__ phc = prev_h_for_s ? (prev_h_for_s + static_cast<size_t>(c) * static_cast<size_t>(prev_h_ld) + b0) : nullptr;
       const float* __restrict__ sgc = sig_cur + static_cast<size_t>(c) * static_cast<size_t>(sig_ld) + b0;
-      const float* __restrict__ zc = use_pa ? (z_cur + static_cast<size_t>(c) * static_cast<size_t>(z_ld) + b0) : nullptr;
+      const float* __restrict__ zc = (use_pa || use_glu) ? (z_cur + static_cast<size_t>(c) * static_cast<size_t>(z_ld) + b0) : nullptr;
       const float al = use_pa ? alpha_h[c] : 1.0f;
+      const float* __restrict__ glc = use_glu ? (g_cur + static_cast<size_t>(c) * static_cast<size_t>(gc_ld) + b0) : nullptr;
+      const float* __restrict__ sglc = use_glu ? (sig_g_cur + static_cast<size_t>(c) * static_cast<size_t>(sgc_ld) + b0) : nullptr;
+      float* __restrict__ out_dg = use_glu ? (dst_dg + static_cast<size_t>(c) * static_cast<size_t>(dg_ld) + b0) : nullptr;
+      const float mu = use_glu ? (1.0f / (1.0f + std::exp(-std::clamp(glu_beta_h[c], -10.0f, 10.0f)))) : 0.0f;
+      const float om_mu = 1.0f - mu;
+      const float dmu = mu * om_mu;
       const float* __restrict__ dnx = dh_next + static_cast<size_t>(c) * static_cast<size_t>(dhnx_ld) + b0;
       float* __restrict__ out_dh = dst_dh ? (dst_dh + static_cast<size_t>(c) * static_cast<size_t>(dst_dh_ld) + b0) : nullptr;
       float* __restrict__ out_da = dst_da + static_cast<size_t>(c) * static_cast<size_t>(dst_da_ld) + b0;
@@ -1574,7 +1937,12 @@ static inline void train_fused_rmsnorm_r_drop_skip_silu_bwd(
 #if defined(__aarch64__)
       float32x4_t gb0 = vzero, gb1 = vzero;
       float32x4_t ga0 = vzero, ga1 = vzero;
+      float32x4_t gbg0 = vzero, gbg1 = vzero;
+      float32x4_t ggb0 = vzero, ggb1 = vzero;
       const float32x4_t val = vdupq_n_f32(al);
+      const float32x4_t vmu = vdupq_n_f32(mu);
+      const float32x4_t vom_mu = vdupq_n_f32(om_mu);
+      const float32x4_t vdmu = vdupq_n_f32(dmu);
       for (; t + 7 < bt; t += 8) {
         float32x4_t ir0 = vld1q_f32(ir_b + t);
         float32x4_t ir1 = vld1q_f32(ir_b + t + 4);
@@ -1593,7 +1961,40 @@ static inline void train_fused_rmsnorm_r_drop_skip_silu_bwd(
         float32x4_t sg0 = vld1q_f32(sgc + t);
         float32x4_t sg1 = vld1q_f32(sgc + t + 4);
         float32x4_t da0, da1;
-        if (use_pa) {
+        if (use_glu) {
+          float32x4_t z0 = vld1q_f32(zc + t);
+          float32x4_t z1 = vld1q_f32(zc + t + 4);
+          float32x4_t silu0 = vmulq_f32(z0, sg0);
+          float32x4_t silu1 = vmulq_f32(z1, sg1);
+          float32x4_t av0 = use_pa ? vfmaq_f32(z0, val, vmulq_f32(z0, vsubq_f32(sg0, vone))) : silu0;
+          float32x4_t av1 = use_pa ? vfmaq_f32(z1, val, vmulq_f32(z1, vsubq_f32(sg1, vone))) : silu1;
+          float32x4_t dsilu0 = vfmaq_f32(sg0, silu0, vsubq_f32(vone, sg0));
+          float32x4_t dsilu1 = vfmaq_f32(sg1, silu1, vsubq_f32(vone, sg1));
+          float32x4_t dphi0 = use_pa ? vfmaq_f32(vone, val, vsubq_f32(dsilu0, vone)) : dsilu0;
+          float32x4_t dphi1 = use_pa ? vfmaq_f32(vone, val, vsubq_f32(dsilu1, vone)) : dsilu1;
+          float32x4_t gl0 = vld1q_f32(glc + t);
+          float32x4_t gl1 = vld1q_f32(glc + t + 4);
+          float32x4_t sgg0 = vld1q_f32(sglc + t);
+          float32x4_t sgg1 = vld1q_f32(sglc + t + 4);
+          float32x4_t silug0 = vmulq_f32(gl0, sgg0);
+          float32x4_t silug1 = vmulq_f32(gl1, sgg1);
+          float32x4_t dsilug0 = vfmaq_f32(sgg0, silug0, vsubq_f32(vone, sgg0));
+          float32x4_t dsilug1 = vfmaq_f32(sgg1, silug1, vsubq_f32(vone, sgg1));
+          da0 = vmulq_f32(dh0, vfmaq_f32(vmulq_f32(vom_mu, dphi0), vmu, silug0));
+          da1 = vmulq_f32(dh1, vfmaq_f32(vmulq_f32(vom_mu, dphi1), vmu, silug1));
+          float32x4_t dg0 = vmulq_f32(vmulq_f32(dh0, vmu), vmulq_f32(z0, dsilug0));
+          float32x4_t dg1 = vmulq_f32(vmulq_f32(dh1, vmu), vmulq_f32(z1, dsilug1));
+          vst1q_f32(out_dg + t, dg0);
+          vst1q_f32(out_dg + t + 4, dg1);
+          gbg0 = vaddq_f32(gbg0, dg0);
+          gbg1 = vaddq_f32(gbg1, dg1);
+          if (use_pa) {
+            ga0 = vfmaq_f32(ga0, vmulq_f32(dh0, vom_mu), vmulq_f32(z0, vsubq_f32(sg0, vone)));
+            ga1 = vfmaq_f32(ga1, vmulq_f32(dh1, vom_mu), vmulq_f32(z1, vsubq_f32(sg1, vone)));
+          }
+          ggb0 = vfmaq_f32(ggb0, vmulq_f32(dh0, vdmu), vsubq_f32(vmulq_f32(silug0, z0), av0));
+          ggb1 = vfmaq_f32(ggb1, vmulq_f32(dh1, vdmu), vsubq_f32(vmulq_f32(silug1, z1), av1));
+        } else if (use_pa) {
           float32x4_t z0 = vld1q_f32(zc + t);
           float32x4_t z1 = vld1q_f32(zc + t + 4);
           float32x4_t silu0 = vmulq_f32(z0, sg0);
@@ -1619,8 +2020,10 @@ static inline void train_fused_rmsnorm_r_drop_skip_silu_bwd(
       }
       float gbs = vaddvq_f32(vaddq_f32(gb0, gb1));
       float gas = vaddvq_f32(vaddq_f32(ga0, ga1));
+      float gbgs = vaddvq_f32(vaddq_f32(gbg0, gbg1));
+      float ggbs = vaddvq_f32(vaddq_f32(ggb0, ggb1));
 #else
-      float gbs = 0.0f, gas = 0.0f;
+      float gbs = 0.0f, gas = 0.0f, gbgs = 0.0f, ggbs = 0.0f;
 #endif
       for (; t < bt; ++t) {
         const float ir = ir_b[t];
@@ -1631,7 +2034,22 @@ static inline void train_fused_rmsnorm_r_drop_skip_silu_bwd(
         if (out_dh) out_dh[t] = dh;
         const float sg = sgc[t];
         float da;
-        if (use_pa) {
+        if (use_glu) {
+          const float z = zc[t];
+          const float a_v = use_pa ? (z + al * z * (sg - 1.0f)) : (z * sg);
+          const float dsilu = sg + (z * sg) * (1.0f - sg);
+          const float dphi = use_pa ? (1.0f + al * (dsilu - 1.0f)) : dsilu;
+          const float gl = glc[t];
+          const float sgg = sglc[t];
+          const float silu_g = gl * sgg;
+          const float dsilu_g = sgg + silu_g * (1.0f - sgg);
+          da = dh * (om_mu * dphi + mu * silu_g);
+          const float dg = dh * mu * z * dsilu_g;
+          out_dg[t] = dg;
+          gbgs += dg;
+          if (use_pa) gas += dh * om_mu * z * (sg - 1.0f);
+          ggbs += dh * (silu_g * z - a_v) * dmu;
+        } else if (use_pa) {
           const float z = zc[t];
           const float dsilu = sg + (z * sg) * (1.0f - sg);
           da = dh * (1.0f + al * (dsilu - 1.0f));
@@ -1645,6 +2063,10 @@ static inline void train_fused_rmsnorm_r_drop_skip_silu_bwd(
       }
       gb_acc[c] += gbs;
       if (ga_acc && use_pa) ga_acc[c] += gas;
+      if (use_glu) {
+        if (gbg_acc) gbg_acc[c] += gbgs;
+        if (ggb_acc) ggb_acc[c] += ggbs;
+      }
     }
   }
 }
@@ -1980,9 +2402,9 @@ struct EpochShuffledData {
 
 struct alignas(128) KParThreadScratch {
   std::vector<float> H1, sig1, Z1, H1_drop;
-  std::vector<float> H2, sig2, Z2, H2_r3_drop;
-  std::vector<float> S_last, sig_last, Z_last, H_last_drop;
-  std::vector<float> delta_a, delta_b;
+  std::vector<float> H2, sig2, Z2, G2, sig_g2, H2_r3_drop;
+  std::vector<float> S_last, sig_last, Z_last, G_last, sig_g_last, H_last_drop;
+  std::vector<float> delta_a, delta_b, delta_g;
   std::vector<float> dCtx_sub;
   std::vector<float> W1_eff_tmp, grad_W1_eff_tmp;
   std::vector<float> Eta_tmp, dEta_tmp;
@@ -1990,6 +2412,7 @@ struct alignas(128) KParThreadScratch {
   std::vector<uint8_t> mask1, mask2, mask3;
   std::vector<float> gb1_acc, gb2_acc, gb3_acc, gr2_acc, gr3_acc;
   std::vector<float> ga1_acc, ga2_acc, ga3_acc;
+  std::vector<float> gbg2_acc, gbg3_acc, ggb2_acc, ggb3_acc;
   std::vector<float> col_dx;
   std::vector<float> per_th, per_pre, per_dpre, per_grad_cs;
   std::vector<float> ple_acc_pref, ple_acc_frac;
@@ -1998,7 +2421,7 @@ struct alignas(128) KParThreadScratch {
 
   void allocate(int max_B, int max_sub_ld, int H, int d_in, int out_dim,
                 int n_ple, int ple_bins, int k_ple_emb, int n_per, int k_freq, int d_proj,
-                bool use_film, int n_layers, bool has_hid_drop) {
+                bool use_film, int n_layers, bool has_hid_drop, bool use_glu = false) {
     const size_t bh = static_cast<size_t>(max_sub_ld) * static_cast<size_t>(H);
     H1.resize(bh);
     sig1.resize(bh);
@@ -2008,11 +2431,20 @@ struct alignas(128) KParThreadScratch {
       H2.resize(bh);
       sig2.resize(bh);
       Z2.resize(bh);
+      if (use_glu) {
+        G2.resize(bh);
+        sig_g2.resize(bh);
+      }
       H2_r3_drop.resize(bh);
     }
     S_last.resize(bh);
     sig_last.resize(bh);
     Z_last.resize(bh);
+    if (use_glu) {
+      G_last.resize(bh);
+      sig_g_last.resize(bh);
+      delta_g.resize(bh);
+    }
     H_last_drop.resize(bh);
     delta_a.resize(bh);
     delta_b.resize(bh);
@@ -2034,10 +2466,18 @@ struct alignas(128) KParThreadScratch {
     gr2_acc.resize(H);
     ga1_acc.resize(H);
     ga2_acc.resize(H);
+    if (use_glu) {
+      gbg2_acc.resize(H);
+      ggb2_acc.resize(H);
+    }
     if (n_layers >= 3) {
       gb3_acc.resize(H);
       gr3_acc.resize(H);
       ga3_acc.resize(H);
+      if (use_glu) {
+        gbg3_acc.resize(H);
+        ggb3_acc.resize(H);
+      }
     }
     const int max_B_ld = (max_B + 3) & ~3;
     col_dx.resize(max_B_ld);
@@ -2073,18 +2513,21 @@ struct KParBatchWork {
   std::vector<Eigen::MatrixXf> grad_W1_k;  // K x (d_in x H)
   std::vector<Eigen::VectorXf> grad_s_in_k; // K x d_in
   std::vector<Eigen::VectorXf> grad_alpha1_k, grad_alpha2_k, grad_alpha3_k; // K x H
+  std::vector<Eigen::VectorXf> grad_glu_beta2_k, grad_glu_beta3_k;          // K x H
   std::vector<Eigen::MatrixXf> grad_W2_k;  // K x (H x H)
   std::vector<Eigen::MatrixXf> grad_W3_k;  // K x (H x H)
+  std::vector<Eigen::MatrixXf> grad_W2_g_k; // K x (H x H)
+  std::vector<Eigen::MatrixXf> grad_W3_g_k; // K x (H x H)
   std::vector<Eigen::MatrixXf> grad_ctx_k; // K x (d_ctx x 2*H)
   std::vector<std::vector<float>> dX_tr_k; // K x (max_B_ld * d_train)
 
   // Deterministic fixed-order norm2 reduction buffers
-  std::vector<double> w1_col_n2, w2_col_n2, w3_col_n2;
+  std::vector<double> w1_col_n2, w2_col_n2, w3_col_n2, w2g_col_n2, w3g_col_n2;
   std::vector<double> ple_bias_n2, per_bias_n2, per_om_n2;
 
   void allocate(int max_B, int K, int H, int d_in, int d_train, int d_ctx,
                 int n_ple, int ple_bins, int k_ple_emb, int n_per, int k_freq, int d_proj,
-                bool use_film, int n_layers, bool has_in_drop) {
+                bool use_film, int n_layers, bool has_in_drop, bool use_glu = false) {
     const int max_B_ld = (max_B + 3) & ~3;
     X_in.resize(static_cast<size_t>(max_B_ld) * static_cast<size_t>(std::max(1, d_in)));
     if (n_ple > 0) {
@@ -2115,6 +2558,16 @@ struct KParBatchWork {
     if (n_layers >= 3) grad_alpha3_k.assign(K, Eigen::VectorXf::Zero(H));
     grad_W2_k.assign(K, Eigen::MatrixXf(H, H));
     if (n_layers >= 3) grad_W3_k.assign(K, Eigen::MatrixXf(H, H));
+    if (use_glu) {
+      grad_W2_g_k.assign(K, Eigen::MatrixXf(H, H));
+      grad_glu_beta2_k.assign(K, Eigen::VectorXf::Zero(H));
+      w2g_col_n2.assign(H, 0.0);
+      if (n_layers >= 3) {
+        grad_W3_g_k.assign(K, Eigen::MatrixXf(H, H));
+        grad_glu_beta3_k.assign(K, Eigen::VectorXf::Zero(H));
+        w3g_col_n2.assign(H, 0.0);
+      }
+    }
     if (d_train > 0) {
       dX_tr_k.assign(K, std::vector<float>(static_cast<size_t>(max_B_ld) * static_cast<size_t>(d_train)));
     }
@@ -2233,6 +2686,7 @@ struct TrunkConfig {
   bool use_film = true;
   bool use_input_scaling = true; // RealMLP learnable diagonal input scaling s_in folded into W1_eff
   bool use_param_act = true;     // RealMLP learnable linear-to-SiLU activation per hidden unit
+  bool use_glu = false;          // Real per-neuron adaptive SwiGLU gated hidden layers (L2 & L3)
   double label_smoothing = -1.0; // <0: adaptive (DirectTabM cls when not crisp), 0: off, >0: explicit
   double adam_beta2 = 0.95;      // RealMLP short-epoch AdamW beta2
   const char* log_label = "ResidualMLP";
@@ -2298,6 +2752,7 @@ struct SubTrunk {
   bool use_film = true;
   bool use_input_scaling = true;
   bool use_param_act = true;
+  bool use_glu = false;
   bool active = false;
   bool used_metal_fit = false;
   int best_epoch = 0;
@@ -2335,6 +2790,12 @@ struct SubTrunk {
   math::AdamParam R3;          // H x K (Layer-3 TabM Rademacher adapter when n_layers >= 3)
   math::AdamParam W3;          // H x H (when n_layers >= 3)
   math::AdamParam B3;          // H x K (when n_layers >= 3)
+  math::AdamParam W2_g;        // H x H (SwiGLU gate projection L2 when use_glu)
+  math::AdamParam B2_g;        // H x K (SwiGLU gate bias L2 when use_glu)
+  math::AdamParam glu_beta2;   // H x 1 (per-neuron adaptive SwiGLU blend logit L2)
+  math::AdamParam W3_g;        // H x H (SwiGLU gate projection L3 when use_glu && n_layers >= 3)
+  math::AdamParam B3_g;        // H x K (SwiGLU gate bias L3 when use_glu && n_layers >= 3)
+  math::AdamParam glu_beta3;   // H x 1 (per-neuron adaptive SwiGLU blend logit L3)
   math::AdamParam Gamma_film;  // d_ctx x H
   math::AdamParam Beta_film;   // d_ctx x H
   std::vector<math::AdamParam> W_out;  // K x (H x out_dim)
@@ -2362,6 +2823,16 @@ struct SubTrunk {
       W3.reset_first_moment();
       B3.reset_first_moment();
     }
+    if (use_glu) {
+      W2_g.reset_first_moment();
+      B2_g.reset_first_moment();
+      glu_beta2.reset_first_moment();
+      if (n_layers >= 3) {
+        W3_g.reset_first_moment();
+        B3_g.reset_first_moment();
+        glu_beta3.reset_first_moment();
+      }
+    }
     Gamma_film.reset_first_moment();
     Beta_film.reset_first_moment();
     for (auto& wo : W_out) wo.reset_first_moment();
@@ -2376,6 +2847,7 @@ struct SubTrunk {
     std::vector<Eigen::MatrixXf> cat_E;
     Eigen::MatrixXf s_in, act_alpha1, act_alpha2, act_alpha3;
     Eigen::MatrixXf R_in, W1, B1, R2, W2, B2, R3, W3, B3, Gamma_film, Beta_film, b_out;
+    Eigen::MatrixXf W2_g, B2_g, glu_beta2, W3_g, B3_g, glu_beta3;
     std::vector<Eigen::MatrixXf> W_out;
 
     void capture(const SubTrunk& m) {
@@ -2402,6 +2874,16 @@ struct SubTrunk {
         R3 = m.R3.val;
         W3 = m.W3.val;
         B3 = m.B3.val;
+      }
+      if (m.use_glu) {
+        W2_g = m.W2_g.val;
+        B2_g = m.B2_g.val;
+        glu_beta2 = m.glu_beta2.val;
+        if (m.n_layers >= 3) {
+          W3_g = m.W3_g.val;
+          B3_g = m.B3_g.val;
+          glu_beta3 = m.glu_beta3.val;
+        }
       }
       Gamma_film = m.Gamma_film.val;
       Beta_film = m.Beta_film.val;
@@ -2431,6 +2913,16 @@ struct SubTrunk {
         m.R3.val = R3;
         m.W3.val = W3;
         m.B3.val = B3;
+      }
+      if (m.use_glu) {
+        if (W2_g.size() > 0) m.W2_g.val = W2_g;
+        if (B2_g.size() > 0) m.B2_g.val = B2_g;
+        if (glu_beta2.size() > 0) m.glu_beta2.val = glu_beta2;
+        if (m.n_layers >= 3) {
+          if (W3_g.size() > 0) m.W3_g.val = W3_g;
+          if (B3_g.size() > 0) m.B3_g.val = B3_g;
+          if (glu_beta3.size() > 0) m.glu_beta3.val = glu_beta3;
+        }
       }
       m.Gamma_film.val = Gamma_film;
       m.Beta_film.val = Beta_film;
@@ -2469,6 +2961,20 @@ struct SubTrunk {
         m.W3.val.noalias() = lam_a * a.W3 + lam_b * b.W3;
         m.B3.val.noalias() = lam_a * a.B3 + lam_b * b.B3;
       }
+      if (m.use_glu) {
+        if (a.W2_g.size() > 0 && b.W2_g.size() == a.W2_g.size()) m.W2_g.val.noalias() = lam_a * a.W2_g + lam_b * b.W2_g;
+        if (a.B2_g.size() > 0 && b.B2_g.size() == a.B2_g.size()) m.B2_g.val.noalias() = lam_a * a.B2_g + lam_b * b.B2_g;
+        if (a.glu_beta2.size() > 0 && b.glu_beta2.size() == a.glu_beta2.size()) {
+          m.glu_beta2.val.noalias() = lam_a * a.glu_beta2 + lam_b * b.glu_beta2;
+        }
+        if (m.n_layers >= 3) {
+          if (a.W3_g.size() > 0 && b.W3_g.size() == a.W3_g.size()) m.W3_g.val.noalias() = lam_a * a.W3_g + lam_b * b.W3_g;
+          if (a.B3_g.size() > 0 && b.B3_g.size() == a.B3_g.size()) m.B3_g.val.noalias() = lam_a * a.B3_g + lam_b * b.B3_g;
+          if (a.glu_beta3.size() > 0 && b.glu_beta3.size() == a.glu_beta3.size()) {
+            m.glu_beta3.val.noalias() = lam_a * a.glu_beta3 + lam_b * b.glu_beta3;
+          }
+        }
+      }
       m.Gamma_film.val.noalias() = lam_a * a.Gamma_film + lam_b * b.Gamma_film;
       m.Beta_film.val.noalias() = lam_a * a.Beta_film + lam_b * b.Beta_film;
       m.b_out.val.noalias() = lam_a * a.b_out + lam_b * b.b_out;
@@ -2500,6 +3006,10 @@ struct SubTrunk {
     sp.use_input_scaling = use_input_scaling && (s_in.val.rows() == d_in);
     sp.use_param_act = use_param_act && (act_alpha1.val.rows() == H) && (act_alpha2.val.rows() == H) &&
                        (n_layers < 3 || act_alpha3.val.rows() == H);
+    sp.use_glu = use_glu && (W2_g.val.rows() == H) && (W2_g.val.cols() == H) &&
+                 (B2_g.val.rows() == H) && (B2_g.val.cols() == K) && (glu_beta2.val.rows() == H) &&
+                 (n_layers < 3 || ((W3_g.val.rows() == H) && (W3_g.val.cols() == H) &&
+                                   (B3_g.val.rows() == H) && (B3_g.val.cols() == K) && (glu_beta3.val.rows() == H)));
     sp.task = task;
     sp.n_rows_total = n_rows_total;
     sp.max_batch = max_batch;
@@ -2608,6 +3118,27 @@ struct SubTrunk {
         }
       }
     }
+    if (use_glu && lay.off_glu_beta_end > lay.off_glu_beta2) {
+      for (int r = 0; r < H; ++r) {
+        for (int c = 0; c < H; ++c) {
+          flat[lay.off_W2_g + static_cast<size_t>(r) * H + c] = W2_g.val(r, c);
+          if (n_layers >= 3) {
+            flat[lay.off_W3_g + static_cast<size_t>(r) * H + c] = W3_g.val(r, c);
+          }
+        }
+      }
+      for (int k = 0; k < K; ++k) {
+        for (int h = 0; h < H; ++h) {
+          size_t kh = static_cast<size_t>(k) * H + h;
+          flat[lay.off_B2_g + kh] = B2_g.val(h, k);
+          if (n_layers >= 3) flat[lay.off_B3_g + kh] = B3_g.val(h, k);
+        }
+      }
+      for (int h = 0; h < H; ++h) {
+        flat[lay.off_glu_beta2 + static_cast<size_t>(h)] = glu_beta2.val(h, 0);
+        if (n_layers >= 3) flat[lay.off_glu_beta3 + static_cast<size_t>(h)] = glu_beta3.val(h, 0);
+      }
+    }
   }
 
   void unpack_from_metal_flat(const metal_backend::MetalParamLayout& lay,
@@ -2700,6 +3231,35 @@ struct SubTrunk {
         }
       }
     }
+    if (use_glu && lay.off_glu_beta_end > lay.off_glu_beta2) {
+      if (W2_g.val.rows() != H || W2_g.val.cols() != H) W2_g.init(H, H, 0.0f);
+      if (B2_g.val.rows() != H || B2_g.val.cols() != K) B2_g.init(H, K, 0.0f);
+      if (glu_beta2.val.rows() != H) glu_beta2.init(H, 1, -1.10f);
+      if (n_layers >= 3) {
+        if (W3_g.val.rows() != H || W3_g.val.cols() != H) W3_g.init(H, H, 0.0f);
+        if (B3_g.val.rows() != H || B3_g.val.cols() != K) B3_g.init(H, K, 0.0f);
+        if (glu_beta3.val.rows() != H) glu_beta3.init(H, 1, -1.10f);
+      }
+      for (int r = 0; r < H; ++r) {
+        for (int c = 0; c < H; ++c) {
+          W2_g.val(r, c) = flat[lay.off_W2_g + static_cast<size_t>(r) * H + c];
+          if (n_layers >= 3) {
+            W3_g.val(r, c) = flat[lay.off_W3_g + static_cast<size_t>(r) * H + c];
+          }
+        }
+      }
+      for (int k = 0; k < K; ++k) {
+        for (int h = 0; h < H; ++h) {
+          size_t kh = static_cast<size_t>(k) * H + h;
+          B2_g.val(h, k) = flat[lay.off_B2_g + kh];
+          if (n_layers >= 3) B3_g.val(h, k) = flat[lay.off_B3_g + kh];
+        }
+      }
+      for (int h = 0; h < H; ++h) {
+        glu_beta2.val(h, 0) = flat[lay.off_glu_beta2 + static_cast<size_t>(h)];
+        if (n_layers >= 3) glu_beta3.val(h, 0) = flat[lay.off_glu_beta3 + static_cast<size_t>(h)];
+      }
+    }
   }
 #endif
 
@@ -2707,8 +3267,9 @@ struct SubTrunk {
                     int n_periodic, int kf, int dp,
                     int n_cat_arg, const std::vector<int>& cat_card_arg, const std::vector<int>& cat_dims_arg,
                     int d_context, int out_d, bool use_film_arg, std::mt19937& rng,
-                    int n_layers_arg = 2, double plr_sigma_arg = -1.0) {
+                    int n_layers_arg = 2, double plr_sigma_arg = -1.0, bool use_glu_arg = false) {
     use_film = use_film_arg;
+    use_glu = use_glu_arg;
     n_layers = std::clamp(n_layers_arg, 2, 3);
     K = std::clamp(k_path, 1, kMaxPathways);
     H = h_dim;
@@ -2824,6 +3385,20 @@ struct SubTrunk {
       B3.init(H, K);
       for (int i = 0; i < B3.val.size(); ++i) B3.val.data()[i] = static_cast<float>(norm_b(rng));
     }
+    if (use_glu) {
+      W2_g.init(H, H);
+      for (int i = 0; i < W2_g.val.size(); ++i) W2_g.val.data()[i] = static_cast<float>(norm_w(rng));
+      B2_g.init(H, K);
+      for (int i = 0; i < B2_g.val.size(); ++i) B2_g.val.data()[i] = static_cast<float>(norm_b(rng));
+      glu_beta2.init(H, 1, -1.10f); // sigmoid(-1.10) ~= 0.25 variance-preserving adaptive SwiGLU blend at init
+      if (n_layers >= 3) {
+        W3_g.init(H, H);
+        for (int i = 0; i < W3_g.val.size(); ++i) W3_g.val.data()[i] = static_cast<float>(norm_w(rng));
+        B3_g.init(H, K);
+        for (int i = 0; i < B3_g.val.size(); ++i) B3_g.val.data()[i] = static_cast<float>(norm_b(rng));
+        glu_beta3.init(H, 1, -1.10f);
+      }
+    }
 
     Gamma_film.init(d_ctx, H, 0.0f);
     Beta_film.init(d_ctx, H, 0.0f);
@@ -2934,9 +3509,9 @@ struct SubTrunk {
     std::vector<Eigen::MatrixXf> cache_Ps; // n_per x (max_rows x d_proj) sigmoid
     Eigen::MatrixXf Ctx_out, Gamma_b, dCtx_out; // max_rows x (2*H + K)
     Eigen::MatrixXf A1_all, Z1_all, H1_all, H1_norm, H1_drop;
-    Eigen::MatrixXf A2_all, Z2_all, S2_all, H2_all, H2_drop;
-    Eigen::MatrixXf H2_norm, H2_r3_drop, A3_all, Z3_all, S3_all, H3_all, H3_drop;
-    Eigen::MatrixXf dH3_all, dA3_all, dH2_norm, dH2_all, dA2_all, dH1_norm, dH1_all, dA1_all;
+    Eigen::MatrixXf A2_all, Z2_all, G2_all, sig_g2_all, S2_all, H2_all, H2_drop;
+    Eigen::MatrixXf H2_norm, H2_r3_drop, A3_all, Z3_all, G3_all, sig_g3_all, S3_all, H3_all, H3_drop;
+    Eigen::MatrixXf dH3_all, dA3_all, dG3_all, dH2_norm, dH2_all, dA2_all, dG2_all, dH1_norm, dH1_all, dA1_all;
     std::vector<float> rms_inv1, rms_inv2, ms_buf;   // k * max_rows, max_rows
     std::vector<Eigen::MatrixXf> Eta_k, dEta_k;
     Eigen::MatrixXf grad_W1_eff, grad_ctx_pack;
@@ -2947,7 +3522,7 @@ struct SubTrunk {
     void allocate(int max_b, int k_arg, int h_arg, int d_in_arg, int d_train_arg,
                   int d_ctx_arg, int out_dim_arg, int n_ple_arg, int pb_arg,
                   int n_per_arg, int k_freq_arg, int d_proj_arg, bool use_film_arg,
-                  int n_layers_arg = 2) {
+                  int n_layers_arg = 2, bool use_glu_arg = false) {
       max_rows = std::max(1, max_b);
       int k_max = k_arg * max_rows;
       int dt = std::max(1, d_train_arg);
@@ -2975,6 +3550,15 @@ struct SubTrunk {
       H1_drop.resize(k_max, h_arg);
       A2_all.resize(k_max, h_arg);
       Z2_all.resize(k_max, h_arg);
+      if (use_glu_arg) {
+        G2_all.resize(k_max, h_arg);
+        sig_g2_all.resize(k_max, h_arg);
+        dG2_all.resize(k_max, h_arg);
+      } else {
+        G2_all.resize(0, 0);
+        sig_g2_all.resize(0, 0);
+        dG2_all.resize(0, 0);
+      }
       S2_all.resize(k_max, h_arg);
       H2_all.resize(k_max, h_arg);
       H2_drop.resize(k_max, h_arg);
@@ -2983,6 +3567,15 @@ struct SubTrunk {
         H2_r3_drop.resize(k_max, h_arg);
         A3_all.resize(k_max, h_arg);
         Z3_all.resize(k_max, h_arg);
+        if (use_glu_arg) {
+          G3_all.resize(k_max, h_arg);
+          sig_g3_all.resize(k_max, h_arg);
+          dG3_all.resize(k_max, h_arg);
+        } else {
+          G3_all.resize(0, 0);
+          sig_g3_all.resize(0, 0);
+          dG3_all.resize(0, 0);
+        }
         S3_all.resize(k_max, h_arg);
         H3_all.resize(k_max, h_arg);
         H3_drop.resize(k_max, h_arg);
@@ -2995,6 +3588,9 @@ struct SubTrunk {
         H2_r3_drop.resize(0, 0);
         A3_all.resize(0, 0);
         Z3_all.resize(0, 0);
+        G3_all.resize(0, 0);
+        sig_g3_all.resize(0, 0);
+        dG3_all.resize(0, 0);
         S3_all.resize(0, 0);
         H3_all.resize(0, 0);
         H3_drop.resize(0, 0);
@@ -3030,13 +3626,14 @@ struct SubTrunk {
     std::vector<Eigen::MatrixXf> grad_cat_E;
     Eigen::MatrixXf grad_s_in, grad_alpha1, grad_alpha2, grad_alpha3;
     Eigen::MatrixXf grad_R_in, grad_W1, grad_B1, grad_R2, grad_W2, grad_B2, grad_R3, grad_W3, grad_B3, grad_Gamma, grad_Beta;
+    Eigen::MatrixXf grad_W2_g, grad_B2_g, grad_glu_beta2, grad_W3_g, grad_B3_g, grad_glu_beta3;
     Eigen::MatrixXf grad_b_out;
     std::vector<Eigen::MatrixXf> grad_W_out;
 
     void allocate(int k_arg, int h_arg, int d_in_arg, int d_ctx_arg, int out_dim_arg,
                   int n_ple_arg, int pb_arg, int n_per_arg, int k_freq_arg, int d_proj_arg,
                   int n_cat_arg, const std::vector<int>& cat_card_arg, const std::vector<int>& cat_dims_arg,
-                  bool use_film_arg, int n_layers_arg = 2) {
+                  bool use_film_arg, int n_layers_arg = 2, bool use_glu_arg = false) {
       grad_ple_W.assign(n_ple_arg, Eigen::MatrixXf(pb_arg, kPleEmb));
       grad_ple_bias.resize(n_ple_arg, kPleEmb);
       grad_per_om.resize(n_per_arg, k_freq_arg);
@@ -3067,6 +3664,27 @@ struct SubTrunk {
         grad_R3.resize(0, 0);
         grad_W3.resize(0, 0);
         grad_B3.resize(0, 0);
+      }
+      if (use_glu_arg) {
+        grad_W2_g.resize(h_arg, h_arg);
+        grad_B2_g.resize(h_arg, k_arg);
+        grad_glu_beta2.resize(h_arg, 1);
+        if (n_layers_arg >= 3) {
+          grad_W3_g.resize(h_arg, h_arg);
+          grad_B3_g.resize(h_arg, k_arg);
+          grad_glu_beta3.resize(h_arg, 1);
+        } else {
+          grad_W3_g.resize(0, 0);
+          grad_B3_g.resize(0, 0);
+          grad_glu_beta3.resize(0, 0);
+        }
+      } else {
+        grad_W2_g.resize(0, 0);
+        grad_B2_g.resize(0, 0);
+        grad_glu_beta2.resize(0, 0);
+        grad_W3_g.resize(0, 0);
+        grad_B3_g.resize(0, 0);
+        grad_glu_beta3.resize(0, 0);
       }
       if (use_film_arg) {
         grad_Gamma.resize(d_ctx_arg, h_arg);
@@ -3338,9 +3956,37 @@ struct SubTrunk {
     }
 
     // Layer 2 GEMM across packed KB rows
+    const bool has_glu = use_glu && (W2_g.val.rows() == H) && (W2_g.val.cols() == H) &&
+                         (B2_g.val.rows() == H) && (B2_g.val.cols() == K) && (glu_beta2.val.rows() == H) &&
+                         (n_layers < 3 || ((W3_g.val.rows() == H) && (W3_g.val.cols() == H) &&
+                                           (B3_g.val.rows() == H) && (B3_g.val.cols() == K) && (glu_beta3.val.rows() == H)));
     math::gemm_f32_raw(false, false, KB, H, H,
                        sw.H1_drop.data(), KB, W2.val.data(), H,
                        sw.A2_all.data(), KB, w2_scale, 0.0f);
+    if (has_glu) {
+      math::gemm_f32_raw(false, false, KB, H, H,
+                         sw.H1_drop.data(), KB, W2_g.val.data(), H,
+                         sw.G2_all.data(), KB, w2_scale, 0.0f);
+      float* g2_base_all = sw.G2_all.data();
+      float* sgg2_base_all = sw.sig_g2_all.data();
+      for (int c = 0; c < H; ++c) {
+        float* g2_cbase = g2_base_all + static_cast<size_t>(c) * KB;
+        float* sgg2_cbase = sgg2_base_all + static_cast<size_t>(c) * KB;
+        for (int k = 0; k < K; ++k) {
+          float bgk = B2_g.val(c, k);
+          size_t off = static_cast<size_t>(k) * B;
+          float* g2_col = g2_cbase + off;
+          float* sgg2_col = sgg2_cbase + off;
+          for (int bi = 0; bi < B; ++bi) {
+            float gv = g2_col[bi] + bgk;
+            g2_col[bi] = gv;
+            sgg2_col[bi] = std::clamp(-gv, -20.0f, 20.0f);
+          }
+        }
+      }
+      math::vexp_f32(n_act, sgg2_base_all, sgg2_base_all);
+      for (int i = 0; i < n_act; ++i) sgg2_base_all[i] = 1.0f / (1.0f + sgg2_base_all[i]);
+    }
     float* a2_base_all = sw.A2_all.data();
     float* z2_base_all = sw.Z2_all.data();
     float* neg2_buf = sw.dA2_all.data();
@@ -3367,9 +4013,13 @@ struct SubTrunk {
     if (n_layers >= 3) {
       for (int c = 0; c < H; ++c) {
         float al2 = has_pa ? act_alpha2.val(c, 0) : 1.0f;
+        float mu2 = has_glu ? (1.0f / (1.0f + std::exp(-std::clamp(glu_beta2.val(c, 0), -10.0f, 10.0f)))) : 0.0f;
+        float om_mu2 = 1.0f - mu2;
         float* a2_cbase = a2_base_all + static_cast<size_t>(c) * KB;
         float* s2_cbase = s2_base_all + static_cast<size_t>(c) * KB;
         float* h2_cbase = sw.H2_all.data() + static_cast<size_t>(c) * KB;
+        const float* g2_cbase = has_glu ? (sw.G2_all.data() + static_cast<size_t>(c) * KB) : nullptr;
+        const float* sgg2_cbase = has_glu ? (sw.sig_g2_all.data() + static_cast<size_t>(c) * KB) : nullptr;
         for (int k = 0; k < K; ++k) {
           size_t off = static_cast<size_t>(k) * B;
           size_t off_h1 = static_cast<size_t>(k * H + c) * B;
@@ -3377,10 +4027,13 @@ struct SubTrunk {
           float* s2_col = s2_cbase + off;
           float* h2_col = h2_cbase + off;
           const float* h1_col = h1_base + off_h1;
+          const float* g2_col = has_glu ? (g2_cbase + off) : nullptr;
+          const float* sgg2_col = has_glu ? (sgg2_cbase + off) : nullptr;
           for (int bi = 0; bi < B; ++bi) {
             float z = a2_col[bi];
             float sig = 1.0f / (1.0f + s2_col[bi]);
             float s2 = has_pa ? (z + al2 * z * (sig - 1.0f)) : (z * sig);
+            if (has_glu) s2 = om_mu2 * s2 + mu2 * ((g2_col[bi] * sgg2_col[bi]) * z);
             a2_col[bi] = sig;
             s2_col[bi] = s2;
             h2_col[bi] = s2 + 0.5f * h1_col[bi];
@@ -3422,10 +4075,34 @@ struct SubTrunk {
         }
       }
 
-      // Layer 3 GEMM + SiLU + FiLM + Skip(0.5*H2) + Drop(tag=4UL)
+      // Layer 3 GEMM + SiLU/SwiGLU + FiLM + Skip(0.5*H2) + Drop(tag=4UL)
       math::gemm_f32_raw(false, false, KB, H, H,
                          sw.H2_r3_drop.data(), KB, W3.val.data(), H,
                          sw.A3_all.data(), KB, w2_scale, 0.0f);
+      if (has_glu) {
+        math::gemm_f32_raw(false, false, KB, H, H,
+                           sw.H2_r3_drop.data(), KB, W3_g.val.data(), H,
+                           sw.G3_all.data(), KB, w2_scale, 0.0f);
+        float* g3_base_all = sw.G3_all.data();
+        float* sgg3_base_all = sw.sig_g3_all.data();
+        for (int c = 0; c < H; ++c) {
+          float* g3_cbase = g3_base_all + static_cast<size_t>(c) * KB;
+          float* sgg3_cbase = sgg3_base_all + static_cast<size_t>(c) * KB;
+          for (int k = 0; k < K; ++k) {
+            float bgk = B3_g.val(c, k);
+            size_t off = static_cast<size_t>(k) * B;
+            float* g3_col = g3_cbase + off;
+            float* sgg3_col = sgg3_cbase + off;
+            for (int bi = 0; bi < B; ++bi) {
+              float gv = g3_col[bi] + bgk;
+              g3_col[bi] = gv;
+              sgg3_col[bi] = std::clamp(-gv, -20.0f, 20.0f);
+            }
+          }
+        }
+        math::vexp_f32(n_act, sgg3_base_all, sgg3_base_all);
+        for (int i = 0; i < n_act; ++i) sgg3_base_all[i] = 1.0f / (1.0f + sgg3_base_all[i]);
+      }
       float* a3_base_all = sw.A3_all.data();
       float* z3_base_all = sw.Z3_all.data();
       float* neg3_buf = sw.dA3_all.data();
@@ -3451,10 +4128,14 @@ struct SubTrunk {
       math::vexp_f32(n_act, neg3_buf, s3_base_all);
       for (int c = 0; c < H; ++c) {
         float al3 = has_pa ? act_alpha3.val(c, 0) : 1.0f;
+        float mu3 = has_glu ? (1.0f / (1.0f + std::exp(-std::clamp(glu_beta3.val(c, 0), -10.0f, 10.0f)))) : 0.0f;
+        float om_mu3 = 1.0f - mu3;
         const float* g_col = use_film ? (sw.Gamma_b.data() + static_cast<size_t>(c) * B) : nullptr;
         const float* b_col = use_film ? (sw.Ctx_out.data() + static_cast<size_t>(H + c) * B) : nullptr;
         float* a3_cbase = a3_base_all + static_cast<size_t>(c) * KB;
         float* s3_cbase = s3_base_all + static_cast<size_t>(c) * KB;
+        const float* g3_cbase = has_glu ? (sw.G3_all.data() + static_cast<size_t>(c) * KB) : nullptr;
+        const float* sgg3_cbase = has_glu ? (sw.sig_g3_all.data() + static_cast<size_t>(c) * KB) : nullptr;
         const float* h2_cbase = sw.H2_all.data() + static_cast<size_t>(c) * KB;
         float* h3_cbase = sw.H3_all.data() + static_cast<size_t>(c) * KB;
         float* hd3_cbase = sw.H3_drop.data() + static_cast<size_t>(c) * KB;
@@ -3462,6 +4143,8 @@ struct SubTrunk {
           size_t off = static_cast<size_t>(k) * B;
           float* a3_col = a3_cbase + off;
           float* s3_col = s3_cbase + off;
+          const float* g3_col = has_glu ? (g3_cbase + off) : nullptr;
+          const float* sgg3_col = has_glu ? (sgg3_cbase + off) : nullptr;
           const float* h2_col = h2_cbase + off;
           float* h3_col = h3_cbase + off;
           float* hd3_col = hd3_cbase + off;
@@ -3471,6 +4154,7 @@ struct SubTrunk {
                 float z = a3_col[bi];
                 float sig = 1.0f / (1.0f + s3_col[bi]);
                 float s3 = has_pa ? (z + al3 * z * (sig - 1.0f)) : (z * sig);
+                if (has_glu) s3 = om_mu3 * s3 + mu3 * ((g3_col[bi] * sgg3_col[bi]) * z);
                 a3_col[bi] = sig;
                 s3_col[bi] = s3;
                 float h3v = s3 * (1.0f + g_col[bi]) + b_col[bi] + 0.5f * h2_col[bi];
@@ -3482,6 +4166,7 @@ struct SubTrunk {
                 float z = a3_col[bi];
                 float sig = 1.0f / (1.0f + s3_col[bi]);
                 float s3 = has_pa ? (z + al3 * z * (sig - 1.0f)) : (z * sig);
+                if (has_glu) s3 = om_mu3 * s3 + mu3 * ((g3_col[bi] * sgg3_col[bi]) * z);
                 a3_col[bi] = sig;
                 s3_col[bi] = s3;
                 float h3v = s3 + 0.5f * h2_col[bi];
@@ -3495,6 +4180,7 @@ struct SubTrunk {
               float z = a3_col[bi];
               float sig = 1.0f / (1.0f + s3_col[bi]);
               float s3 = has_pa ? (z + al3 * z * (sig - 1.0f)) : (z * sig);
+              if (has_glu) s3 = om_mu3 * s3 + mu3 * ((g3_col[bi] * sgg3_col[bi]) * z);
               a3_col[bi] = sig;
               s3_col[bi] = s3;
               float h3v = use_film ? (s3 * (1.0f + g_col[bi]) + b_col[bi] + 0.5f * h2_col[bi])
@@ -3514,10 +4200,14 @@ struct SubTrunk {
     } else {
       for (int c = 0; c < H; ++c) {
         float al2 = has_pa ? act_alpha2.val(c, 0) : 1.0f;
+        float mu2 = has_glu ? (1.0f / (1.0f + std::exp(-std::clamp(glu_beta2.val(c, 0), -10.0f, 10.0f)))) : 0.0f;
+        float om_mu2 = 1.0f - mu2;
         const float* g_col = use_film ? (sw.Gamma_b.data() + static_cast<size_t>(c) * B) : nullptr;
         const float* b_col = use_film ? (sw.Ctx_out.data() + static_cast<size_t>(H + c) * B) : nullptr;
         float* a2_cbase = a2_base_all + static_cast<size_t>(c) * KB;
         float* s2_cbase = s2_base_all + static_cast<size_t>(c) * KB;
+        const float* g2_cbase = has_glu ? (sw.G2_all.data() + static_cast<size_t>(c) * KB) : nullptr;
+        const float* sgg2_cbase = has_glu ? (sw.sig_g2_all.data() + static_cast<size_t>(c) * KB) : nullptr;
         float* h2_cbase = sw.H2_all.data() + static_cast<size_t>(c) * KB;
         float* hd_cbase = sw.H2_drop.data() + static_cast<size_t>(c) * KB;
         for (int k = 0; k < K; ++k) {
@@ -3525,6 +4215,8 @@ struct SubTrunk {
           size_t off_h1 = static_cast<size_t>(k * H + c) * B;
           float* a2_col = a2_cbase + off;
           float* s2_col = s2_cbase + off;
+          const float* g2_col = has_glu ? (g2_cbase + off) : nullptr;
+          const float* sgg2_col = has_glu ? (sgg2_cbase + off) : nullptr;
           float* h2_col = h2_cbase + off;
           float* hd_col = hd_cbase + off;
           const float* h1_col = h1_base + off_h1;
@@ -3534,6 +4226,7 @@ struct SubTrunk {
                 float z = a2_col[bi];
                 float sig = 1.0f / (1.0f + s2_col[bi]);
                 float s2 = has_pa ? (z + al2 * z * (sig - 1.0f)) : (z * sig);
+                if (has_glu) s2 = om_mu2 * s2 + mu2 * ((g2_col[bi] * sgg2_col[bi]) * z);
                 a2_col[bi] = sig;
                 s2_col[bi] = s2;
                 float h2v = s2 * (1.0f + g_col[bi]) + b_col[bi] + 0.5f * h1_col[bi];
@@ -3545,6 +4238,7 @@ struct SubTrunk {
                 float z = a2_col[bi];
                 float sig = 1.0f / (1.0f + s2_col[bi]);
                 float s2 = has_pa ? (z + al2 * z * (sig - 1.0f)) : (z * sig);
+                if (has_glu) s2 = om_mu2 * s2 + mu2 * ((g2_col[bi] * sgg2_col[bi]) * z);
                 a2_col[bi] = sig;
                 s2_col[bi] = s2;
                 float h2v = s2 + 0.5f * h1_col[bi];
@@ -3558,6 +4252,7 @@ struct SubTrunk {
               float z = a2_col[bi];
               float sig = 1.0f / (1.0f + s2_col[bi]);
               float s2 = has_pa ? (z + al2 * z * (sig - 1.0f)) : (z * sig);
+              if (has_glu) s2 = om_mu2 * s2 + mu2 * ((g2_col[bi] * sgg2_col[bi]) * z);
               a2_col[bi] = sig;
               s2_col[bi] = s2;
               float h2v = use_film ? (s2 * (1.0f + g_col[bi]) + b_col[bi] + 0.5f * h1_col[bi])
@@ -3626,6 +4321,10 @@ struct SubTrunk {
     sg.grad_alpha1.setZero();
     sg.grad_alpha2.setZero();
     if (n_layers >= 3) sg.grad_alpha3.setZero();
+    if (has_glu) {
+      sg.grad_glu_beta2.setZero();
+      if (n_layers >= 3) sg.grad_glu_beta3.setZero();
+    }
 
     if (n_layers >= 3) {
       for (int k = 0; k < K; ++k) {
@@ -3657,66 +4356,87 @@ struct SubTrunk {
         for (int c = 0; c < H; ++c) {
           float gb3 = 0.0f;
           float ga3 = 0.0f;
+          float gbg3 = 0.0f;
+          float ggb3 = 0.0f;
           float al3 = has_pa ? act_alpha3.val(c, 0) : 1.0f;
+          float mu3 = has_glu ? (1.0f / (1.0f + std::exp(-std::clamp(glu_beta3.val(c, 0), -10.0f, 10.0f)))) : 0.0f;
+          float om_mu3 = 1.0f - mu3;
+          float dmu3 = mu3 * om_mu3;
           size_t col_off = static_cast<size_t>(c) * KB + static_cast<size_t>(k) * B;
           const float* dh3_c = sw.dH3_all.data() + col_off;
           const float* s3_c = sw.S3_all.data() + col_off;
           const float* a3_c = sw.A3_all.data() + col_off;
           const float* z3_c = sw.Z3_all.data() + col_off;
+          const float* g3_c = has_glu ? (sw.G3_all.data() + col_off) : nullptr;
+          const float* sgg3_c = has_glu ? (sw.sig_g3_all.data() + col_off) : nullptr;
           float* da3_c = sw.dA3_all.data() + col_off;
-          if (use_film) {
-            const float* g_c = sw.Gamma_b.data() + static_cast<size_t>(c) * B;
-            float* dg_c = sw.dCtx_out.data() + static_cast<size_t>(c) * B;
-            float* db_c = sw.dCtx_out.data() + static_cast<size_t>(H + c) * B;
-            for (int bi = 0; bi < B; ++bi) {
-              float dh3v = dh3_c[bi];
+          float* dg3_c = has_glu ? (sw.dG3_all.data() + col_off) : nullptr;
+          const float* g_c = use_film ? (sw.Gamma_b.data() + static_cast<size_t>(c) * B) : nullptr;
+          float* dg_c = use_film ? (sw.dCtx_out.data() + static_cast<size_t>(c) * B) : nullptr;
+          float* db_c = use_film ? (sw.dCtx_out.data() + static_cast<size_t>(H + c) * B) : nullptr;
+          for (int bi = 0; bi < B; ++bi) {
+            float dh3v = dh3_c[bi];
+            float s3v = s3_c[bi];
+            float sig = a3_c[bi];
+            float ds3 = dh3v;
+            if (use_film) {
               float gv = g_c[bi];
-              float s3v = s3_c[bi];
-              float sig = a3_c[bi];
               dg_c[bi] += dh3v * s3v * (1.0f - gv * gv);
               db_c[bi] += dh3v;
-              float ds3 = dh3v * (1.0f + gv);
-              float da3;
-              if (has_pa) {
-                float z = z3_c[bi];
-                float dsilu = sig + (z * sig) * (1.0f - sig);
-                da3 = ds3 * (1.0f + al3 * (dsilu - 1.0f));
-                ga3 += ds3 * z * (sig - 1.0f);
-              } else {
-                da3 = ds3 * (sig + s3v * (1.0f - sig));
-              }
-              da3_c[bi] = da3;
-              gb3 += da3;
+              ds3 = dh3v * (1.0f + gv);
             }
-          } else {
-            for (int bi = 0; bi < B; ++bi) {
-              float dh3v = dh3_c[bi];
-              float s3v = s3_c[bi];
-              float sig = a3_c[bi];
-              float da3;
-              if (has_pa) {
-                float z = z3_c[bi];
-                float dsilu = sig + (z * sig) * (1.0f - sig);
-                da3 = dh3v * (1.0f + al3 * (dsilu - 1.0f));
-                ga3 += dh3v * z * (sig - 1.0f);
-              } else {
-                da3 = dh3v * (sig + s3v * (1.0f - sig));
-              }
-              da3_c[bi] = da3;
-              gb3 += da3;
+            float da3;
+            if (has_glu) {
+              float z = z3_c[bi];
+              float a_v = has_pa ? (z + al3 * z * (sig - 1.0f)) : (z * sig);
+              float dsilu = sig + (z * sig) * (1.0f - sig);
+              float dphi = has_pa ? (1.0f + al3 * (dsilu - 1.0f)) : dsilu;
+              float gl = g3_c[bi];
+              float sgg = sgg3_c[bi];
+              float silu_g = gl * sgg;
+              float dsilu_g = sgg + silu_g * (1.0f - sgg);
+              da3 = ds3 * (om_mu3 * dphi + mu3 * silu_g);
+              float dg3 = ds3 * mu3 * z * dsilu_g;
+              dg3_c[bi] = dg3;
+              gbg3 += dg3;
+              if (has_pa) ga3 += ds3 * om_mu3 * z * (sig - 1.0f);
+              ggb3 += ds3 * (silu_g * z - a_v) * dmu3;
+            } else if (has_pa) {
+              float z = z3_c[bi];
+              float dsilu = sig + (z * sig) * (1.0f - sig);
+              da3 = ds3 * (1.0f + al3 * (dsilu - 1.0f));
+              ga3 += ds3 * z * (sig - 1.0f);
+            } else {
+              da3 = ds3 * (sig + s3v * (1.0f - sig));
             }
+            da3_c[bi] = da3;
+            gb3 += da3;
           }
           sg.grad_B3(c, k) = gb3;
           if (has_pa) sg.grad_alpha3(c, 0) += ga3;
+          if (has_glu) {
+            sg.grad_B3_g(c, k) = gbg3;
+            sg.grad_glu_beta3(c, 0) += ggb3;
+          }
         }
       }
 
       math::gemm_f32_raw(true, false, H, H, KB,
                          sw.H2_r3_drop.data(), KB, sw.dA3_all.data(), KB,
                          sg.grad_W3.data(), H, w2_scale, 0.0f);
+      if (has_glu) {
+        math::gemm_f32_raw(true, false, H, H, KB,
+                           sw.H2_r3_drop.data(), KB, sw.dG3_all.data(), KB,
+                           sg.grad_W3_g.data(), H, w2_scale, 0.0f);
+      }
       math::gemm_f32_raw(false, true, KB, H, H,
                          sw.dA3_all.data(), KB, W3.val.data(), H,
                          sw.dH2_norm.data(), KB, w2_scale, 0.0f);
+      if (has_glu) {
+        math::gemm_f32_raw(false, true, KB, H, H,
+                           sw.dG3_all.data(), KB, W3_g.val.data(), H,
+                           sw.dH2_norm.data(), KB, w2_scale, 1.0f);
+      }
 
       sg.grad_R3.setZero();
       for (int k = 0; k < K; ++k) {
@@ -3761,18 +4481,41 @@ struct SubTrunk {
           const float* sig2_c = sw.A2_all.data() + col_l2;
           const float* z2_c = sw.Z2_all.data() + col_l2;
           const float* s2_c = sw.S2_all.data() + col_l2;
+          const float* g2_c = has_glu ? (sw.G2_all.data() + col_l2) : nullptr;
+          const float* sgg2_c = has_glu ? (sw.sig_g2_all.data() + col_l2) : nullptr;
           float* dh2_c = sw.dH2_all.data() + col_l2;
           float* da2_c = sw.dA2_all.data() + col_l2;
+          float* dg2_c = has_glu ? (sw.dG2_all.data() + col_l2) : nullptr;
           float gb2 = 0.0f;
           float ga2 = 0.0f;
+          float gbg2 = 0.0f;
+          float ggb2 = 0.0f;
           float al2 = has_pa ? act_alpha2.val(c, 0) : 1.0f;
+          float mu2 = has_glu ? (1.0f / (1.0f + std::exp(-std::clamp(glu_beta2.val(c, 0), -10.0f, 10.0f)))) : 0.0f;
+          float om_mu2 = 1.0f - mu2;
+          float dmu2 = mu2 * om_mu2;
           for (int bi = 0; bi < B; ++bi) {
             float dnorm = inv_r2_k[bi] * (dhn_c[bi] - hn_c[bi] * ms[bi]);
             float dh2 = dnorm + 0.5f * dh3_c[bi];
             dh2_c[bi] = dh2;
             float sig = sig2_c[bi];
             float da2;
-            if (has_pa) {
+            if (has_glu) {
+              float z = z2_c[bi];
+              float a_v = has_pa ? (z + al2 * z * (sig - 1.0f)) : (z * sig);
+              float dsilu = sig + (z * sig) * (1.0f - sig);
+              float dphi = has_pa ? (1.0f + al2 * (dsilu - 1.0f)) : dsilu;
+              float gl = g2_c[bi];
+              float sgg = sgg2_c[bi];
+              float silu_g = gl * sgg;
+              float dsilu_g = sgg + silu_g * (1.0f - sgg);
+              da2 = dh2 * (om_mu2 * dphi + mu2 * silu_g);
+              float dg2 = dh2 * mu2 * z * dsilu_g;
+              dg2_c[bi] = dg2;
+              gbg2 += dg2;
+              if (has_pa) ga2 += dh2 * om_mu2 * z * (sig - 1.0f);
+              ggb2 += dh2 * (silu_g * z - a_v) * dmu2;
+            } else if (has_pa) {
               float z = z2_c[bi];
               float dsilu = sig + (z * sig) * (1.0f - sig);
               da2 = dh2 * (1.0f + al2 * (dsilu - 1.0f));
@@ -3785,6 +4528,10 @@ struct SubTrunk {
           }
           sg.grad_B2(c, k) = gb2;
           if (has_pa) sg.grad_alpha2(c, 0) += ga2;
+          if (has_glu) {
+            sg.grad_B2_g(c, k) = gbg2;
+            sg.grad_glu_beta2(c, 0) += ggb2;
+          }
         }
       }
     } else {
@@ -3817,57 +4564,68 @@ struct SubTrunk {
         for (int c = 0; c < H; ++c) {
           float gb2 = 0.0f;
           float ga2 = 0.0f;
+          float gbg2 = 0.0f;
+          float ggb2 = 0.0f;
           float al2 = has_pa ? act_alpha2.val(c, 0) : 1.0f;
+          float mu2 = has_glu ? (1.0f / (1.0f + std::exp(-std::clamp(glu_beta2.val(c, 0), -10.0f, 10.0f)))) : 0.0f;
+          float om_mu2 = 1.0f - mu2;
+          float dmu2 = mu2 * om_mu2;
           size_t col_off = static_cast<size_t>(c) * KB + static_cast<size_t>(k) * B;
           const float* dh2_c = sw.dH2_all.data() + col_off;
           const float* s2_c = sw.S2_all.data() + col_off;
           const float* a2_c = sw.A2_all.data() + col_off;
           const float* z2_c = sw.Z2_all.data() + col_off;
+          const float* g2_c = has_glu ? (sw.G2_all.data() + col_off) : nullptr;
+          const float* sgg2_c = has_glu ? (sw.sig_g2_all.data() + col_off) : nullptr;
           float* da2_c = sw.dA2_all.data() + col_off;
-          if (use_film) {
-            const float* g_c = sw.Gamma_b.data() + static_cast<size_t>(c) * B;
-            float* dg_c = sw.dCtx_out.data() + static_cast<size_t>(c) * B;
-            float* db_c = sw.dCtx_out.data() + static_cast<size_t>(H + c) * B;
-            for (int bi = 0; bi < B; ++bi) {
-              float dh2v = dh2_c[bi];
+          float* dg2_c = has_glu ? (sw.dG2_all.data() + col_off) : nullptr;
+          const float* g_c = use_film ? (sw.Gamma_b.data() + static_cast<size_t>(c) * B) : nullptr;
+          float* dg_c = use_film ? (sw.dCtx_out.data() + static_cast<size_t>(c) * B) : nullptr;
+          float* db_c = use_film ? (sw.dCtx_out.data() + static_cast<size_t>(H + c) * B) : nullptr;
+          for (int bi = 0; bi < B; ++bi) {
+            float dh2v = dh2_c[bi];
+            float s2v = s2_c[bi];
+            float sig = a2_c[bi];
+            float ds2 = dh2v;
+            if (use_film) {
               float gv = g_c[bi];
-              float s2v = s2_c[bi];
-              float sig = a2_c[bi];
               dg_c[bi] += dh2v * s2v * (1.0f - gv * gv);
               db_c[bi] += dh2v;
-              float ds2 = dh2v * (1.0f + gv);
-              float da2;
-              if (has_pa) {
-                float z = z2_c[bi];
-                float dsilu = sig + (z * sig) * (1.0f - sig);
-                da2 = ds2 * (1.0f + al2 * (dsilu - 1.0f));
-                ga2 += ds2 * z * (sig - 1.0f);
-              } else {
-                da2 = ds2 * (sig + s2v * (1.0f - sig));
-              }
-              da2_c[bi] = da2;
-              gb2 += da2;
+              ds2 = dh2v * (1.0f + gv);
             }
-          } else {
-            for (int bi = 0; bi < B; ++bi) {
-              float dh2v = dh2_c[bi];
-              float s2v = s2_c[bi];
-              float sig = a2_c[bi];
-              float da2;
-              if (has_pa) {
-                float z = z2_c[bi];
-                float dsilu = sig + (z * sig) * (1.0f - sig);
-                da2 = dh2v * (1.0f + al2 * (dsilu - 1.0f));
-                ga2 += dh2v * z * (sig - 1.0f);
-              } else {
-                da2 = dh2v * (sig + s2v * (1.0f - sig));
-              }
-              da2_c[bi] = da2;
-              gb2 += da2;
+            float da2;
+            if (has_glu) {
+              float z = z2_c[bi];
+              float a_v = has_pa ? (z + al2 * z * (sig - 1.0f)) : (z * sig);
+              float dsilu = sig + (z * sig) * (1.0f - sig);
+              float dphi = has_pa ? (1.0f + al2 * (dsilu - 1.0f)) : dsilu;
+              float gl = g2_c[bi];
+              float sgg = sgg2_c[bi];
+              float silu_g = gl * sgg;
+              float dsilu_g = sgg + silu_g * (1.0f - sgg);
+              da2 = ds2 * (om_mu2 * dphi + mu2 * silu_g);
+              float dg2 = ds2 * mu2 * z * dsilu_g;
+              dg2_c[bi] = dg2;
+              gbg2 += dg2;
+              if (has_pa) ga2 += ds2 * om_mu2 * z * (sig - 1.0f);
+              ggb2 += ds2 * (silu_g * z - a_v) * dmu2;
+            } else if (has_pa) {
+              float z = z2_c[bi];
+              float dsilu = sig + (z * sig) * (1.0f - sig);
+              da2 = ds2 * (1.0f + al2 * (dsilu - 1.0f));
+              ga2 += ds2 * z * (sig - 1.0f);
+            } else {
+              da2 = ds2 * (sig + s2v * (1.0f - sig));
             }
+            da2_c[bi] = da2;
+            gb2 += da2;
           }
           sg.grad_B2(c, k) = gb2;
           if (has_pa) sg.grad_alpha2(c, 0) += ga2;
+          if (has_glu) {
+            sg.grad_B2_g(c, k) = gbg2;
+            sg.grad_glu_beta2(c, 0) += ggb2;
+          }
         }
       }
     }
@@ -3875,9 +4633,19 @@ struct SubTrunk {
     math::gemm_f32_raw(true, false, H, H, KB,
                        sw.H1_drop.data(), KB, sw.dA2_all.data(), KB,
                        sg.grad_W2.data(), H, w2_scale, 0.0f);
+    if (has_glu) {
+      math::gemm_f32_raw(true, false, H, H, KB,
+                         sw.H1_drop.data(), KB, sw.dG2_all.data(), KB,
+                         sg.grad_W2_g.data(), H, w2_scale, 0.0f);
+    }
     math::gemm_f32_raw(false, true, KB, H, H,
                        sw.dA2_all.data(), KB, W2.val.data(), H,
                        sw.dH1_norm.data(), KB, w2_scale, 0.0f);
+    if (has_glu) {
+      math::gemm_f32_raw(false, true, KB, H, H,
+                         sw.dG2_all.data(), KB, W2_g.val.data(), H,
+                         sw.dH1_norm.data(), KB, w2_scale, 1.0f);
+    }
 
     // Stride-1 contiguous backprop through R2 -> H1 dropout -> Pre-Layer-2 RMSNorm -> + 0.5*dH2 -> SiLU(A1+B1)
     sg.grad_R2.setZero();
@@ -4258,9 +5026,14 @@ struct SubTrunk {
         // 2. Pathway-sequential L2-resident ping-pong forward across k = 0..K-1
         const bool has_pa_ev = use_param_act && (act_alpha1.val.rows() == H) && (act_alpha2.val.rows() == H) &&
                                (n_layers < 3 || act_alpha3.val.rows() == H);
+        const bool has_glu_ev = use_glu && (W2_g.val.rows() == H) && (W2_g.val.cols() == H) &&
+                                (B2_g.val.rows() == H) && (B2_g.val.cols() == K) && (glu_beta2.val.rows() == H) &&
+                                (n_layers < 3 || ((W3_g.val.rows() == H) && (W3_g.val.cols() == H) &&
+                                                  (B3_g.val.rows() == H) && (B3_g.val.cols() == K) && (glu_beta3.val.rows() == H)));
         const float* al1_ev = has_pa_ev ? act_alpha1.val.data() : nullptr;
         const float* al2_ev = has_pa_ev ? act_alpha2.val.data() : nullptr;
         const float* al3_ev = (has_pa_ev && n_layers >= 3) ? act_alpha3.val.data() : nullptr;
+        float* buf_g = has_glu_ev ? tls.buf_g.data() : nullptr;
         for (int k = 0; k < K; ++k) {
           const float* w1_eff_k = bp.W1_eff.data() + static_cast<size_t>(k * H) * static_cast<size_t>(d_in);
           math::gemm_f32_raw(false, false, B, H, d_in,
@@ -4273,32 +5046,48 @@ struct SubTrunk {
               B1.val.col(k).data(), R2.val.col(k).data(),
               buf0, B_ld, buf1, B_ld, B, H, inv_H_f, al1_ev);
 
-          // L2 GEMM: buf2 = w2_scale * buf1 @ W2
+          // L2 GEMM: buf2 = w2_scale * buf1 @ W2 [+ buf_g = w2_scale * buf1 @ W2_g if SwiGLU]
           math::gemm_f32_raw(false, false, B, H, H,
                              buf1, B_ld, W2.val.data(), H,
                              buf2, B_ld, w2_scale, 0.0f);
+          if (has_glu_ev) {
+            math::gemm_f32_raw(false, false, B, H, H,
+                               buf1, B_ld, W2_g.val.data(), H,
+                               buf_g, B_ld, w2_scale, 0.0f);
+          }
 
           if (n_layers >= 3) {
-            // Fused L2 SiLU + Skip(0.5*H1) + RMSNorm2 + R3: (buf2, buf0) -> buf0 (H2), buf1 (H2_norm * R3)
+            // Fused L2 SiLU/SwiGLU + Skip(0.5*H1) + RMSNorm2 + R3: (buf2, buf0) -> buf0 (H2), buf1 (H2_norm * R3)
             trunk_detail::eval_fused_silu_skip_rmsnorm_r(
                 buf2, B_ld, buf0, B_ld,
                 B2.val.col(k).data(), R3.val.col(k).data(),
-                buf0, B_ld, buf1, B_ld, B, H, inv_H_f, al2_ev);
+                buf0, B_ld, buf1, B_ld, B, H, inv_H_f, al2_ev,
+                buf_g, B_ld, has_glu_ev ? B2_g.val.col(k).data() : nullptr,
+                has_glu_ev ? glu_beta2.val.data() : nullptr);
 
-            // L3 GEMM: buf2 = w2_scale * buf1 @ W3
+            // L3 GEMM: buf2 = w2_scale * buf1 @ W3 [+ buf_g = w2_scale * buf1 @ W3_g if SwiGLU]
             math::gemm_f32_raw(false, false, B, H, H,
                                buf1, B_ld, W3.val.data(), H,
                                buf2, B_ld, w2_scale, 0.0f);
+            if (has_glu_ev) {
+              math::gemm_f32_raw(false, false, B, H, H,
+                                 buf1, B_ld, W3_g.val.data(), H,
+                                 buf_g, B_ld, w2_scale, 0.0f);
+            }
 
-            // Fused L3 SiLU + FiLM + Skip(0.5*H2) in-place into buf2
+            // Fused L3 SiLU/SwiGLU + FiLM + Skip(0.5*H2) in-place into buf2
             trunk_detail::eval_fused_last_silu_film_skip(
                 buf2, B_ld, buf0, B_ld, B3.val.col(k).data(),
-                g_ptr, B, b_ptr, B, B, H, al3_ev);
+                g_ptr, B, b_ptr, B, B, H, al3_ev,
+                buf_g, B_ld, has_glu_ev ? B3_g.val.col(k).data() : nullptr,
+                has_glu_ev ? glu_beta3.val.data() : nullptr);
           } else {
-            // Fused L2 SiLU + FiLM + Skip(0.5*H1) in-place into buf2
+            // Fused L2 SiLU/SwiGLU + FiLM + Skip(0.5*H1) in-place into buf2
             trunk_detail::eval_fused_last_silu_film_skip(
                 buf2, B_ld, buf0, B_ld, B2.val.col(k).data(),
-                g_ptr, B, b_ptr, B, B, H, al2_ev);
+                g_ptr, B, b_ptr, B, B, H, al2_ev,
+                buf_g, B_ld, has_glu_ev ? B2_g.val.col(k).data() : nullptr,
+                has_glu_ev ? glu_beta2.val.data() : nullptr);
           }
 
           // Output head into eta_k[k] (B x out_dim ColMajor)
@@ -4449,7 +5238,7 @@ struct SubTrunk {
       {
         trunk_detail::ScopedSingleThreadBlas blas_guard;
         thread_local trunk_detail::EvalThreadScratch tls;
-        tls.ensure(chunk, chunk_ld, K, H, d_in, n_per, k_freq, d_proj, out_dim, use_film, need_h, q_nn_use);
+        tls.ensure(chunk, chunk_ld, K, H, d_in, n_per, k_freq, d_proj, out_dim, use_film, need_h, q_nn_use, use_glu);
 #pragma omp for schedule(dynamic, 1)
         for (int ch = 0; ch < n_chunks; ++ch) {
           run_eval_chunk(ch, tls);
@@ -4460,7 +5249,7 @@ struct SubTrunk {
     {
       trunk_detail::ScopedSingleThreadBlas blas_guard;
       thread_local trunk_detail::EvalThreadScratch tls;
-      tls.ensure(chunk, chunk_ld, K, H, d_in, n_per, k_freq, d_proj, out_dim, use_film, need_h, q_nn_use);
+      tls.ensure(chunk, chunk_ld, K, H, d_in, n_per, k_freq, d_proj, out_dim, use_film, need_h, q_nn_use, use_glu);
       for (int ch = 0; ch < n_chunks; ++ch) {
         run_eval_chunk(ch, tls);
       }
@@ -4588,6 +5377,32 @@ struct SubTrunk {
     if (act_alpha1.val.rows() != H) act_alpha1.init(H, 1, 1.0f);
     if (act_alpha2.val.rows() != H) act_alpha2.init(H, 1, 1.0f);
     if (n_layers >= 3 && act_alpha3.val.rows() != H) act_alpha3.init(H, 1, 1.0f);
+    use_glu = cfg.use_glu;
+    if (use_glu) {
+      std::mt19937 rng_g(static_cast<uint32_t>(seed + 4242));
+      std::normal_distribution<double> norm_wg(0.0, 1.0);
+      std::normal_distribution<double> norm_bg(0.0, 0.06);
+      if (W2_g.val.rows() != H || W2_g.val.cols() != H) {
+        W2_g.init(H, H);
+        for (int i = 0; i < W2_g.val.size(); ++i) W2_g.val.data()[i] = static_cast<float>(norm_wg(rng_g));
+      }
+      if (B2_g.val.rows() != H || B2_g.val.cols() != K) {
+        B2_g.init(H, K);
+        for (int i = 0; i < B2_g.val.size(); ++i) B2_g.val.data()[i] = static_cast<float>(norm_bg(rng_g));
+      }
+      if (glu_beta2.val.rows() != H) glu_beta2.init(H, 1, -1.10f);
+      if (n_layers >= 3) {
+        if (W3_g.val.rows() != H || W3_g.val.cols() != H) {
+          W3_g.init(H, H);
+          for (int i = 0; i < W3_g.val.size(); ++i) W3_g.val.data()[i] = static_cast<float>(norm_wg(rng_g));
+        }
+        if (B3_g.val.rows() != H || B3_g.val.cols() != K) {
+          B3_g.init(H, K);
+          for (int i = 0; i < B3_g.val.size(); ++i) B3_g.val.data()[i] = static_cast<float>(norm_bg(rng_g));
+        }
+        if (glu_beta3.val.rows() != H) glu_beta3.init(H, 1, -1.10f);
+      }
+    }
     Snapshot best_snap, c1_snap, second_snap, live_snap;
     best_snap.capture(*this);
     Eigen::MatrixXd best_va_delta = Eigen::MatrixXd::Zero(n_va, out_dim);
@@ -5013,7 +5828,7 @@ struct SubTrunk {
     std::vector<SliceGrad> slice_grads(max_slices);
     for (int si = 0; si < max_slices; ++si) {
       slice_grads[si].allocate(K, H, d_in, d_ctx, out_dim, n_ple, ple_bins, n_per, k_freq, d_proj,
-                               n_cat, cat_card, cat_dims, use_film, n_layers);
+                               n_cat, cat_card, cat_dims, use_film, n_layers, use_glu);
     }
 
     // Build flat descriptor table for deterministic norm2 + clip + AdamW + EMA
@@ -5060,6 +5875,22 @@ struct SubTrunk {
         slot_alpha3 = push_slot(&act_alpha3, [](SliceGrad& sg) { return &sg.grad_alpha3; }, 2.0f, 0.0f, true, -0.25f, 1.5f);
       }
     }
+    int slot_W2_g = -1, slot_B2_g = -1, slot_glu_beta2 = -1;
+    int slot_W3_g = -1, slot_B3_g = -1, slot_glu_beta3 = -1;
+    const bool has_glu_tr = use_glu && (W2_g.val.rows() == H) && (W2_g.val.cols() == H) &&
+                            (B2_g.val.rows() == H) && (B2_g.val.cols() == K) && (glu_beta2.val.rows() == H) &&
+                            (n_layers < 3 || ((W3_g.val.rows() == H) && (W3_g.val.cols() == H) &&
+                                              (B3_g.val.rows() == H) && (B3_g.val.cols() == K) && (glu_beta3.val.rows() == H)));
+    if (has_glu_tr) {
+      slot_W2_g = push_slot(&W2_g, [](SliceGrad& sg) { return &sg.grad_W2_g; }, 1.0f, 1.0f);
+      slot_B2_g = push_slot(&B2_g, [](SliceGrad& sg) { return &sg.grad_B2_g; }, 1.0f, 0.0f);
+      slot_glu_beta2 = push_slot(&glu_beta2, [](SliceGrad& sg) { return &sg.grad_glu_beta2; }, 2.0f, 0.0f, true, -6.0f, 6.0f);
+      if (n_layers >= 3) {
+        slot_W3_g = push_slot(&W3_g, [](SliceGrad& sg) { return &sg.grad_W3_g; }, 1.0f, 1.0f);
+        slot_B3_g = push_slot(&B3_g, [](SliceGrad& sg) { return &sg.grad_B3_g; }, 1.0f, 0.0f);
+        slot_glu_beta3 = push_slot(&glu_beta3, [](SliceGrad& sg) { return &sg.grad_glu_beta3; }, 2.0f, 0.0f, true, -6.0f, 6.0f);
+      }
+    }
     int slot_Gamma = -1, slot_Beta = -1;
     if (use_film) {
       slot_Gamma = push_slot(&Gamma_film, [](SliceGrad& sg) { return &sg.grad_Gamma; }, 0.5f, 1.0f);
@@ -5102,7 +5933,7 @@ struct SubTrunk {
 
     // Direct slots whose gradients are written directly by k-tasks (no cross-k reduction needed)
     std::vector<int> direct_norm_slots;
-    direct_norm_slots.reserve(8 + K);
+    direct_norm_slots.reserve(10 + K);
     direct_norm_slots.push_back(slot_B1);
     direct_norm_slots.push_back(slot_R2);
     direct_norm_slots.push_back(slot_B2);
@@ -5110,16 +5941,23 @@ struct SubTrunk {
       direct_norm_slots.push_back(slot_R3);
       direct_norm_slots.push_back(slot_B3);
     }
+    if (has_glu_tr) {
+      direct_norm_slots.push_back(slot_B2_g);
+      if (n_layers >= 3) direct_norm_slots.push_back(slot_B3_g);
+    }
     direct_norm_slots.push_back(slot_R_in);
     direct_norm_slots.push_back(slot_b_out);
     for (int k = 0; k < K; ++k) direct_norm_slots.push_back(slot_W_out0 + k);
     const int n_direct_norm = static_cast<int>(direct_norm_slots.size());
 
-    // Non-W1/W2/W3 slots for Stage 4 AdamW+EMA update
+    // Non-W1/W2/W3/W2_g/W3_g slots for Stage 4 AdamW+EMA update
     std::vector<int> other_update_slots;
     other_update_slots.reserve(n_slots);
     for (int ti = 0; ti < n_slots; ++ti) {
-      if (ti != slot_W1 && ti != slot_W2 && ti != slot_W3) other_update_slots.push_back(ti);
+      if (ti != slot_W1 && ti != slot_W2 && ti != slot_W3 &&
+          ti != slot_W2_g && ti != slot_W3_g) {
+        other_update_slots.push_back(ti);
+      }
     }
     const int n_other_update = static_cast<int>(other_update_slots.size());
 
@@ -5134,7 +5972,7 @@ struct SubTrunk {
     if (use_kpar) {
       shuf_data.allocate(n_tr, d_static, n_ple, n_per, n_cat, d_ctx, out_dim, use_film, sample_weight != nullptr);
       kpar_bw.allocate(eff_batch, K, H, d_in, d_train, d_ctx, n_ple, ple_bins, kPleEmb,
-                       n_per, k_freq, d_proj, use_film, n_layers, in_thresh_u24 > 0u);
+                       n_per, k_freq, d_proj, use_film, n_layers, in_thresh_u24 > 0u, has_glu_tr);
       int max_n_sub = 1, max_sub_step = eff_batch;
       trunk_detail::compute_sub_batch_plan(eff_batch, max_n_sub, max_sub_step);
       (void)max_n_sub;
@@ -5143,7 +5981,7 @@ struct SubTrunk {
       kpar_tls.resize(n_thr_cpu);
       for (int t = 0; t < n_thr_cpu; ++t) {
         kpar_tls[t].allocate(eff_batch, max_sub_ld, H, d_in, out_dim, n_ple, ple_bins, kPleEmb,
-                             n_per, k_freq, d_proj, use_film, n_layers, hid_thresh_u24 > 0u);
+                             n_per, k_freq, d_proj, use_film, n_layers, hid_thresh_u24 > 0u, has_glu_tr);
       }
       if (use_film) {
         gamma_col_n2.assign(H, 0.0);
@@ -5152,7 +5990,7 @@ struct SubTrunk {
     } else {
       sw_pool.resize(n_thr_cpu);
       for (auto& sw_i : sw_pool) {
-        sw_i.allocate(max_slice, K, H, d_in, d_train, d_ctx, out_dim, n_ple, ple_bins, n_per, k_freq, d_proj, use_film, n_layers);
+        sw_i.allocate(max_slice, K, H, d_in, d_train, d_ctx, out_dim, n_ple, ple_bins, n_per, k_freq, d_proj, use_film, n_layers, has_glu_tr);
       }
     }
 
@@ -5427,14 +6265,24 @@ struct SubTrunk {
                 std::memset(ts.ga1_acc.data(), 0, static_cast<size_t>(H) * sizeof(float));
                 std::memset(ts.ga2_acc.data(), 0, static_cast<size_t>(H) * sizeof(float));
               }
+              if (has_glu_tr) {
+                std::memset(ts.gbg2_acc.data(), 0, static_cast<size_t>(H) * sizeof(float));
+                std::memset(ts.ggb2_acc.data(), 0, static_cast<size_t>(H) * sizeof(float));
+              }
               if (n_layers >= 3) {
                 std::memset(ts.gb3_acc.data(), 0, static_cast<size_t>(H) * sizeof(float));
                 std::memset(ts.gr3_acc.data(), 0, static_cast<size_t>(H) * sizeof(float));
                 if (has_pa_tr) std::memset(ts.ga3_acc.data(), 0, static_cast<size_t>(H) * sizeof(float));
+                if (has_glu_tr) {
+                  std::memset(ts.gbg3_acc.data(), 0, static_cast<size_t>(H) * sizeof(float));
+                  std::memset(ts.ggb3_acc.data(), 0, static_cast<size_t>(H) * sizeof(float));
+                }
               }
               const float* al1_tr = has_pa_tr ? act_alpha1.val.data() : nullptr;
               const float* al2_tr = has_pa_tr ? act_alpha2.val.data() : nullptr;
               const float* al3_tr = (has_pa_tr && n_layers >= 3) ? act_alpha3.val.data() : nullptr;
+              const float* gb2_tr = has_glu_tr ? glu_beta2.val.data() : nullptr;
+              const float* gb3_tr = (has_glu_tr && n_layers >= 3) ? glu_beta3.val.data() : nullptr;
               if (out_dim == 1) {
                 gtot.grad_W_out[k].setZero();
                 gtot.grad_b_out(0, k) = 0.0f;
@@ -5470,10 +6318,16 @@ struct SubTrunk {
                 // --- Forward L2 ---
                 const float* g_sub = use_film ? (kpar_bw.Gamma_b.data() + s_off) : nullptr;
                 const float* b_sub = use_film ? (kpar_bw.Ctx_out.data() + static_cast<size_t>(H) * B_ld + s_off) : nullptr;
+                const bool need_z_l23 = has_pa_tr || has_glu_tr;
                 if (n_layers >= 3) {
                   math::gemm_f32_raw(false, false, Bs, H, H,
                                      ts.H1_drop.data(), sub_ld, W2.val.data(), H,
                                      ts.H2.data(), sub_ld, w2_scale, 0.0f);
+                  if (has_glu_tr) {
+                    math::gemm_f32_raw(false, false, Bs, H, H,
+                                       ts.H1_drop.data(), sub_ld, W2_g.val.data(), H,
+                                       ts.G2.data(), sub_ld, w2_scale, 0.0f);
+                  }
 
                   trunk_detail::train_fused_silu_skip_rmsnorm_drop_r_fwd(
                       ts.H2.data(), sub_ld, ts.H1.data(), sub_ld,
@@ -5483,12 +6337,20 @@ struct SubTrunk {
                       (hid_thresh_u24 > 0u) ? ts.mask2.data() : nullptr, mask_bytes,
                       Bs, H, inv_H_f, perm.data() + row0, hid_thresh_u24, inv_keep_hid,
                       b_salt, 3u, static_cast<uint32_t>(k),
-                      al2_tr, has_pa_tr ? ts.Z2.data() : nullptr, sub_ld);
+                      al2_tr, need_z_l23 ? ts.Z2.data() : nullptr, sub_ld,
+                      has_glu_tr ? ts.G2.data() : nullptr, sub_ld,
+                      has_glu_tr ? B2_g.val.col(k).data() : nullptr, gb2_tr,
+                      has_glu_tr ? ts.sig_g2.data() : nullptr, sub_ld);
 
                   // --- Forward L3 ---
                   math::gemm_f32_raw(false, false, Bs, H, H,
                                      ts.H2_r3_drop.data(), sub_ld, W3.val.data(), H,
                                      ts.delta_a.data(), sub_ld, w2_scale, 0.0f);
+                  if (has_glu_tr) {
+                    math::gemm_f32_raw(false, false, Bs, H, H,
+                                       ts.H2_r3_drop.data(), sub_ld, W3_g.val.data(), H,
+                                       ts.G_last.data(), sub_ld, w2_scale, 0.0f);
+                  }
 
                   trunk_detail::train_fused_last_silu_film_skip_drop_fwd(
                       ts.delta_a.data(), sub_ld, ts.H2.data(), sub_ld,
@@ -5498,11 +6360,19 @@ struct SubTrunk {
                       (hid_thresh_u24 > 0u) ? ts.mask3.data() : nullptr, mask_bytes,
                       Bs, H, perm.data() + row0, hid_thresh_u24, inv_keep_hid,
                       b_salt, 4u, static_cast<uint32_t>(k),
-                      al3_tr, has_pa_tr ? ts.Z_last.data() : nullptr, sub_ld);
+                      al3_tr, need_z_l23 ? ts.Z_last.data() : nullptr, sub_ld,
+                      has_glu_tr ? ts.G_last.data() : nullptr, sub_ld,
+                      has_glu_tr ? B3_g.val.col(k).data() : nullptr, gb3_tr,
+                      has_glu_tr ? ts.sig_g_last.data() : nullptr, sub_ld);
                 } else {
                   math::gemm_f32_raw(false, false, Bs, H, H,
                                      ts.H1_drop.data(), sub_ld, W2.val.data(), H,
                                      ts.delta_a.data(), sub_ld, w2_scale, 0.0f);
+                  if (has_glu_tr) {
+                    math::gemm_f32_raw(false, false, Bs, H, H,
+                                       ts.H1_drop.data(), sub_ld, W2_g.val.data(), H,
+                                       ts.G_last.data(), sub_ld, w2_scale, 0.0f);
+                  }
 
                   trunk_detail::train_fused_last_silu_film_skip_drop_fwd(
                       ts.delta_a.data(), sub_ld, ts.H1.data(), sub_ld,
@@ -5512,7 +6382,10 @@ struct SubTrunk {
                       (hid_thresh_u24 > 0u) ? ts.mask2.data() : nullptr, mask_bytes,
                       Bs, H, perm.data() + row0, hid_thresh_u24, inv_keep_hid,
                       b_salt, 3u, static_cast<uint32_t>(k),
-                      al2_tr, has_pa_tr ? ts.Z_last.data() : nullptr, sub_ld);
+                      al2_tr, need_z_l23 ? ts.Z_last.data() : nullptr, sub_ld,
+                      has_glu_tr ? ts.G_last.data() : nullptr, sub_ld,
+                      has_glu_tr ? B2_g.val.col(k).data() : nullptr, gb2_tr,
+                      has_glu_tr ? ts.sig_g_last.data() : nullptr, sub_ld);
                 }
 
                 // --- Forward Head ---
@@ -5585,13 +6458,16 @@ struct SubTrunk {
                   }
                 }
 
-                // --- Backward Head + Last Drop + FiLM + Last SiLU ---
+                // --- Backward Head + Last Drop + FiLM + Last SiLU/SwiGLU ---
                 const uint8_t* mask_last = (hid_thresh_u24 > 0u)
                                                ? ((n_layers >= 3) ? ts.mask3.data() : ts.mask2.data())
                                                : nullptr;
                 float* gb_last_ptr = (n_layers >= 3) ? ts.gb3_acc.data() : ts.gb2_acc.data();
                 const float* al_last_tr = (n_layers >= 3) ? al3_tr : al2_tr;
                 float* ga_last_ptr = has_pa_tr ? ((n_layers >= 3) ? ts.ga3_acc.data() : ts.ga2_acc.data()) : nullptr;
+                const float* gb_glu_last = (n_layers >= 3) ? gb3_tr : gb2_tr;
+                float* gbg_last_ptr = has_glu_tr ? ((n_layers >= 3) ? ts.gbg3_acc.data() : ts.gbg2_acc.data()) : nullptr;
+                float* ggb_last_ptr = has_glu_tr ? ((n_layers >= 3) ? ts.ggb3_acc.data() : ts.ggb2_acc.data()) : nullptr;
                 if (out_dim == 1) {
                   float gb_out_ref = gtot.grad_b_out(0, k);
                   trunk_detail::train_fused_head_drop_film_silu_bwd_dim1(
@@ -5603,7 +6479,11 @@ struct SubTrunk {
                       ts.delta_a.data(), sub_ld, ts.delta_b.data(), sub_ld,
                       use_film ? ts.dCtx_sub.data() : nullptr, sub_ld,
                       gtot.grad_W_out[k].data(), gb_last_ptr, gb_out_ref, Bs, H,
-                      has_pa_tr ? ts.Z_last.data() : nullptr, sub_ld, al_last_tr, ga_last_ptr);
+                      need_z_l23 ? ts.Z_last.data() : nullptr, sub_ld, al_last_tr, ga_last_ptr,
+                      has_glu_tr ? ts.G_last.data() : nullptr, sub_ld,
+                      has_glu_tr ? ts.sig_g_last.data() : nullptr, sub_ld,
+                      gb_glu_last, has_glu_tr ? ts.delta_g.data() : nullptr, sub_ld,
+                      gbg_last_ptr, ggb_last_ptr);
                   gtot.grad_b_out(0, k) = gb_out_ref;
                 } else {
                   math::gemm_f32_raw(true, false, H, out_dim, Bs,
@@ -5625,7 +6505,11 @@ struct SubTrunk {
                       ts.delta_b.data(), sub_ld,
                       use_film ? ts.dCtx_sub.data() : nullptr, sub_ld,
                       gb_last_ptr, Bs, H,
-                      has_pa_tr ? ts.Z_last.data() : nullptr, sub_ld, al_last_tr, ga_last_ptr);
+                      need_z_l23 ? ts.Z_last.data() : nullptr, sub_ld, al_last_tr, ga_last_ptr,
+                      has_glu_tr ? ts.G_last.data() : nullptr, sub_ld,
+                      has_glu_tr ? ts.sig_g_last.data() : nullptr, sub_ld,
+                      gb_glu_last, has_glu_tr ? ts.delta_g.data() : nullptr, sub_ld,
+                      gbg_last_ptr, ggb_last_ptr);
                 }
 
                 if (use_film) {
@@ -5640,10 +6524,20 @@ struct SubTrunk {
                   math::gemm_f32_raw(true, false, H, H, Bs,
                                      ts.H2_r3_drop.data(), sub_ld, ts.delta_b.data(), sub_ld,
                                      kpar_bw.grad_W3_k[k].data(), H, w2_scale, beta_acc);
+                  if (has_glu_tr) {
+                    math::gemm_f32_raw(true, false, H, H, Bs,
+                                       ts.H2_r3_drop.data(), sub_ld, ts.delta_g.data(), sub_ld,
+                                       kpar_bw.grad_W3_g_k[k].data(), H, w2_scale, beta_acc);
+                  }
                   // Overwrite now-dead H2_r3_drop with dH2_norm
                   math::gemm_f32_raw(false, true, Bs, H, H,
                                      ts.delta_b.data(), sub_ld, W3.val.data(), H,
                                      ts.H2_r3_drop.data(), sub_ld, w2_scale, 0.0f);
+                  if (has_glu_tr) {
+                    math::gemm_f32_raw(false, true, Bs, H, H,
+                                       ts.delta_g.data(), sub_ld, W3_g.val.data(), H,
+                                       ts.H2_r3_drop.data(), sub_ld, w2_scale, 1.0f);
+                  }
 
                   trunk_detail::train_fused_rmsnorm_r_drop_skip_silu_bwd(
                       ts.H2_r3_drop.data(), sub_ld, ts.H2.data(), sub_ld, ts.H1.data(), sub_ld,
@@ -5653,18 +6547,33 @@ struct SubTrunk {
                       hid_thresh_u24 > 0u, inv_keep_hid,
                       ts.delta_a.data(), sub_ld, ts.delta_b.data(), sub_ld,
                       ts.gr3_acc.data(), ts.gb2_acc.data(), Bs, H, inv_H_f,
-                      has_pa_tr ? ts.Z2.data() : nullptr, sub_ld, al2_tr,
-                      has_pa_tr ? ts.ga2_acc.data() : nullptr);
+                      need_z_l23 ? ts.Z2.data() : nullptr, sub_ld, al2_tr,
+                      has_pa_tr ? ts.ga2_acc.data() : nullptr,
+                      has_glu_tr ? ts.G2.data() : nullptr, sub_ld,
+                      has_glu_tr ? ts.sig_g2.data() : nullptr, sub_ld,
+                      gb2_tr, has_glu_tr ? ts.delta_g.data() : nullptr, sub_ld,
+                      has_glu_tr ? ts.gbg2_acc.data() : nullptr,
+                      has_glu_tr ? ts.ggb2_acc.data() : nullptr);
                 }
 
                 // --- Backward L2 ---
                 math::gemm_f32_raw(true, false, H, H, Bs,
                                    ts.H1_drop.data(), sub_ld, ts.delta_b.data(), sub_ld,
                                    kpar_bw.grad_W2_k[k].data(), H, w2_scale, beta_acc);
+                if (has_glu_tr) {
+                  math::gemm_f32_raw(true, false, H, H, Bs,
+                                     ts.H1_drop.data(), sub_ld, ts.delta_g.data(), sub_ld,
+                                     kpar_bw.grad_W2_g_k[k].data(), H, w2_scale, beta_acc);
+                }
                 // Overwrite now-dead H1_drop with dH1_norm
                 math::gemm_f32_raw(false, true, Bs, H, H,
                                    ts.delta_b.data(), sub_ld, W2.val.data(), H,
                                    ts.H1_drop.data(), sub_ld, w2_scale, 0.0f);
+                if (has_glu_tr) {
+                  math::gemm_f32_raw(false, true, Bs, H, H,
+                                     ts.delta_g.data(), sub_ld, W2_g.val.data(), H,
+                                     ts.H1_drop.data(), sub_ld, w2_scale, 1.0f);
+                }
 
                 trunk_detail::train_fused_rmsnorm_r_drop_skip_silu_bwd(
                     ts.H1_drop.data(), sub_ld, ts.H1.data(), sub_ld, nullptr, 0,
@@ -5723,16 +6632,24 @@ struct SubTrunk {
                 std::memcpy(kpar_bw.grad_alpha1_k[k].data(), ts.ga1_acc.data(), static_cast<size_t>(H) * sizeof(float));
                 std::memcpy(kpar_bw.grad_alpha2_k[k].data(), ts.ga2_acc.data(), static_cast<size_t>(H) * sizeof(float));
               }
+              if (has_glu_tr) {
+                std::memcpy(gtot.grad_B2_g.col(k).data(), ts.gbg2_acc.data(), static_cast<size_t>(H) * sizeof(float));
+                std::memcpy(kpar_bw.grad_glu_beta2_k[k].data(), ts.ggb2_acc.data(), static_cast<size_t>(H) * sizeof(float));
+              }
               if (n_layers >= 3) {
                 std::memcpy(gtot.grad_B3.col(k).data(), ts.gb3_acc.data(), static_cast<size_t>(H) * sizeof(float));
                 std::memcpy(gtot.grad_R3.col(k).data(), ts.gr3_acc.data(), static_cast<size_t>(H) * sizeof(float));
                 if (has_pa_tr) {
                   std::memcpy(kpar_bw.grad_alpha3_k[k].data(), ts.ga3_acc.data(), static_cast<size_t>(H) * sizeof(float));
                 }
+                if (has_glu_tr) {
+                  std::memcpy(gtot.grad_B3_g.col(k).data(), ts.gbg3_acc.data(), static_cast<size_t>(H) * sizeof(float));
+                  std::memcpy(kpar_bw.grad_glu_beta3_k[k].data(), ts.ggb3_acc.data(), static_cast<size_t>(H) * sizeof(float));
+                }
               }
             } // end K-parallel for (implicit barrier)
 
-            // Stage 3a: Deterministic fixed-order k=0..K-1 reduction of W1, W2, W3, FiLM
+            // Stage 3a: Deterministic fixed-order k=0..K-1 reduction of W1, W2, W3, W2_g, W3_g, FiLM
 #ifdef _OPENMP
 #pragma omp for schedule(static) nowait
 #endif
@@ -5759,6 +6676,17 @@ struct SubTrunk {
                 for (int d = 0; d < H; ++d) cn2 += static_cast<double>(dst[d]) * static_cast<double>(dst[d]);
                 kpar_bw.w2_col_n2[h] = cn2;
               }
+              if (has_glu_tr) {
+                float* __restrict__ dst = gtot.grad_W2_g.col(h).data();
+                std::memcpy(dst, kpar_bw.grad_W2_g_k[0].col(h).data(), static_cast<size_t>(H) * sizeof(float));
+                for (int k = 1; k < K; ++k) {
+                  const float* __restrict__ src = kpar_bw.grad_W2_g_k[k].col(h).data();
+                  for (int d = 0; d < H; ++d) dst[d] += src[d];
+                }
+                double cn2 = 0.0;
+                for (int d = 0; d < H; ++d) cn2 += static_cast<double>(dst[d]) * static_cast<double>(dst[d]);
+                kpar_bw.w2g_col_n2[h] = cn2;
+              }
               if (n_layers >= 3) {
                 float* __restrict__ dst = gtot.grad_W3.col(h).data();
                 std::memcpy(dst, kpar_bw.grad_W3_k[0].col(h).data(), static_cast<size_t>(H) * sizeof(float));
@@ -5769,6 +6697,17 @@ struct SubTrunk {
                 double cn2 = 0.0;
                 for (int d = 0; d < H; ++d) cn2 += static_cast<double>(dst[d]) * static_cast<double>(dst[d]);
                 kpar_bw.w3_col_n2[h] = cn2;
+                if (has_glu_tr) {
+                  float* __restrict__ dstg = gtot.grad_W3_g.col(h).data();
+                  std::memcpy(dstg, kpar_bw.grad_W3_g_k[0].col(h).data(), static_cast<size_t>(H) * sizeof(float));
+                  for (int k = 1; k < K; ++k) {
+                    const float* __restrict__ srcg = kpar_bw.grad_W3_g_k[k].col(h).data();
+                    for (int d = 0; d < H; ++d) dstg[d] += srcg[d];
+                  }
+                  double cn2g = 0.0;
+                  for (int d = 0; d < H; ++d) cn2g += static_cast<double>(dstg[d]) * static_cast<double>(dstg[d]);
+                  kpar_bw.w3g_col_n2[h] = cn2g;
+                }
               }
               if (use_film) {
                 float* __restrict__ dg = gtot.grad_Gamma.col(h).data();
@@ -5923,16 +6862,22 @@ struct SubTrunk {
 #pragma omp single
 #endif
             {
-              double n2_w1 = 0.0, n2_w2 = 0.0, n2_w3 = 0.0, n2_g = 0.0, n2_b = 0.0;
+              double n2_w1 = 0.0, n2_w2 = 0.0, n2_w3 = 0.0, n2_w2g = 0.0, n2_w3g = 0.0, n2_g = 0.0, n2_b = 0.0;
               for (int h = 0; h < H; ++h) {
                 n2_w1 += kpar_bw.w1_col_n2[h];
                 n2_w2 += kpar_bw.w2_col_n2[h];
-                if (n_layers >= 3) n2_w3 += kpar_bw.w3_col_n2[h];
+                if (has_glu_tr) n2_w2g += kpar_bw.w2g_col_n2[h];
+                if (n_layers >= 3) {
+                  n2_w3 += kpar_bw.w3_col_n2[h];
+                  if (has_glu_tr) n2_w3g += kpar_bw.w3g_col_n2[h];
+                }
                 if (use_film) { n2_g += gamma_col_n2[h]; n2_b += beta_col_n2[h]; }
               }
               slots[slot_W1].norm2 = n2_w1;
               slots[slot_W2].norm2 = n2_w2;
               if (slot_W3 >= 0) slots[slot_W3].norm2 = n2_w3;
+              if (slot_W2_g >= 0) slots[slot_W2_g].norm2 = n2_w2g;
+              if (slot_W3_g >= 0) slots[slot_W3_g].norm2 = n2_w3g;
               if (slot_Gamma >= 0) slots[slot_Gamma].norm2 = n2_g;
               if (slot_Beta >= 0) slots[slot_Beta].norm2 = n2_b;
               if (slot_s_in >= 0) {
@@ -5962,6 +6907,8 @@ struct SubTrunk {
               reduce_alpha_slot(slot_alpha1, gtot.grad_alpha1, kpar_bw.grad_alpha1_k);
               reduce_alpha_slot(slot_alpha2, gtot.grad_alpha2, kpar_bw.grad_alpha2_k);
               reduce_alpha_slot(slot_alpha3, gtot.grad_alpha3, kpar_bw.grad_alpha3_k);
+              reduce_alpha_slot(slot_glu_beta2, gtot.grad_glu_beta2, kpar_bw.grad_glu_beta2_k);
+              reduce_alpha_slot(slot_glu_beta3, gtot.grad_glu_beta3, kpar_bw.grad_glu_beta3_k);
               if (slot_ple_bias >= 0) {
                 double s_pb = 0.0;
                 for (int p = 0; p < n_ple; ++p) s_pb += kpar_bw.ple_bias_n2[p];
@@ -6022,6 +6969,24 @@ struct SubTrunk {
                     sw3.ema.data() + off, gtot.grad_W3.data() + off, H, shared_clip_sc,
                     shared_cur_lr * sw3.lr_mult, beta1, beta2, eps, shared_b1c, shared_b2c,
                     eff_wd * sw3.wd_mult, shared_ema_decay);
+              }
+              if (slot_W2_g >= 0) {
+                ParamSlot& sw2g = slots[slot_W2_g];
+                const size_t off = static_cast<size_t>(h) * H;
+                trunk_detail::adamw_ema_fused_update(
+                    sw2g.param->val.data() + off, sw2g.param->m.data() + off, sw2g.param->v.data() + off,
+                    sw2g.ema.data() + off, gtot.grad_W2_g.data() + off, H, shared_clip_sc,
+                    shared_cur_lr * sw2g.lr_mult, beta1, beta2, eps, shared_b1c, shared_b2c,
+                    eff_wd * sw2g.wd_mult, shared_ema_decay);
+              }
+              if (slot_W3_g >= 0) {
+                ParamSlot& sw3g = slots[slot_W3_g];
+                const size_t off = static_cast<size_t>(h) * H;
+                trunk_detail::adamw_ema_fused_update(
+                    sw3g.param->val.data() + off, sw3g.param->m.data() + off, sw3g.param->v.data() + off,
+                    sw3g.ema.data() + off, gtot.grad_W3_g.data() + off, H, shared_clip_sc,
+                    shared_cur_lr * sw3g.lr_mult, beta1, beta2, eps, shared_b1c, shared_b2c,
+                    eff_wd * sw3g.wd_mult, shared_ema_decay);
               }
             }
 #ifdef _OPENMP
@@ -7133,58 +8098,13 @@ public:
         }
       }
 
-      // TabGLU: select up to 14 continuous feature pairs for bilinear + SwiGLU gated inputs.
-      // nn_arch_mode < 0 (auto default): strictly noise-floor-verified pairs from anchor.pairs.
-      // nn_arch_mode >= 1 (forced): anchor.pairs first, topped up from top-7 supervised features.
-      if (cfg.nn_arch_mode != 0 && N >= 64) {
-        const int max_glu_pairs = std::min(14, std::max(3, N / 32));
-        const double auto_min_excess = std::max(0.015, 6.0 / static_cast<double>(std::max(64, N)));
-        auto is_cont_glu_col = [&](int j) -> bool {
-          if (j < 0 || j >= b.n_cols || j >= static_cast<int>(feature_grid.cols.size())) return false;
-          const ColumnSummary& cs = feature_grid.cols[j];
-          return !cs.is_constant && !cs.is_categorical && !is_nom_cat(j) && cs.n_bins > 2;
-        };
-        auto has_glu_pair = [&](int u, int v) -> bool {
-          for (size_t k = 0; k < b.tabglu_a.size(); ++k) {
-            if ((b.tabglu_a[k] == u && b.tabglu_b[k] == v) ||
-                (b.tabglu_a[k] == v && b.tabglu_b[k] == u)) {
-              return true;
-            }
-          }
-          return false;
-        };
-        for (const auto& pr : anchor.pairs) {
-          if (static_cast<int>(b.tabglu_a.size()) >= max_glu_pairs) break;
-          if (cfg.nn_arch_mode < 0 && pr.score < auto_min_excess) continue;
-          if (!is_cont_glu_col(pr.j1) || !is_cont_glu_col(pr.j2) || pr.j1 == pr.j2) continue;
-          int ja = (comb_imp[pr.j1] >= comb_imp[pr.j2]) ? pr.j1 : pr.j2;
-          int jb = (ja == pr.j1) ? pr.j2 : pr.j1;
-          if (!has_glu_pair(ja, jb)) {
-            b.tabglu_a.push_back(ja);
-            b.tabglu_b.push_back(jb);
-          }
-        }
-        if (cfg.nn_arch_mode >= 1 && static_cast<int>(b.tabglu_a.size()) < max_glu_pairs) {
-          std::vector<int> top_c;
-          top_c.reserve(7);
-          for (int u = 0; u < b.n_cols && static_cast<int>(top_c.size()) < 7; ++u) {
-            int j = order[u];
-            if (is_cont_glu_col(j)) top_c.push_back(j);
-          }
-          for (size_t u = 0; u < top_c.size() && static_cast<int>(b.tabglu_a.size()) < max_glu_pairs; ++u) {
-            for (size_t v = u + 1; v < top_c.size() && static_cast<int>(b.tabglu_a.size()) < max_glu_pairs; ++v) {
-              if (!has_glu_pair(top_c[u], top_c[v])) {
-                b.tabglu_a.push_back(top_c[u]);
-                b.tabglu_b.push_back(top_c[v]);
-              }
-            }
-          }
-        }
-      }
+      // Legacy static tabglu_a/b input-product hack removed in favor of real learned
+      // per-neuron Adaptive SwiGLU layers inside SubTrunk (cfg.use_glu).
+      // (tabglu_a/b fields remain empty on newly trained v15 models; reader stays v14-compatible.)
 
       const int n_raw_in = b.raw_cols.empty() ? b.n_cols : static_cast<int>(b.raw_cols.size());
       int n_knot_cols = 2 * static_cast<int>(b.knots.size());
-      int n_glu_cols = 2 * static_cast<int>(b.tabglu_a.size());
+      int n_glu_cols = 0;
       b.d_static = std::max(1, n_raw_in + b.n_miss_cols + b.n_te_cols + n_knot_cols + b.n_oh_cols_tot + n_glu_cols);
       b.d_train = b.n_ple * SubTrunk::kPleEmb + b.n_per * b.d_proj + b.d_cat_emb;
       b.d_in = std::max(1, b.d_static + b.d_train);
@@ -7587,7 +8507,7 @@ public:
       std::mt19937 rng_f(static_cast<uint32_t>(seed + 907 + f * 131));
       fold_trunks[f].init_weights(K, H, d_static, bundle.n_ple, ple_bins, bundle.n_per, k_freq, d_proj,
                                   bundle.n_cat, cat_card, cat_dims,
-                                  d_ctx, out_dim, use_film_cfg, rng_f, n_layers, cfg.plr_sigma);
+                                  d_ctx, out_dim, use_film_cfg, rng_f, n_layers, cfg.plr_sigma, cfg.use_glu);
       fold_trunks[f].use_input_scaling = cfg.use_input_scaling;
       fold_trunks[f].use_param_act = cfg.use_param_act;
     }

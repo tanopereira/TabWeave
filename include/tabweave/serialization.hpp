@@ -25,7 +25,7 @@ class TabWeaveModel;
 
 namespace detail {
 
-constexpr uint32_t kSerializationVersion = 14u;
+constexpr uint32_t kSerializationVersion = 15u;
 constexpr uint8_t kSerializationMagic[4] = {'T', 'W', 'V', '1'};
 
 inline uint64_t fnv1a_64(const uint8_t* data, size_t len) noexcept {
@@ -884,6 +884,17 @@ inline void write_sub_trunk(BinWriter& w, const SubTrunk& st) {
   w.write_f64(st.ts_beta);
   w.write_bool(st.use_bma);
   w.write_pod_vec(st.bma_prior);
+  w.write_bool(st.use_glu);
+  if (st.use_glu) {
+    w.write_mat_xf(st.W2_g.val);
+    w.write_mat_xf(st.B2_g.val);
+    w.write_mat_xf(st.glu_beta2.val);
+    if (st.n_layers >= 3) {
+      w.write_mat_xf(st.W3_g.val);
+      w.write_mat_xf(st.B3_g.val);
+      w.write_mat_xf(st.glu_beta3.val);
+    }
+  }
 }
 
 inline void read_adam_val_only(BinReader& r, math::AdamParam& p) {
@@ -1006,6 +1017,21 @@ inline void read_sub_trunk(BinReader& r, SubTrunk& st, uint32_t ver) {
     st.ts_beta = 1.0;
     st.use_bma = false;
     st.bma_prior.clear();
+  }
+  if (ver >= 15u) {
+    st.use_glu = r.read_bool();
+    if (st.use_glu) {
+      read_adam_val_only(r, st.W2_g);
+      read_adam_val_only(r, st.B2_g);
+      read_adam_val_only(r, st.glu_beta2);
+      if (st.n_layers >= 3) {
+        read_adam_val_only(r, st.W3_g);
+        read_adam_val_only(r, st.B3_g);
+        read_adam_val_only(r, st.glu_beta3);
+      }
+    }
+  } else {
+    st.use_glu = false;
   }
 }
 
@@ -1415,7 +1441,7 @@ inline std::vector<uint8_t> serialize_model(const ModelT& m) {
   m.manifold_index.serialize_to(w, true);
   w.write_bool(m.refine_uses_manifold_margin);
 
-  // TWV1 v14: YeoJohnsonTransform, WeaveICL & InductiveMCA
+  // TWV1 v14/v15: YeoJohnsonTransform, Real Learned WeaveICL + cons_w_icl & InductiveMCA
   w.write_bool(m.yj_transform.active);
   if (m.yj_transform.active) {
     w.write_bool(m.yj_transform.use_mae);
@@ -1428,24 +1454,80 @@ inline std::vector<uint8_t> serialize_model(const ModelT& m) {
     w.write_f64(m.yj_transform.y_hi_clamp);
     w.write_f64(m.yj_transform.sigma_z_def);
   }
+  w.write_f64(m.cons_w_icl);
   w.write_bool(m.weave_icl.active);
   if (m.weave_icl.active) {
-    w.write_i32(m.weave_icl.out_dim);
-    w.write_i32(m.weave_icl.d_desc);
-    w.write_i32(m.weave_icl.n_support);
-    w.write_i32(m.weave_icl.psi_nn_src);
-    w.write_bool(m.weave_icl.uses_u_oob);
-    w.write_bool(m.weave_icl.uses_psi0);
-    w.write_f32(m.weave_icl.neff_tau);
-    for (int i = 0; i < 3; ++i) w.write_f32(m.weave_icl.temp_w[i]);
-    w.write_f32(m.weave_icl.alpha_scale);
-    for (int i = 0; i < 3; ++i) w.write_f64(m.weave_icl.v_w[i]);
-    w.write_i32(m.weave_icl.n_raw_cols);
-    w.write_pod_vec(m.weave_icl.raw_cols);
-    w.write_pod_vec(m.weave_icl.raw_weights);
-    w.write_mat_xf(m.weave_icl.K_sup);
-    w.write_vec_xf(m.weave_icl.sigma_sup);
-    w.write_mat_xf(m.weave_icl.R_sup);
+    w.write_bool(m.weave_icl.legacy_residual_mode);
+    if (m.weave_icl.legacy_residual_mode) {
+      w.write_i32(m.weave_icl.out_dim);
+      w.write_i32(m.weave_icl.d_desc);
+      w.write_i32(m.weave_icl.n_support);
+      w.write_i32(m.weave_icl.psi_nn_src);
+      w.write_bool(m.weave_icl.uses_u_oob);
+      w.write_bool(m.weave_icl.uses_psi0);
+      w.write_f32(m.weave_icl.neff_tau);
+      for (int i = 0; i < 3; ++i) w.write_f32(m.weave_icl.temp_w[i]);
+      w.write_f32(m.weave_icl.alpha_scale);
+      for (int i = 0; i < 3; ++i) w.write_f64(m.weave_icl.v_w[i]);
+      w.write_i32(m.weave_icl.n_raw_cols);
+      w.write_pod_vec(m.weave_icl.raw_cols);
+      w.write_pod_vec(m.weave_icl.raw_weights);
+      w.write_mat_xf(m.weave_icl.K_sup);
+      w.write_vec_xf(m.weave_icl.sigma_sup);
+      w.write_mat_xf(m.weave_icl.R_sup);
+    } else {
+      detail::write_task(w, m.weave_icl.task);
+      w.write_i32(m.weave_icl.out_dim);
+      w.write_i32(m.weave_icl.d_in);
+      w.write_i32(m.weave_icl.d_h);
+      w.write_i32(m.weave_icl.d_k);
+      w.write_i32(m.weave_icl.n_heads);
+      w.write_i32(m.weave_icl.d_k_head);
+      w.write_i32(m.weave_icl.n_support);
+      w.write_i32(m.weave_icl.psi_nn_src);
+      w.write_i32(m.weave_icl.n_psi_nn_cols);
+      w.write_i32(m.weave_icl.n_u_oob_cols);
+      w.write_i32(m.weave_icl.n_psi0_cols);
+      w.write_i32(m.weave_icl.n_te_cols);
+      w.write_bool(m.weave_icl.uses_u_oob);
+      w.write_bool(m.weave_icl.uses_psi0);
+      w.write_pod_vec(m.weave_icl.raw_cols);
+      w.write_bool(m.weave_icl.icl_mca.active);
+      if (m.weave_icl.icl_mca.active) {
+        w.write_i32(m.weave_icl.icl_mca.out_dim);
+        w.write_i32(m.weave_icl.icl_mca.tot_bins);
+        w.write_pod_vec(m.weave_icl.icl_mca.cat_cols);
+        w.write_pod_vec(m.weave_icl.icl_mca.col_nbins);
+        w.write_pod_vec(m.weave_icl.icl_mca.col_offsets);
+        w.write_pod_vec(m.weave_icl.icl_mca.bin_weight);
+        w.write_pod_vec(m.weave_icl.icl_mca.bin_mean);
+        w.write_mat_xf(m.weave_icl.icl_mca.proj);
+      }
+      w.write_vec_xf(m.weave_icl.feat_mean);
+      w.write_vec_xf(m.weave_icl.feat_inv_std);
+      w.write_mat_xf(m.weave_icl.X_sup);
+      w.write_vec_xf(m.weave_icl.y_sup);
+      w.write_i32(static_cast<int32_t>(m.weave_icl.heads.size()));
+      for (const auto& fh : m.weave_icl.heads) {
+        w.write_bool(fh.active);
+        if (fh.active) {
+          w.write_f64(fh.y_mean);
+          w.write_f64(fh.y_std);
+          w.write_pod_vec(fh.log_prior);
+          w.write_mat_xf(fh.W1);
+          w.write_vec_xf(fh.b1);
+          w.write_mat_xf(fh.W2);
+          w.write_vec_xf(fh.b2);
+          w.write_mat_xf(fh.W_skip);
+          w.write_vec_xf(fh.g_k);
+          w.write_vec_xf(fh.log_tau);
+          w.write_vec_xf(fh.gamma);
+          w.write_mat_xf(fh.W_v);
+          w.write_vec_xf(fh.b0);
+          w.write_vec_xf(fh.u_cls);
+        }
+      }
+    }
   }
   w.write_bool(m.manifold_mca.active);
   if (m.manifold_mca.active) {
@@ -1701,25 +1783,88 @@ inline ModelT deserialize_model(const uint8_t* data, size_t len) {
       m.yj_transform.y_hi_clamp = r.read_f64();
       m.yj_transform.sigma_z_def = r.read_f64();
     }
+    m.cons_w_icl = (ver >= 15u) ? r.read_f64() : 0.0;
     m.weave_icl.reset();
     m.weave_icl.active = r.read_bool();
     if (m.weave_icl.active) {
-      m.weave_icl.out_dim = r.read_i32();
-      m.weave_icl.d_desc = r.read_i32();
-      m.weave_icl.n_support = r.read_i32();
-      m.weave_icl.psi_nn_src = r.read_i32();
-      m.weave_icl.uses_u_oob = r.read_bool();
-      m.weave_icl.uses_psi0 = r.read_bool();
-      m.weave_icl.neff_tau = r.read_f32();
-      for (int i = 0; i < 3; ++i) m.weave_icl.temp_w[i] = r.read_f32();
-      m.weave_icl.alpha_scale = r.read_f32();
-      for (int i = 0; i < 3; ++i) m.weave_icl.v_w[i] = r.read_f64();
-      m.weave_icl.n_raw_cols = r.read_i32();
-      r.read_pod_vec(m.weave_icl.raw_cols);
-      r.read_pod_vec(m.weave_icl.raw_weights);
-      r.read_mat_xf(m.weave_icl.K_sup);
-      r.read_vec_xf(m.weave_icl.sigma_sup);
-      r.read_mat_xf(m.weave_icl.R_sup);
+      bool is_leg = (ver == 14u) ? true : r.read_bool();
+      m.weave_icl.legacy_residual_mode = is_leg;
+      if (is_leg) {
+        m.weave_icl.out_dim = r.read_i32();
+        m.weave_icl.d_desc = r.read_i32();
+        m.weave_icl.n_support = r.read_i32();
+        m.weave_icl.psi_nn_src = r.read_i32();
+        m.weave_icl.uses_u_oob = r.read_bool();
+        m.weave_icl.uses_psi0 = r.read_bool();
+        m.weave_icl.neff_tau = r.read_f32();
+        for (int i = 0; i < 3; ++i) m.weave_icl.temp_w[i] = r.read_f32();
+        m.weave_icl.alpha_scale = r.read_f32();
+        for (int i = 0; i < 3; ++i) m.weave_icl.v_w[i] = r.read_f64();
+        m.weave_icl.n_raw_cols = r.read_i32();
+        r.read_pod_vec(m.weave_icl.raw_cols);
+        r.read_pod_vec(m.weave_icl.raw_weights);
+        r.read_mat_xf(m.weave_icl.K_sup);
+        r.read_vec_xf(m.weave_icl.sigma_sup);
+        r.read_mat_xf(m.weave_icl.R_sup);
+      } else {
+        m.weave_icl.task = detail::read_task(r);
+        m.weave_icl.out_dim = r.read_i32();
+        m.weave_icl.d_in = r.read_i32();
+        m.weave_icl.d_h = r.read_i32();
+        m.weave_icl.d_k = r.read_i32();
+        m.weave_icl.n_heads = r.read_i32();
+        m.weave_icl.d_k_head = r.read_i32();
+        m.weave_icl.n_support = r.read_i32();
+        m.weave_icl.psi_nn_src = r.read_i32();
+        m.weave_icl.n_psi_nn_cols = r.read_i32();
+        m.weave_icl.n_u_oob_cols = r.read_i32();
+        m.weave_icl.n_psi0_cols = r.read_i32();
+        m.weave_icl.n_te_cols = r.read_i32();
+        m.weave_icl.uses_u_oob = r.read_bool();
+        m.weave_icl.uses_psi0 = r.read_bool();
+        r.read_pod_vec(m.weave_icl.raw_cols);
+        m.weave_icl.icl_mca.reset();
+        m.weave_icl.icl_mca.active = r.read_bool();
+        if (m.weave_icl.icl_mca.active) {
+          m.weave_icl.icl_mca.out_dim = r.read_i32();
+          m.weave_icl.icl_mca.tot_bins = r.read_i32();
+          r.read_pod_vec(m.weave_icl.icl_mca.cat_cols);
+          r.read_pod_vec(m.weave_icl.icl_mca.col_nbins);
+          r.read_pod_vec(m.weave_icl.icl_mca.col_offsets);
+          r.read_pod_vec(m.weave_icl.icl_mca.bin_weight);
+          r.read_pod_vec(m.weave_icl.icl_mca.bin_mean);
+          r.read_mat_xf(m.weave_icl.icl_mca.proj);
+        }
+        r.read_vec_xf(m.weave_icl.feat_mean);
+        r.read_vec_xf(m.weave_icl.feat_inv_std);
+        r.read_mat_xf(m.weave_icl.X_sup);
+        r.read_vec_xf(m.weave_icl.y_sup);
+        int n_hd = r.read_i32();
+        if (n_hd < 0 || n_hd > 64) {
+          throw std::runtime_error("TabWeave deserialization error: invalid WeaveICL head count");
+        }
+        m.weave_icl.heads.resize(static_cast<size_t>(n_hd));
+        for (int hi = 0; hi < n_hd; ++hi) {
+          auto& fh = m.weave_icl.heads[static_cast<size_t>(hi)];
+          fh.active = r.read_bool();
+          if (fh.active) {
+            fh.y_mean = r.read_f64();
+            fh.y_std = r.read_f64();
+            r.read_pod_vec(fh.log_prior);
+            r.read_mat_xf(fh.W1);
+            r.read_vec_xf(fh.b1);
+            r.read_mat_xf(fh.W2);
+            r.read_vec_xf(fh.b2);
+            r.read_mat_xf(fh.W_skip);
+            r.read_vec_xf(fh.g_k);
+            r.read_vec_xf(fh.log_tau);
+            r.read_vec_xf(fh.gamma);
+            r.read_mat_xf(fh.W_v);
+            r.read_vec_xf(fh.b0);
+            r.read_vec_xf(fh.u_cls);
+          }
+        }
+      }
     }
     m.manifold_mca.reset();
     m.manifold_mca.active = r.read_bool();
@@ -1735,6 +1880,7 @@ inline ModelT deserialize_model(const uint8_t* data, size_t len) {
     }
   } else {
     m.yj_transform.reset();
+    m.cons_w_icl = 0.0;
     m.weave_icl.reset();
     m.manifold_mca.reset();
   }

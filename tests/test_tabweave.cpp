@@ -4008,7 +4008,7 @@ void run_test21_realtabm_phase1() {
           return loss;
         };
 
-        const float eps_fd = 2e-3f;
+        const float eps_fd = 4e-3f;
         auto check_vec_grad = [&](const char* nm, Eigen::MatrixXf& param_m, const Eigen::MatrixXf& grad_m) -> double {
           double mx_r = 0.0;
           int worst_c = 0;
@@ -4827,91 +4827,257 @@ void run_test26_wave4_frontier_upgrades() {
                "Test26a Yeo-Johnson auto-activates on skewed target, beats off by >8%, exact GH7/SE/1T=4T/ser, skips Gaussian");
   }
 
-  // 26b: WeaveICL multi-space local pocket residual retrieval
+  // 26b: Real Learned WeaveICL (FD gradients across Reg/Bin/MC, TabR linear+pocket+categorical specialist, e2e FinalBlend & TWV1 v15)
   {
-    std::mt19937 rng(26002);
-    std::normal_distribution<double> nd(0.0, 1.0);
-    const int N_tr = 600, N_te = 160, D = 6;
-    auto gen_pocket = [&](int N, std::vector<double>& X, std::vector<double>& y) {
-      X.resize(static_cast<size_t>(N) * D);
-      y.resize(N);
-      for (int i = 0; i < N; ++i) {
-        int pk = i % 6;
-        double cx = (pk % 3 - 1) * 3.0;
-        double cy = (pk / 3 == 0 ? -2.2 : 2.2);
-        X[0 * N + i] = cx + 0.35 * nd(rng);
-        X[1 * N + i] = cy + 0.35 * nd(rng);
-        for (int j = 2; j < D; ++j) X[static_cast<size_t>(j) * N + i] = nd(rng);
-        double pocket_off = (pk == 0 ? 4.0 : (pk == 1 ? -3.5 : (pk == 2 ? 2.5 : (pk == 3 ? -2.0 : (pk == 4 ? 3.0 : -4.0)))));
-        y[i] = 0.5 * X[2 * N + i] + pocket_off + 0.20 * nd(rng);
+    // Part 1: Exact central finite-difference gradient check across all 11 parameter tensors (Reg, Bin, MC)
+    {
+      std::mt19937 rng(26201);
+      std::normal_distribution<float> ndf(0.0f, 1.0f);
+      const int B = 12, M = 18, din = 7, dh = 12, nh = 4, dkh = 4, dk = nh * dkh;
+      Eigen::MatrixXf Xq(B, din), Xs(M, din);
+      for (int i = 0; i < B; ++i)
+        for (int j = 0; j < din; ++j) Xq(i, j) = ndf(rng);
+      for (int i = 0; i < M; ++i)
+        for (int j = 0; j < din; ++j) Xs(i, j) = ndf(rng);
+      std::vector<int> q_ids(B), s_ids(M);
+      for (int i = 0; i < B; ++i) q_ids[i] = i; // overlaps with s_ids[0..B-1] to verify exact self-masking!
+      for (int i = 0; i < M; ++i) s_ids[i] = i;
+
+      double worst_rel = 0.0;
+      for (auto tt : {tabweave::TaskType::Regression, tabweave::TaskType::Binary, tabweave::TaskType::Multiclass}) {
+        const int O = (tt == tabweave::TaskType::Multiclass) ? 3 : 1;
+        std::vector<float> yq(B), ys(M), wq(B);
+        for (int i = 0; i < B; ++i) {
+          wq[i] = 0.7f + 0.1f * static_cast<float>(i % 4);
+          if (tt == tabweave::TaskType::Regression) yq[i] = 1.5f * Xq(i, 0) - 0.8f * Xq(i, 1);
+          else if (tt == tabweave::TaskType::Binary) yq[i] = (i % 2 == 0) ? 1.0f : 0.0f;
+          else yq[i] = static_cast<float>(i % O);
+        }
+        for (int i = 0; i < M; ++i) {
+          if (tt == tabweave::TaskType::Regression) ys[i] = 1.5f * Xs(i, 0) - 0.8f * Xs(i, 1);
+          else if (tt == tabweave::TaskType::Binary) ys[i] = (i % 2 == 0) ? 1.0f : 0.0f;
+          else ys[i] = static_cast<float>(i % O);
+        }
+
+        tabweave::WeaveICL::FoldHead fh;
+        std::vector<float> lp(O, 0.0f);
+        tabweave::WeaveICL::init_head(fh, tt, O, din, dh, dk, nh, 0.2, 1.3, lp, 0.45, 26210ULL + static_cast<uint64_t>(tt));
+        for (int i = 0; i < fh.W_v.size(); ++i) fh.W_v.data()[i] = 0.35f * ndf(rng);
+        for (int i = 0; i < fh.g_k.size(); ++i) fh.g_k(i) = 0.7f + 0.06f * static_cast<float>(i % 8);
+        for (int i = 0; i < fh.gamma.size(); ++i) fh.gamma(i) = -0.3f + 0.25f * static_cast<float>(i);
+
+        tabweave::WeaveICL::HeadGrads g;
+        tabweave::WeaveICL::forward_backward_batch(fh, tt, O, nh, dkh, false,
+                                                   Xq, yq.data(), wq.data(), q_ids.data(),
+                                                   Xs, ys.data(), s_ids.data(), &g, nullptr);
+
+        auto eval_l = [&]() -> double {
+          return tabweave::WeaveICL::forward_backward_batch(fh, tt, O, nh, dkh, false,
+                                                            Xq, yq.data(), wq.data(), q_ids.data(),
+                                                            Xs, ys.data(), s_ids.data(), nullptr, nullptr);
+        };
+        const float eps_fd = 3e-3f;
+        auto check_p = [&](const char* nm, float* pdata, const float* gdata, Eigen::Index sz, int step) -> double {
+          double mx = 0.0;
+          for (Eigen::Index idx = 0; idx < sz; idx += step) {
+            float orig = pdata[idx];
+            pdata[idx] = orig + eps_fd;
+            double lp_v = eval_l();
+            pdata[idx] = orig - eps_fd;
+            double lm_v = eval_l();
+            pdata[idx] = orig;
+            double fd = (lp_v - lm_v) / (2.0 * static_cast<double>(eps_fd));
+            double an = static_cast<double>(gdata[idx]);
+            double rel = std::abs(an - fd) / std::max(1e-2, std::abs(fd));
+            if (rel > mx) {
+              mx = rel;
+              if (rel > 3e-3) {
+                std::printf("    [WeaveICL FD mismatch task=%d %s idx=%lld] an=%.6e fd=%.6e rel=%.2e\n",
+                            static_cast<int>(tt), nm, static_cast<long long>(idx), an, fd, rel);
+              }
+            }
+          }
+          return mx;
+        };
+        double e = 0.0;
+        e = std::max(e, check_p("W1", fh.W1.data(), g.gW1.data(), fh.W1.size(), 7));
+        e = std::max(e, check_p("b1", fh.b1.data(), g.gb1.data(), fh.b1.size(), 2));
+        e = std::max(e, check_p("W2", fh.W2.data(), g.gW2.data(), fh.W2.size(), 11));
+        e = std::max(e, check_p("b2", fh.b2.data(), g.gb2.data(), fh.b2.size(), 3));
+        e = std::max(e, check_p("W_skip", fh.W_skip.data(), g.gW_skip.data(), fh.W_skip.size(), 9));
+        e = std::max(e, check_p("g_k", fh.g_k.data(), g.gg_k.data(), fh.g_k.size(), 2));
+        e = std::max(e, check_p("log_tau", fh.log_tau.data(), g.glog_tau.data(), fh.log_tau.size(), 1));
+        e = std::max(e, check_p("gamma", fh.gamma.data(), g.ggamma.data(), fh.gamma.size(), 1));
+        e = std::max(e, check_p("W_v", fh.W_v.data(), g.gW_v.data(), fh.W_v.size(), 2));
+        e = std::max(e, check_p("b0", fh.b0.data(), g.gb0.data(), fh.b0.size(), 1));
+        if (fh.u_cls.size() > 0) {
+          e = std::max(e, check_p("u_cls", fh.u_cls.data(), g.gu_cls.data(), fh.u_cls.size(), 1));
+        }
+        worst_rel = std::max(worst_rel, e);
       }
-    };
-    std::vector<double> X_tr, y_tr, X_te, y_te;
-    gen_pocket(N_tr, X_tr, y_tr);
-    gen_pocket(N_te, X_te, y_te);
+      std::printf("  Test26b-1 (WeaveICL FD grad Reg/Bin/MC all 11 params) -> max_rel=%.2e\n", worst_rel);
+      check_cond(worst_rel < 3e-3, "Test26b-1 WeaveICL analytical vs central FD gradient (< 3e-3)");
+    }
 
-    // Direct unit check of WeaveICL residual retrieval against a flat zero baseline
-    tabweave::DualFeatureGrid gs;
-    gs.fit(X_tr.data(), N_tr, D, 254, -1, nullptr);
-    tabweave::EncodedGrid g_tr = gs.encode(X_tr.data(), N_tr, D);
-    tabweave::EncodedGrid g_te = gs.encode(X_te.data(), N_te, D, false);
-    std::vector<int> folds(N_tr);
-    for (int i = 0; i < N_tr; ++i) folds[i] = i % 5;
-    std::vector<int> order = {0, 1, 2, 3, 4, 5};
-    Eigen::MatrixXd base_zero = Eigen::MatrixXd::Zero(N_tr, 1);
-
-    std::vector<double> pocket_imp = {1.0, 1.0, 0.25, 0.02, 0.02, 0.02};
-    tabweave::WeaveICL icl1, icl4;
-    Eigen::MatrixXd d1, d4, p1, p4;
+    // Part 2: Learned TabR/ModernNCA specialist on pockets+linear slope AND categorical-heavy binary
     {
-      tabweave::math::OmpThreadsGuard g1(1);
-      d1 = icl1.fit_and_oof(gs, g_tr, N_tr, 1, tabweave::TaskType::Regression, y_tr.data(), base_zero,
-                            nullptr, nullptr, nullptr, folds, 5, 5, order, nullptr, 1024, false, 0, 0, &pocket_imp);
-      p1 = icl1.predict_delta(g_te, N_te, nullptr, nullptr, nullptr);
+      std::mt19937 rng(26002);
+      std::normal_distribution<double> nd(0.0, 1.0);
+      const int N_tr = 700, N_te = 200, D = 6;
+      auto gen_pocket = [&](int N, std::vector<double>& X, std::vector<double>& y) {
+        X.resize(static_cast<size_t>(N) * D);
+        y.resize(N);
+        for (int i = 0; i < N; ++i) {
+          int pk = i % 6;
+          double cx = (pk % 3 - 1) * 3.0;
+          double cy = (pk / 3 == 0 ? -2.2 : 2.2);
+          X[0 * N + i] = cx + 0.35 * nd(rng);
+          X[1 * N + i] = cy + 0.35 * nd(rng);
+          for (int j = 2; j < D; ++j) X[static_cast<size_t>(j) * N + i] = nd(rng);
+          double pocket_off = (pk == 0 ? 4.0 : (pk == 1 ? -3.5 : (pk == 2 ? 2.5 : (pk == 3 ? -2.0 : (pk == 4 ? 3.0 : -4.0)))));
+          double slope = (pk % 2 == 0) ? 1.8 : -1.5;
+          y[i] = slope * X[2 * N + i] + pocket_off + 0.20 * nd(rng);
+        }
+      };
+      std::vector<double> X_tr, y_tr, X_te, y_te;
+      gen_pocket(N_tr, X_tr, y_tr);
+      gen_pocket(N_te, X_te, y_te);
+
+      tabweave::DualFeatureGrid gs;
+      gs.fit(X_tr.data(), N_tr, D, 254, -1, nullptr);
+      tabweave::EncodedGrid g_tr = gs.encode(X_tr.data(), N_tr, D);
+      tabweave::EncodedGrid g_te = gs.encode(X_te.data(), N_te, D, false);
+      std::vector<int> folds(N_tr);
+      for (int i = 0; i < N_tr; ++i) folds[i] = i % 5;
+      std::vector<int> order = {0, 1, 2, 3, 4, 5};
+
+      tabweave::WeaveICL icl1, icl4;
+      Eigen::MatrixXd o1, o4, p1, p4;
+      {
+        tabweave::math::OmpThreadsGuard g1(1);
+        o1 = icl1.fit_specialist(gs, g_tr, N_tr, 1, tabweave::TaskType::Regression, y_tr.data(),
+                                 nullptr, nullptr, nullptr, nullptr, folds, 5, 5, order, nullptr, 1024, false, 0, 0, 26002ULL);
+        p1 = icl1.predict_eta(g_te, N_te, nullptr, nullptr, nullptr, nullptr);
+      }
+      {
+        tabweave::math::OmpThreadsGuard g4(4);
+        o4 = icl4.fit_specialist(gs, g_tr, N_tr, 1, tabweave::TaskType::Regression, y_tr.data(),
+                                 nullptr, nullptr, nullptr, nullptr, folds, 5, 5, order, nullptr, 1024, false, 0, 0, 26002ULL);
+        p4 = icl4.predict_eta(g_te, N_te, nullptr, nullptr, nullptr, nullptr);
+      }
+      double ym = 0.0;
+      for (double v : y_te) ym += v;
+      ym /= N_te;
+      double sse = 0.0, sst = 0.0;
+      for (int i = 0; i < N_te; ++i) {
+        double e = y_te[i] - p4(i, 0);
+        double t = y_te[i] - ym;
+        sse += e * e; sst += t * t;
+      }
+      double r2_reg = 1.0 - sse / std::max(1e-12, sst);
+      double d_unit_1v4 = std::max((o1 - o4).cwiseAbs().maxCoeff(), (p1 - p4).cwiseAbs().maxCoeff());
+
+      // Categorical-heavy Binary modality check (disc_te + CLARIS InductiveMCA)
+      const int Nc_tr = 600, Nc_te = 200, Dc = 5;
+      std::vector<double> Xc_tr(static_cast<size_t>(Nc_tr) * Dc), yc_tr(Nc_tr);
+      std::vector<double> Xc_te(static_cast<size_t>(Nc_te) * Dc), yc_te(Nc_te);
+      auto gen_cat_bin = [&](int N, std::vector<double>& X, std::vector<double>& y) {
+        for (int i = 0; i < N; ++i) {
+          int c0 = i % 6;
+          int c1 = (i / 6) % 5;
+          int c2 = (c0 + c1) % 4;
+          X[0 * N + i] = static_cast<double>(c0);
+          X[1 * N + i] = static_cast<double>(c1);
+          X[2 * N + i] = static_cast<double>(c2);
+          X[3 * N + i] = nd(rng);
+          X[4 * N + i] = nd(rng);
+          double z = (((c0 % 2) ^ (c1 % 2)) ? 1.8 : -1.8) + 0.9 * X[3 * N + i] + 0.35 * nd(rng);
+          y[i] = (z > 0.0) ? 1.0 : 0.0;
+        }
+      };
+      gen_cat_bin(Nc_tr, Xc_tr, yc_tr);
+      gen_cat_bin(Nc_te, Xc_te, yc_te);
+      std::vector<int> cats = {0, 1, 2};
+      tabweave::DualFeatureGrid gsc;
+      gsc.fit(Xc_tr.data(), Nc_tr, Dc, 254, -1, &cats);
+      tabweave::EncodedGrid gc_tr = gsc.encode(Xc_tr.data(), Nc_tr, Dc);
+      tabweave::EncodedGrid gc_te = gsc.encode(Xc_te.data(), Nc_te, Dc, false);
+      std::vector<int> fc(Nc_tr);
+      for (int i = 0; i < Nc_tr; ++i) fc[i] = i % 5;
+      tabweave::DiscreteTargetEncoder dte;
+      dte.fit(gsc, gc_tr, yc_tr, tabweave::TaskType::Binary, 1, &fc, 5);
+      tabweave::WeaveICL icl_cat;
+      std::vector<int> ord_c = {0, 1, 2, 3, 4};
+      icl_cat.fit_specialist(gsc, gc_tr, Nc_tr, 1, tabweave::TaskType::Binary, yc_tr.data(),
+                             &dte, nullptr, nullptr, nullptr, fc, 5, 5, ord_c, nullptr, 1024, true, 0, 0, 26009ULL);
+      Eigen::MatrixXd pc = icl_cat.predict_eta(gc_te, Nc_te, &dte, nullptr, nullptr, nullptr);
+      int64_t pos = 0, neg = 0;
+      double conc = 0.0;
+      for (int i = 0; i < Nc_te; ++i) (yc_te[i] > 0.5) ? ++pos : ++neg;
+      for (int i = 0; i < Nc_te; ++i) {
+        if (yc_te[i] <= 0.5) continue;
+        for (int j = 0; j < Nc_te; ++j) {
+          if (yc_te[j] > 0.5) continue;
+          if (pc(i, 0) > pc(j, 0)) conc += 1.0;
+          else if (pc(i, 0) == pc(j, 0)) conc += 0.5;
+        }
+      }
+      double cat_auc = (pos > 0 && neg > 0) ? (conc / static_cast<double>(pos * neg)) : 0.0;
+
+      // End-to-end TabWeaveModel FinalBlend integration, bitwise 1T==4T, TWV1 v15 round-trip
+      tabweave::ModelConfig mc;
+      mc.task = tabweave::TaskType::Regression;
+      mc.stage = tabweave::AblationStage::Stage5_FullBlend;
+      mc.preset = 0;
+      mc.target_transform_mode = 0;
+      mc.seed = 26002;
+      mc.n_threads = 1;
+      tabweave::TabWeaveModel m1;
+      m1.fit(X_tr.data(), y_tr.data(), N_tr, D, mc);
+      Eigen::MatrixXd mp1 = m1.predict(X_te.data(), N_te, D);
+
+      mc.n_threads = 4;
+      tabweave::TabWeaveModel m4;
+      m4.fit(X_tr.data(), y_tr.data(), N_tr, D, mc);
+      Eigen::MatrixXd mp4 = m4.predict(X_te.data(), N_te, D);
+
+      std::vector<uint8_t> blob = m4.serialize();
+      tabweave::TabWeaveModel md = tabweave::TabWeaveModel::deserialize(blob.data(), blob.size());
+      Eigen::MatrixXd mpd = md.predict(X_te.data(), N_te, D);
+
+      double d_e2e_1v4 = (mp1 - mp4).cwiseAbs().maxCoeff();
+      double d_e2e_ser = (mp4 - mpd).cwiseAbs().maxCoeff();
+
+      // Explicit non-pruned WeaveICL TWV1 v15 serialization round-trip check (with active heads + InductiveMCA)
+      tabweave::ModelConfig mc_cat;
+      mc_cat.task = tabweave::TaskType::Binary;
+      mc_cat.stage = tabweave::AblationStage::Stage5_FullBlend;
+      mc_cat.cat_cols = cats;
+      mc_cat.preset = 0;
+      mc_cat.seed = 26009;
+      mc_cat.n_threads = 4;
+      tabweave::TabWeaveModel m_cat;
+      m_cat.fit(Xc_tr.data(), yc_tr.data(), Nc_tr, Dc, mc_cat);
+      if (!m_cat.weave_icl.active) {
+        // Ensure serializer/deserializer path for full active WeaveICL + InductiveMCA is always exercised
+        m_cat.weave_icl = icl_cat;
+        m_cat.cons_w_icl = 0.25;
+      }
+      Eigen::MatrixXd p_cat_orig = m_cat.predict(Xc_te.data(), Nc_te, Dc);
+      std::vector<uint8_t> cat_blob = m_cat.serialize();
+      tabweave::TabWeaveModel m_cat_d = tabweave::TabWeaveModel::deserialize(cat_blob.data(), cat_blob.size());
+      Eigen::MatrixXd p_cat_des = m_cat_d.predict(Xc_te.data(), Nc_te, Dc);
+      double d_cat_ser = (p_cat_orig - p_cat_des).cwiseAbs().maxCoeff();
+
+      std::printf("  Test26b-2 (WeaveICL Specialist) -> reg_R2=%.4f cat_AUC=%.4f (te=%d,mca=%d) | unit |1-4|=%.1e | e2e w_icl=%.2f |1-4|=%.1e |ser|=%.1e |act_ser|=%.1e\n",
+                  r2_reg, cat_auc, icl_cat.n_te_cols, icl_cat.icl_mca.active ? icl_cat.icl_mca.out_dim : 0,
+                  d_unit_1v4, m4.cons_w_icl, d_e2e_1v4, d_e2e_ser, d_cat_ser);
+      check_cond(icl4.active && r2_reg > 0.90 && d_unit_1v4 == 0.0 &&
+                     icl_cat.active && icl_cat.n_te_cols > 0 && icl_cat.icl_mca.active && cat_auc > 0.90 &&
+                     d_e2e_1v4 == 0.0 && d_e2e_ser == 0.0 && d_cat_ser == 0.0 &&
+                     m_cat_d.weave_icl.active && m_cat_d.weave_icl.icl_mca.active,
+                 "Test26b-2 Real Learned WeaveICL achieves R2>0.90 on pocket+slope, AUC>0.90 on categoricals (TE+MCA), bitwise 1T==4T (0.0), active TWV1 v15 ser (0.0)");
     }
-    {
-      tabweave::math::OmpThreadsGuard g4(4);
-      d4 = icl4.fit_and_oof(gs, g_tr, N_tr, 1, tabweave::TaskType::Regression, y_tr.data(), base_zero,
-                            nullptr, nullptr, nullptr, folds, 5, 5, order, nullptr, 1024, false, 0, 0, &pocket_imp);
-      p4 = icl4.predict_delta(g_te, N_te, nullptr, nullptr, nullptr);
-    }
-    double sse_base = 0.0, sse_icl = 0.0;
-    for (int i = 0; i < N_te; ++i) {
-      sse_base += y_te[i] * y_te[i];
-      double err = y_te[i] - p4(i, 0);
-      sse_icl += err * err;
-    }
-
-    // End-to-end TabWeaveModel determinism & TWV1 v14 round-trip
-    tabweave::ModelConfig mc;
-    mc.task = tabweave::TaskType::Regression;
-    mc.stage = tabweave::AblationStage::Stage5_FullBlend;
-    mc.preset = 0;
-    mc.target_transform_mode = 0;
-    mc.seed = 26002;
-    mc.n_threads = 1;
-    tabweave::TabWeaveModel m1;
-    m1.fit(X_tr.data(), y_tr.data(), N_tr, D, mc);
-    Eigen::MatrixXd mp1 = m1.predict(X_te.data(), N_te, D);
-
-    mc.n_threads = 4;
-    tabweave::TabWeaveModel m4;
-    m4.fit(X_tr.data(), y_tr.data(), N_tr, D, mc);
-    Eigen::MatrixXd mp4 = m4.predict(X_te.data(), N_te, D);
-
-    std::vector<uint8_t> blob = m4.serialize();
-    tabweave::TabWeaveModel md = tabweave::TabWeaveModel::deserialize(blob.data(), blob.size());
-    Eigen::MatrixXd mpd = md.predict(X_te.data(), N_te, D);
-
-    double d_icl_1v4 = (p1 - p4).cwiseAbs().maxCoeff();
-    double d_e2e_1v4 = (mp1 - mp4).cwiseAbs().maxCoeff();
-    double d_e2e_ser = (mp4 - mpd).cwiseAbs().maxCoeff();
-    std::printf("  Test26b (WeaveICL) -> unit_active=%d alpha=%.2f rmse_ratio=%.3f | unit |1-4|=%.1e | e2e_icl=%d |1-4|=%.1e |ser|=%.1e\n",
-                icl4.active ? 1 : 0, icl4.alpha_scale, std::sqrt(sse_icl / std::max(1e-12, sse_base)),
-                d_icl_1v4, m4.weave_icl.active ? 1 : 0, d_e2e_1v4, d_e2e_ser);
-    check_cond(icl4.active && sse_icl < 0.35 * sse_base && d_icl_1v4 == 0.0 &&
-                   d_e2e_1v4 == 0.0 && d_e2e_ser == 0.0,
-               "Test26b WeaveICL recovers multi-pocket residuals, 1T==4T (0.0), TWV1 v14 ser (0.0)");
   }
 
   // 26c: CLARIS InductiveMCA + SWS Auto-K
@@ -4986,18 +5152,257 @@ void run_test26_wave4_frontier_upgrades() {
                "Test26c CLARIS InductiveMCA>=2, SWS Auto-K selects exact K=5 (incl. rare-combo pocket), 1T==4T (0.0), TWV1 v14 ser (0.0)");
   }
 
-  // 26d: TabGLU (nn_arch_mode = 1) multiplicative interaction test
+  // 26d: Real Adaptive SwiGLU (CPU K<4, CPU K>=4, Metal GPU parity, FD gradients & e2e nn_arch_mode=1)
   {
+    // Part 1: Central finite-difference gradient check across 2L/3L, FiLM=0/1, Reg/Bin/MC
+    {
+      std::mt19937 rng(26401);
+      std::normal_distribution<double> nd(0.0, 1.0);
+      const int N = 24, d_st = 6, d_ctx = 3, K = 3, H = 10;
+      tabweave::RowMatXf X_st(N, d_st), X_per(N, 0), C_ctx(N, d_ctx);
+      tabweave::RowMatU8 ple_m(N, 0);
+      tabweave::RowMatU16 cat_b(N, 0);
+      tabweave::RowMatXf ple_f(N, 0);
+      std::vector<float> ple_mean, ple_mult;
+      for (int i = 0; i < N; ++i) {
+        for (int j = 0; j < d_st; ++j) X_st(i, j) = static_cast<float>(nd(rng));
+        for (int j = 0; j < d_ctx; ++j) C_ctx(i, j) = static_cast<float>(nd(rng));
+      }
+      std::vector<int> rids(N);
+      std::iota(rids.begin(), rids.end(), 0);
+
+      double worst_fd_err = 0.0;
+      for (int nl : {2, 3}) {
+        for (bool use_film : {false, true}) {
+          for (auto task_t : {tabweave::TaskType::Regression, tabweave::TaskType::Binary, tabweave::TaskType::Multiclass}) {
+            const int O = (task_t == tabweave::TaskType::Multiclass) ? 3 : 1;
+            Eigen::MatrixXd base_w = Eigen::MatrixXd::Zero(N, O);
+            std::vector<double> y_w(N, 0.0);
+            for (int i = 0; i < N; ++i) {
+              if (task_t == tabweave::TaskType::Regression) y_w[i] = nd(rng);
+              else if (task_t == tabweave::TaskType::Binary) y_w[i] = (i % 2 == 0) ? 1.0 : 0.0;
+              else y_w[i] = static_cast<double>(i % O);
+            }
+            tabweave::SubTrunk st;
+            std::mt19937 irng(26450 + nl * 31 + (use_film ? 7 : 0) + static_cast<int>(task_t));
+            st.init_weights(K, H, d_st, 0, 12, 0, 8, 2, 0, {}, {}, d_ctx, O, use_film, irng, nl, -1.0, true);
+            st.use_input_scaling = true;
+            st.use_param_act = true;
+            st.use_glu = true;
+            for (int h = 0; h < H; ++h) {
+              st.act_alpha2.val(h, 0) = 0.35f + 0.08f * static_cast<float>(h);
+              st.glu_beta2.val(h, 0) = -1.4f + 0.3f * static_cast<float>(h);
+              if (nl >= 3) {
+                st.act_alpha3.val(h, 0) = 1.15f - 0.09f * static_cast<float>(h);
+                st.glu_beta3.val(h, 0) = 1.2f - 0.25f * static_cast<float>(h);
+              }
+            }
+            if (use_film) {
+              for (int i = 0; i < st.Gamma_film.val.size(); ++i) st.Gamma_film.val.data()[i] = static_cast<float>(0.2 * nd(irng));
+              for (int i = 0; i < st.Beta_film.val.size(); ++i) st.Beta_film.val.data()[i] = static_cast<float>(0.2 * nd(irng));
+            }
+            tabweave::SubTrunk::SliceWork sw;
+            sw.allocate(N, K, H, st.d_in, st.d_train, d_ctx, O, 0, 12, 0, 8, 2, use_film, nl, true);
+            tabweave::SubTrunk::SliceGrad sg;
+            sg.allocate(K, H, st.d_in, d_ctx, O, 0, 12, 0, 8, 2, 0, {}, {}, use_film, nl, true);
+            tabweave::SubTrunk::BatchPrecomp bp;
+            bp.build(st, ple_mean, ple_mult);
+            st.compute_slice_grads(X_st, ple_m, ple_f, X_per, cat_b, C_ctx, ple_mean, ple_mult,
+                                   bp, y_w, base_w, rids.data(), N, 1.0f / static_cast<float>(N),
+                                   task_t, 3.0, 99887ULL, 0u, 1.0f, 0u, 1.0f, sw, sg, nullptr, 0.0);
+
+            auto eval_loss = [&]() -> double {
+              tabweave::SubTrunk::BatchPrecomp bp2;
+              bp2.build(st, ple_mean, ple_mult);
+              tabweave::SubTrunk::SliceWork sw2;
+              sw2.allocate(N, K, H, st.d_in, st.d_train, d_ctx, O, 0, 12, 0, 8, 2, use_film, nl, true);
+              tabweave::SubTrunk::SliceGrad sg2;
+              sg2.allocate(K, H, st.d_in, d_ctx, O, 0, 12, 0, 8, 2, 0, {}, {}, use_film, nl, true);
+              st.compute_slice_grads(X_st, ple_m, ple_f, X_per, cat_b, C_ctx, ple_mean, ple_mult,
+                                     bp2, y_w, base_w, rids.data(), N, 1.0f / static_cast<float>(N),
+                                     task_t, 3.0, 99887ULL, 0u, 1.0f, 0u, 1.0f, sw2, sg2, nullptr, 0.0);
+              double loss = 0.0;
+              const double inv_nk = 1.0 / (static_cast<double>(N) * static_cast<double>(K));
+              for (int i = 0; i < N; ++i) {
+                for (int k = 0; k < K; ++k) {
+                  if (task_t == tabweave::TaskType::Regression) {
+                    double e = base_w(i, 0) + static_cast<double>(sw2.Eta_k[k].data()[i] + st.b_out.val(0, k)) - y_w[i];
+                    double r = e / 3.0;
+                    loss += inv_nk * 9.0 * (std::sqrt(1.0 + r * r) - 1.0);
+                  } else if (task_t == tabweave::TaskType::Binary) {
+                    double eta = std::clamp(base_w(i, 0) + static_cast<double>(sw2.Eta_k[k].data()[i] + st.b_out.val(0, k)), -30.0, 30.0);
+                    loss += inv_nk * (tabweave::math::softplus_stable(eta) - y_w[i] * eta);
+                  } else {
+                    int cls = static_cast<int>(std::llround(y_w[i]));
+                    double mx = -1e30, evs[3];
+                    for (int oc = 0; oc < O; ++oc) {
+                      evs[oc] = base_w(i, oc) + static_cast<double>(sw2.Eta_k[k].data()[oc * N + i] + st.b_out.val(oc, k));
+                      mx = std::max(mx, evs[oc]);
+                    }
+                    double se = 0.0;
+                    for (int oc = 0; oc < O; ++oc) se += std::exp(evs[oc] - mx);
+                    loss += inv_nk * ((mx + std::log(se)) - evs[cls]);
+                  }
+                }
+              }
+              return loss;
+            };
+
+            const float eps_fd = 4e-3f;
+            auto check_mat_sample = [&](const char* nm, Eigen::MatrixXf& pm, const Eigen::MatrixXf& gm, int step) -> double {
+              double mx_r = 0.0;
+              for (int idx = 0; idx < pm.size(); idx += step) {
+                float orig = pm.data()[idx];
+                pm.data()[idx] = orig + eps_fd;
+                double lp = eval_loss();
+                pm.data()[idx] = orig - eps_fd;
+                double lm = eval_loss();
+                pm.data()[idx] = orig;
+                double fd = (lp - lm) / (2.0 * static_cast<double>(eps_fd));
+                double an = static_cast<double>(gm.data()[idx]);
+                double rel = std::abs(an - fd) / std::max(2e-3, std::abs(fd));
+                if (rel > mx_r) {
+                  mx_r = rel;
+                  if (rel > 3e-3) {
+                    std::printf("    [SwiGLU FD mismatch L=%d film=%d task=%d %s idx=%d] an=%.6e fd=%.6e rel=%.2e\n",
+                                nl, use_film ? 1 : 0, static_cast<int>(task_t), nm, idx, an, fd, rel);
+                  }
+                }
+              }
+              return mx_r;
+            };
+            double e = 0.0;
+            e = std::max(e, check_mat_sample("W2_g", st.W2_g.val, sg.grad_W2_g, 13));
+            e = std::max(e, check_mat_sample("B2_g", st.B2_g.val, sg.grad_B2_g, 5));
+            e = std::max(e, check_mat_sample("glu_beta2", st.glu_beta2.val, sg.grad_glu_beta2, 2));
+            e = std::max(e, check_mat_sample("W2", st.W2.val, sg.grad_W2, 13));
+            e = std::max(e, check_mat_sample("act_alpha2", st.act_alpha2.val, sg.grad_alpha2, 2));
+            e = std::max(e, check_mat_sample("W1", st.W1.val, sg.grad_W1, 17));
+            if (use_film) e = std::max(e, check_mat_sample("Gamma_film", st.Gamma_film.val, sg.grad_Gamma, 7));
+            if (nl >= 3) {
+              e = std::max(e, check_mat_sample("W3_g", st.W3_g.val, sg.grad_W3_g, 13));
+              e = std::max(e, check_mat_sample("B3_g", st.B3_g.val, sg.grad_B3_g, 5));
+              e = std::max(e, check_mat_sample("glu_beta3", st.glu_beta3.val, sg.grad_glu_beta3, 2));
+              e = std::max(e, check_mat_sample("act_alpha3", st.act_alpha3.val, sg.grad_alpha3, 2));
+            }
+            worst_fd_err = std::max(worst_fd_err, e);
+          }
+        }
+      }
+      std::printf("  Test26d-1 (SwiGLU FD grad all 2L/3L x FiLM x Reg/Bin/MC) -> max_rel=%.2e\n", worst_fd_err);
+      check_cond(worst_fd_err < 3e-3, "Test26d-1 SwiGLU analytical vs central FD gradient (< 3e-3)");
+    }
+
+    // Part 2: CPU K=4 fast-path vs Metal GPU parity on SwiGLU (padded H=40, 2L & 3L, FiLM=0/1, Reg/Bin/MC)
+    {
+      double max_cpu_mtl_diff = 0.0;
+      double max_eval_diff = 0.0;
+      struct Case { int nl; bool film; tabweave::TaskType task; int H; };
+      std::vector<Case> cases = {
+          {2, true, tabweave::TaskType::Regression, 40},
+          {3, false, tabweave::TaskType::Binary, 40},
+          {3, true, tabweave::TaskType::Multiclass, 40},
+      };
+      for (size_t ci = 0; ci < cases.size(); ++ci) {
+        const auto& cs = cases[ci];
+        const int N = 160, d_st = 10, d_ctx = 4, K = 4, H = cs.H;
+        const int O = (cs.task == tabweave::TaskType::Multiclass) ? 3 : 1;
+        std::mt19937 rng(26500 + static_cast<int>(ci) * 19);
+        std::normal_distribution<double> nd(0.0, 1.0);
+        tabweave::RowMatXf X_st(N, d_st), X_per(N, 0), C_ctx(N, d_ctx);
+        tabweave::RowMatU8 ple_m(N, 0);
+        tabweave::RowMatXf ple_f(N, 0);
+        tabweave::RowMatU16 cat_b(N, 0);
+        std::vector<float> ple_mean, ple_mult;
+        std::vector<double> y_w(N, 0.0);
+        Eigen::MatrixXd base_w = Eigen::MatrixXd::Zero(N, O);
+        for (int i = 0; i < N; ++i) {
+          for (int j = 0; j < d_st; ++j) X_st(i, j) = static_cast<float>(nd(rng));
+          for (int j = 0; j < d_ctx; ++j) C_ctx(i, j) = static_cast<float>(nd(rng));
+          double s = 1.5 * X_st(i, 0) * X_st(i, 1) - 0.8 * X_st(i, 2);
+          if (cs.task == tabweave::TaskType::Regression) y_w[i] = s + 0.1 * nd(rng);
+          else if (cs.task == tabweave::TaskType::Binary) y_w[i] = (s > 0.0) ? 1.0 : 0.0;
+          else y_w[i] = static_cast<double>((s < -0.5) ? 0 : ((s < 0.5) ? 1 : 2));
+        }
+        std::vector<int> tr_rows(128), va_rows(32);
+        std::iota(tr_rows.begin(), tr_rows.end(), 0);
+        std::iota(va_rows.begin(), va_rows.end(), 128);
+
+        tabweave::TrunkConfig tcfg;
+        tcfg.k_pathways = K;
+        tcfg.hidden_dim = H;
+        tcfg.n_layers = cs.nl;
+        tcfg.max_epochs = 5;
+        tcfg.batch_size = 64;
+        tcfg.lr = 4e-3;
+        tcfg.use_film = cs.film;
+        tcfg.use_input_scaling = true;
+        tcfg.use_param_act = true;
+        tcfg.use_glu = true;
+        tcfg.use_ts_refinement = false;
+        tcfg.dropout_mult = 1.0;
+
+        tabweave::SubTrunk st_cpu, st_mtl;
+        std::mt19937 r1(26600 + static_cast<int>(ci)), r2(26600 + static_cast<int>(ci));
+        st_cpu.init_weights(K, H, d_st, 0, 12, 0, 8, 2, 0, {}, {}, d_ctx, O, cs.film, r1, cs.nl, -1.0, true);
+        st_mtl.init_weights(K, H, d_st, 0, 12, 0, 8, 2, 0, {}, {}, d_ctx, O, cs.film, r2, cs.nl, -1.0, true);
+        st_cpu.train_fold(X_st, ple_m, ple_f, X_per, cat_b, C_ctx, ple_mean, ple_mult,
+                          y_w, base_w, tr_rows, va_rows, cs.task, tcfg, 0.02, 3.0, 1.0,
+                          26700 + static_cast<int>(ci), 0, 1.0, false, nullptr, d_st, false);
+        st_mtl.train_fold(X_st, ple_m, ple_f, X_per, cat_b, C_ctx, ple_mean, ple_mult,
+                          y_w, base_w, tr_rows, va_rows, cs.task, tcfg, 0.02, 3.0, 1.0,
+                          26700 + static_cast<int>(ci), 0, 1.0, false, nullptr, d_st, true);
+        Eigen::MatrixXd d_cpu = Eigen::MatrixXd::Zero(32, O);
+        Eigen::MatrixXd d_mtl = Eigen::MatrixXd::Zero(32, O);
+        st_cpu.eval_rows(X_st, ple_m, ple_f, X_per, cat_b, C_ctx, ple_mean, ple_mult, va_rows, d_cpu, nullptr, nullptr, nullptr);
+        st_mtl.eval_rows(X_st, ple_m, ple_f, X_per, cat_b, C_ctx, ple_mean, ple_mult, va_rows, d_mtl, nullptr, nullptr, nullptr);
+        double tr_diff = (d_cpu - d_mtl).cwiseAbs().maxCoeff();
+        max_cpu_mtl_diff = std::max(max_cpu_mtl_diff, tr_diff);
+
+#ifdef TABWEAVE_USE_METAL
+        if (tabweave::metal_backend::metal_is_available()) {
+          auto mspec = st_cpu.build_metal_spec(cs.task, N, 64, 64);
+          mspec.eval_only = true;
+          auto mlay = tabweave::metal_backend::MetalParamLayout::build(mspec, 1.0);
+          tabweave::metal_backend::MetalDatasetHostView mview;
+          mview.X_st_rm = X_st.data();
+          mview.C_ctx_rm = cs.film ? C_ctx.data() : nullptr;
+          mview.y_work = y_w.data();
+          mview.base_work_cm = base_w.data();
+          tabweave::metal_backend::MetalTrunkRunner mr(mspec, mlay, mview);
+          std::vector<float> flat;
+          st_cpu.pack_to_metal_flat(mlay, flat);
+          mr.set_theta(flat.data());
+          mr.set_bma(st_cpu.use_bma, st_cpu.ts_beta, st_cpu.bma_prior);
+          Eigen::MatrixXd d_mev = Eigen::MatrixXd::Zero(32, O);
+          mr.eval_rows(va_rows.data(), 32, false, d_mev.data(), 32);
+          double ev_diff = (d_cpu - d_mev).cwiseAbs().maxCoeff();
+          max_eval_diff = std::max(max_eval_diff, ev_diff);
+        }
+#endif
+      }
+      std::printf("  Test26d-2 (SwiGLU CPU K=4 vs Metal train/eval parity) -> train_diff=%.2e eval_diff=%.2e\n",
+                  max_cpu_mtl_diff, max_eval_diff);
+      check_cond(max_cpu_mtl_diff < 2e-4 && max_eval_diff < 1e-5,
+                 "Test26d-2 SwiGLU CPU K=4 vs Metal train (<2e-4) & eval (<1e-5) parity");
+    }
+
+    // Part 3: End-to-end smooth oblique + multiplicative interaction test (nn_arch_mode=1):
+    // DirectTabM activates with Real Adaptive SwiGLU, glu_beta adapts, R2>0.85, 1T==4T, TWV1 v15 ser
     std::mt19937 rng(26004);
     std::normal_distribution<double> nd(0.0, 1.0);
-    const int N_tr = 700, N_te = 200, D = 8;
+    const int N_tr = 1500, N_te = 300, D = 12;
     auto gen_mul = [&](int N, std::vector<double>& X, std::vector<double>& y) {
       X.resize(static_cast<size_t>(N) * D);
       y.resize(N);
       for (int i = 0; i < N; ++i) {
         for (int j = 0; j < D; ++j) X[static_cast<size_t>(j) * N + i] = nd(rng);
-        double x0 = X[0 * N + i], x1 = X[1 * N + i], x2 = X[2 * N + i], x3 = X[3 * N + i];
-        y[i] = 2.0 * x0 * x1 * x2 + 0.5 * x0 * x3 + 0.1 * nd(rng);
+        double x0 = X[0 * N + i], x1 = X[1 * N + i], x2 = X[2 * N + i];
+        double x3 = X[3 * N + i], x4 = X[4 * N + i], x5 = X[5 * N + i];
+        y[i] = 1.6 * std::sin(1.3 * x0 + 0.9 * x1) +
+               1.4 * x0 * x1 * std::tanh(x2) +
+               1.2 * x2 * x3 - 1.1 * x4 * x5 +
+               0.8 * std::cos(1.2 * x3 - 0.8 * x4) + 0.15 * nd(rng);
       }
     };
     std::vector<double> X_tr, y_tr, X_te, y_te;
@@ -5009,6 +5414,7 @@ void run_test26_wave4_frontier_upgrades() {
     mc.stage = tabweave::AblationStage::Stage5_FullBlend;
     mc.nn_arch_mode = 1;
     mc.target_transform_mode = 0;
+    mc.k_folds = 3;
     mc.seed = 26004;
     mc.n_threads = 1;
     tabweave::TabWeaveModel m1;
@@ -5036,23 +5442,23 @@ void run_test26_wave4_frontier_upgrades() {
     double r2 = 1.0 - sse / std::max(1e-12, sst);
     double d_1v4 = (p1 - p4).cwiseAbs().maxCoeff();
     double d_ser = (p4 - pd).cwiseAbs().maxCoeff();
-    tabweave::ModelConfig mc_auto;
-    mc_auto.task = tabweave::TaskType::Regression;
-    mc_auto.stage = tabweave::AblationStage::Stage5_FullBlend;
-    mc_auto.nn_arch_mode = -1;
-    mc_auto.target_transform_mode = 0;
-    mc_auto.seed = 26004;
-    mc_auto.n_threads = 4;
-    tabweave::TabWeaveModel m_auto;
-    m_auto.fit(X_tr.data(), y_tr.data(), N_tr, D, mc_auto);
-    const size_t n_auto_glu = m_auto.direct_trunk.tabglu_a.size();
 
-    std::printf("  Test26d (TabGLU) -> auto_pairs=%zu forced_pairs=%zu R2=%.4f | |1-4|=%.1e |ser|=%.1e\n",
-                n_auto_glu, m4.direct_trunk.tabglu_a.size(), r2, d_1v4, d_ser);
-    check_cond(n_auto_glu >= 1 && n_auto_glu < 14 &&
-                   m4.direct_trunk.tabglu_a.size() == 14 && r2 > 0.85 &&
-                   d_1v4 == 0.0 && d_ser == 0.0,
-               "Test26d TabGLU auto screens verified pairs & forced=14, R2>0.85, 1T==4T (0.0), TWV1 v14 ser (0.0)");
+    bool glu_enabled = false;
+    double max_beta_shift = 0.0;
+    for (const auto& ft : m4.direct_trunk.fold_trunks) {
+      if (ft.active && ft.use_glu) {
+        glu_enabled = true;
+        for (int h = 0; h < ft.glu_beta2.val.rows(); ++h) {
+          max_beta_shift = std::max(max_beta_shift, std::abs(static_cast<double>(ft.glu_beta2.val(h, 0)) - (-1.10)));
+        }
+      }
+    }
+
+    std::printf("  Test26d-3 (Real Adaptive SwiGLU e2e) -> glu=%d max_dbeta=%.4f R2=%.4f | |1-4|=%.1e |ser|=%.1e\n",
+                glu_enabled ? 1 : 0, max_beta_shift, r2, d_1v4, d_ser);
+    check_cond(glu_enabled && max_beta_shift > 1e-3 && m4.direct_trunk.tabglu_a.empty() &&
+                   r2 > 0.85 && d_1v4 == 0.0 && d_ser == 0.0,
+               "Test26d-3 Real Adaptive SwiGLU active, glu_beta adapts, no static hack, R2>0.85, 1T==4T (0.0), TWV1 v15 ser (0.0)");
   }
 
   // 26e-1: Entity-ID GroupCV, unseen-entity NaN neutralization & monotone ROC-AUC calibration

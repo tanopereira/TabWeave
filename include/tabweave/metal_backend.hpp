@@ -52,6 +52,7 @@ struct MetalTrunkSpec {
   bool use_film = true;
   bool use_input_scaling = true;
   bool use_param_act = true;
+  bool use_glu = false;
   TaskType task = TaskType::Regression;
   int n_rows_total = 0;
   int max_batch = 128;
@@ -86,6 +87,13 @@ struct MetalParamLayout {
   size_t off_alpha2 = 0;     // use_param_act ? H : 0
   size_t off_alpha3 = 0;     // (use_param_act && n_layers >= 3) ? H : 0
   size_t off_alpha_end = 0;  // end of contiguous act_alpha block
+  size_t off_W2_g = 0;       // use_glu ? (H x H) : 0
+  size_t off_B2_g = 0;       // use_glu ? (K x H) : 0
+  size_t off_W3_g = 0;       // (use_glu && n_layers >= 3) ? (H x H) : 0
+  size_t off_B3_g = 0;       // (use_glu && n_layers >= 3) ? (K x H) : 0
+  size_t off_glu_beta2 = 0;  // use_glu ? H : 0
+  size_t off_glu_beta3 = 0;  // (use_glu && n_layers >= 3) ? H : 0
+  size_t off_glu_beta_end = 0; // end of contiguous glu_beta block
   size_t total_params = 0;
 
   std::vector<float> lr_mult_per_param;
@@ -174,6 +182,27 @@ struct MetalParamLayout {
       l.off_alpha3 = pos;
     }
     l.off_alpha_end = pos;
+    if (spec.use_glu) {
+      l.off_W2_g = push_block(H * H, 1.0f, 1.0f);
+      l.off_B2_g = push_block(K * H, 1.0f, 0.0f);
+      if (spec.n_layers >= 3) {
+        l.off_W3_g = push_block(H * H, 1.0f, 1.0f);
+        l.off_B3_g = push_block(K * H, 1.0f, 0.0f);
+      } else {
+        l.off_W3_g = pos;
+        l.off_B3_g = pos;
+      }
+      l.off_glu_beta2 = push_block(H, 2.0f, 0.0f);
+      l.off_glu_beta3 = (spec.n_layers >= 3) ? push_block(H, 2.0f, 0.0f) : pos;
+    } else {
+      l.off_W2_g = pos;
+      l.off_B2_g = pos;
+      l.off_W3_g = pos;
+      l.off_B3_g = pos;
+      l.off_glu_beta2 = pos;
+      l.off_glu_beta3 = pos;
+    }
+    l.off_glu_beta_end = pos;
     l.total_params = pos;
     return l;
   }
