@@ -5039,6 +5039,7 @@ void run_test26_wave4_frontier_upgrades() {
     tabweave::ModelConfig mc_auto;
     mc_auto.task = tabweave::TaskType::Regression;
     mc_auto.stage = tabweave::AblationStage::Stage5_FullBlend;
+    mc_auto.nn_arch_mode = -1;
     mc_auto.target_transform_mode = 0;
     mc_auto.seed = 26004;
     mc_auto.n_threads = 4;

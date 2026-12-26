@@ -529,7 +529,7 @@ public:
     if (disc_te.n_te_cols > 0) {
       TE_cached = disc_te.encode(grid, true);
     }
-    if (n_kernel_cols > 0) {
+    if (n_kernel_cols > 0 && force_kernel_mode != 1) {
       auto saved_blocks = std::move(nystrom_blocks);
       int saved_nk = n_kernel_cols;
       int saved_pt = p_total;
@@ -544,7 +544,6 @@ public:
       for (int c = 0; c < off_k; ++c) col_penalty_mult(c) = saved_pen(c);
       for (int c = off_k; c < p_total; ++c) col_penalty_mult(c) = saved_pen(c + saved_nk);
       solve_gcv_newton_streaming(grid, TE_cached, y_work, use_ts_refinement, &shared_fold, k_cv_anchor, sample_weight, lambda_mult);
-      double lean_oob = math::compute_eval_metric(task, N, out_dim, train_loo_eta.data(), y_train, use_ts_refinement, sample_weight);
       auto lean_pen = std::move(col_penalty_mult);
       auto lean_W = std::move(W_anchor);
       auto lean_loo = std::move(train_loo_eta);
@@ -561,15 +560,20 @@ public:
       solve_gcv_newton_streaming(grid, TE_cached, y_work, use_ts_refinement, &shared_fold, k_cv_anchor, sample_weight, lambda_mult);
       double kern_oob = math::compute_eval_metric(task, N, out_dim, train_loo_eta.data(), y_train, use_ts_refinement, sample_weight);
 
-      double t_sa = std::clamp((std::log(static_cast<double>(std::max(16, N))) - std::log(400.0)) /
-                               (std::log(8000.0) - std::log(400.0)),
-                               0.0, 1.0);
-      double req_rel = 0.042 - 0.017 * (t_sa * t_sa * (3.0 - 2.0 * t_sa));
-      bool keep_kernel = (force_kernel_mode == 1)
-                             ? std::isfinite(kern_oob)
-                             : (force_kernel
-                                    ? (std::isfinite(kern_oob) && kern_oob <= lean_oob * 1.02)
-                                    : (std::isfinite(kern_oob) && kern_oob < lean_oob * (1.0 - req_rel)));
+      double beta_lean = 1.0, beta_kern = 1.0;
+      if (use_ts_refinement && task != TaskType::Regression) {
+        math::compute_ts_refinement(task, N, out_dim, lean_loo.data(), y_train, 1.0, &beta_lean, nullptr, nullptr, nullptr, sample_weight);
+        math::compute_ts_refinement(task, N, out_dim, train_loo_eta.data(), y_train, 1.0, &beta_kern, nullptr, nullptr, nullptr, sample_weight);
+      }
+      math::PairedOOFResult pr = math::eval_paired_oof_improvement(
+          task, N, out_dim, lean_loo.data(), train_loo_eta.data(), y_train, beta_lean, beta_kern, sample_weight);
+      // Smooth DOF-adaptive paired-t bar (no hard N cutoff or fixed percentage cliff):
+      // stringent when n_kernel_cols/N is large, smoothly relaxing to gentle non-inferiority as n_kernel_cols << N.
+      const double dof_ratio = static_cast<double>(saved_nk) / static_cast<double>(std::max(1, N));
+      const double t_req = std::clamp(4.0 * std::sqrt(dof_ratio) - 0.50, -0.50, 2.0);
+      bool keep_kernel = force_kernel
+                             ? (std::isfinite(kern_oob) && std::isfinite(pr.t_stat) && pr.t_stat > -1.28)
+                             : (std::isfinite(kern_oob) && std::isfinite(pr.t_stat) && pr.t_stat > t_req);
       if (!keep_kernel) {
         nystrom_blocks.clear();
         n_kernel_cols = 0;
@@ -968,7 +972,7 @@ private:
     }
 
     const double d_over_n = static_cast<double>(n_cols) / std::max(1.0, static_cast<double>(N));
-    eb_g_min = std::clamp(0.25 + 1.5 * d_over_n, 0.25, 0.85);
+    eb_g_min = std::clamp(0.55 + 1.5 * d_over_n, 0.55, 0.95);
     double prior_noise = 2.0 * inv_Ns;
     if (max_tot > 1e-10) {
       double rho_sig = std::min(1.0, max_tot / std::max(1e-12, prior_noise));

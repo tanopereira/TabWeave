@@ -254,7 +254,7 @@ def _curated_specialist_archetypes() -> List[Dict[str, Any]]:
         # _r2: RealTabM neural-heavy smooth-surface config
         {
             "direct_hidden_dim": 384, "k_pathways": 24, "nn_n_layers": 3,
-            "nn_use_qnorm": 1, "nn_arch_mode": 1, "nn_plr_sigma": 0.15, "trunk_lr": 5.0e-3,
+            "nn_use_qnorm": 1, "nn_plr_sigma": 0.15, "trunk_lr": 5.0e-3,
             "nn_wd_mult": 0.5, "nn_dropout_mult": 0.4, "nn_label_smoothing": 0.0,
             "max_depth": 5, "max_leaves": 24, "obv_depth": 5,
         },

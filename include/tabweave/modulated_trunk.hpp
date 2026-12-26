@@ -2758,14 +2758,20 @@ struct SubTrunk {
     per_bias.init(n_per, d_proj, 0.0f);
     per_W.resize(n_per);
 
-    // RealMLP Gaussian PBLD frequencies + damped projection weights
-    const double sigma_plr = (plr_sigma_arg > 0.0 && std::isfinite(plr_sigma_arg)) ? plr_sigma_arg : 0.15;
+    // Default multi-scale log-spaced frequencies across [0.15, 3.0]; optional Gaussian PBLD when plr_sigma_arg > 0
+    const bool use_gauss_plr = (plr_sigma_arg > 0.0 && std::isfinite(plr_sigma_arg));
+    const double sigma_plr = use_gauss_plr ? plr_sigma_arg : 0.15;
     std::normal_distribution<double> norm_plr(0.0, sigma_plr);
-    double wp_bound = 0.25 / std::sqrt(static_cast<double>(std::max(1, 2 * k_freq)));
+    double wp_bound = (use_gauss_plr ? 0.25 : 1.0) / std::sqrt(static_cast<double>(std::max(1, 2 * k_freq)));
     std::uniform_real_distribution<double> uni_wp(-wp_bound, wp_bound);
     for (int u = 0; u < n_per; ++u) {
       for (int f = 0; f < k_freq; ++f) {
-        per_omega.val(u, f) = static_cast<float>(norm_plr(rng));
+        if (use_gauss_plr) {
+          per_omega.val(u, f) = static_cast<float>(norm_plr(rng));
+        } else {
+          double frac = (k_freq > 1) ? (static_cast<double>(f) / static_cast<double>(k_freq - 1)) : 0.5;
+          per_omega.val(u, f) = static_cast<float>(0.15 * std::pow(20.0, frac));
+        }
       }
       per_W[u].init(2 * k_freq, d_proj);
       for (int r = 0; r < 2 * k_freq; ++r) {
@@ -2825,18 +2831,9 @@ struct SubTrunk {
     for (int k = 0; k < K; ++k) {
       W_out[k].init(H, out_dim, 0.0f);
     }
-    if (use_film) {
-      // Uncentered small random W_out so step-0 FiLM gradients dCtx do not cancel across K heads
-      std::normal_distribution<double> norm_out(0.0, 0.02);
-      for (int k = 0; k < K; ++k) {
-        for (int r = 0; r < H; ++r) {
-          for (int oc = 0; oc < out_dim; ++oc) {
-            W_out[k].val(r, oc) = static_cast<float>(norm_out(rng));
-          }
-        }
-      }
-    } else if (K >= 2) {
-      std::normal_distribution<double> norm_out(0.0, 0.35);
+    if (K >= 2) {
+      // Zero-mean across K heads keeps step-0 ensemble delta == 0 (R1 Rademacher signs break FiLM symmetry across heads)
+      std::normal_distribution<double> norm_out(0.0, use_film ? 0.02 : 0.35);
       std::vector<double> v(K);
       for (int r = 0; r < H; ++r) {
         for (int oc = 0; oc < out_dim; ++oc) {
@@ -4591,10 +4588,11 @@ struct SubTrunk {
     if (act_alpha1.val.rows() != H) act_alpha1.init(H, 1, 1.0f);
     if (act_alpha2.val.rows() != H) act_alpha2.init(H, 1, 1.0f);
     if (n_layers >= 3 && act_alpha3.val.rows() != H) act_alpha3.init(H, 1, 1.0f);
-    Snapshot best_snap, c1_snap, live_snap;
+    Snapshot best_snap, c1_snap, second_snap, live_snap;
     best_snap.capture(*this);
     Eigen::MatrixXd best_va_delta = Eigen::MatrixXd::Zero(n_va, out_dim);
     int c1_best_epoch = 0;
+    int second_epoch_cpu = 0;
     best_epoch = 0;
     ran_epochs = 0;
 
@@ -4635,18 +4633,23 @@ struct SubTrunk {
 
     auto compute_lr_mult = [&](int ep, int step_idx) -> double {
       if (!use_film) {
-        // RealTabM-v2 flat_cos schedule: 1-epoch warmup, 25% flat peak LR, 75% cosine decay -> 0.01x
-        const int tot_steps = std::max(1, cfg.max_epochs * steps_per_epoch);
-        const int flat_end = std::max(dir_warmup_steps + 1, tot_steps / 4);
-        const int wu_end = std::min(steps_per_epoch, std::max(1, flat_end / 2));
-        if (step_idx <= wu_end) {
-          double w_prog = static_cast<double>(step_idx) / static_cast<double>(wu_end);
-          return 0.20 + 0.80 * w_prog;
+        if (!dir_two_cyc || ep < dir_c1_epochs) {
+          if (step_idx <= dir_warmup_steps) {
+            double w_prog = static_cast<double>(step_idx) / static_cast<double>(dir_warmup_steps);
+            return 0.10 + 0.90 * w_prog;
+          }
+          double c_prog = static_cast<double>(step_idx - dir_warmup_steps) /
+                          static_cast<double>(std::max(1, dir_c1_steps - dir_warmup_steps));
+          return 0.02 + 0.98 * 0.5 * (1.0 + std::cos(math::kPi * std::min(1.0, c_prog)));
         }
-        if (step_idx <= flat_end) return 1.0;
-        double c_prog = static_cast<double>(step_idx - flat_end) /
-                        static_cast<double>(std::max(1, tot_steps - flat_end));
-        return 0.01 + 0.99 * 0.5 * (1.0 + std::cos(math::kPi * std::min(1.0, c_prog)));
+        int step_in_c2 = std::max(1, step_idx - dir_c1_steps);
+        if (step_in_c2 <= dir_c2_warmup) {
+          double w_prog = static_cast<double>(step_in_c2) / static_cast<double>(dir_c2_warmup);
+          return 0.10 + 0.28 * w_prog;
+        }
+        double c2_prog = static_cast<double>(step_in_c2 - dir_c2_warmup) /
+                         static_cast<double>(std::max(1, dir_c2_steps - dir_c2_warmup));
+        return 0.01 + 0.37 * 0.5 * (1.0 + std::cos(math::kPi * std::min(1.0, c2_prog)));
       }
       if (ep < cycle1_epochs) {
         if (step_idx <= warmup_steps) {
@@ -4872,10 +4875,34 @@ struct SubTrunk {
           }
 
           if (!use_film) {
-            // RealTabM-v2: run completed flat_cos schedule; bail only on catastrophic divergence (> 2.5x)
-            if (ep >= 4 && checked_val &&
-                (!std::isfinite(val_loss) || (base_val_loss > 0.0 && val_loss > base_val_loss * 2.5))) {
-              break;
+            if (dir_two_cyc && ep == dir_c1_epochs - 1) {
+              bool run_c2 = cfg.allow_cycle2 && (dir_c2_epochs >= 6) && (best_epoch >= std::max(3, dir_c1_epochs / 4));
+              if (run_c2 && cfg.ref_s2_loss > 1e-12 && std::isfinite(best_val_loss)) {
+                double ratio = best_val_loss / cfg.ref_s2_loss;
+                double tol = (task == TaskType::Regression) ? 1.10 : 1.045;
+                if (ratio > tol) run_c2 = false;
+              }
+              if (!run_c2) {
+                break;
+              }
+              flat_c1 = flat_best;
+              c1_best_epoch = best_epoch;
+              no_imp_dir = 0;
+              adam_step = 0;
+              mrunner->set_theta_and_init_ema(flat_best.data());
+              mrunner->reset_first_moments();
+              if (cfg.verbose >= 2) {
+                double b_disp = (task == TaskType::Regression)
+                                    ? (std::sqrt(std::max(0.0, 2.0 * best_val_loss)) * y_scale)
+                                    : best_val_loss;
+                math::log_line(cfg.log_fn,
+                               "      [%s Fold %d] Cycle 1 done (best_ep=%d, Val=%.6f) -> starting Cycle 2 polish (%d ep)\n",
+                               cfg.log_label ? cfg.log_label : "DirectTabM",
+                               fold_idx + 1, best_epoch, b_disp, dir_c2_epochs);
+              }
+            } else {
+              int pat_eff = (dir_two_cyc && ep >= dir_c1_epochs) ? std::max(5, (cfg.patience * 2) / 3) : std::max(4, cfg.patience);
+              if (no_imp_dir >= pat_eff) break;
             }
           } else {
             if (ep < cycle1_epochs - 1 && ep >= 3 && best_epoch == 0 && checked_val &&
@@ -4902,7 +4929,27 @@ struct SubTrunk {
           }
         }
 
-        if (!use_film && second_epoch > 0 && !flat_second.empty()) {
+        if (!use_film && dir_two_cyc && best_epoch > dir_c1_epochs && c1_best_epoch > 0 && !flat_c1.empty()) {
+          std::vector<float> flat_c2 = flat_best;
+          std::vector<float> flat_blend(mlay.total_params);
+          const float swa_lambdas[2] = {0.5f, 0.7f};
+          for (float lam_b : swa_lambdas) {
+            float lam_a = 1.0f - lam_b;
+            for (size_t i = 0; i < mlay.total_params; ++i) {
+              flat_blend[i] = lam_a * flat_c1[i] + lam_b * flat_c2[i];
+            }
+            mrunner->set_theta(flat_blend.data());
+            mrunner->eval_rows(va_rows.data(), n_va, false, va_delta.data(), static_cast<int>(va_delta.rows()));
+            double vl = 0.0, lam_a_d = 1.0;
+            eval_damped_va(va_delta, vl, lam_a_d);
+            double eps_eval = std::max(1e-12, 1e-6 * std::abs(best_val_loss));
+            if (std::isfinite(vl) && (vl < best_val_loss - eps_eval)) {
+              best_val_loss = vl;
+              flat_best = flat_blend;
+              best_va_delta = va_delta;
+            }
+          }
+        } else if (!use_film && second_epoch > 0 && !flat_second.empty()) {
           std::vector<float> flat_1 = flat_best;
           std::vector<float> flat_blend(mlay.total_params);
           const float soup_w[2] = {0.5f, 0.35f};
@@ -6098,8 +6145,8 @@ struct SubTrunk {
         double eps_eval = std::max(1e-12, 1e-6 * std::abs(best_val_loss));
         if (std::isfinite(val_loss) && (val_loss < best_val_loss - eps_eval)) {
           if (!use_film && best_epoch > 0 && (ep + 1 - best_epoch >= 2)) {
-            c1_snap = best_snap;
-            c1_best_epoch = best_epoch;
+            second_snap = best_snap;
+            second_epoch_cpu = best_epoch;
             second_val_loss_cpu = best_val_loss;
           }
           best_val_loss = val_loss;
@@ -6110,8 +6157,8 @@ struct SubTrunk {
         } else if (!use_film && std::isfinite(val_loss) && best_epoch > 0 &&
                    (ep + 1 - best_epoch >= 2) &&
                    val_loss < second_val_loss_cpu - std::max(1e-5, 1e-4 * std::abs(best_val_loss))) {
-          c1_snap.capture(*this);
-          c1_best_epoch = ep + 1;
+          second_snap.capture(*this);
+          second_epoch_cpu = ep + 1;
           second_val_loss_cpu = val_loss;
         }
       }
@@ -6142,8 +6189,8 @@ struct SubTrunk {
         double eps_ema = std::max(1e-12, 1e-6 * std::abs(best_val_loss));
         if (std::isfinite(vl_ema) && (vl_ema < best_val_loss - eps_ema)) {
           if (!use_film && best_epoch > 0 && (ep + 1 - best_epoch >= 2)) {
-            c1_snap = best_snap;
-            c1_best_epoch = best_epoch;
+            second_snap = best_snap;
+            second_epoch_cpu = best_epoch;
             second_val_loss_cpu = best_val_loss;
           }
           best_val_loss = vl_ema;
@@ -6156,8 +6203,8 @@ struct SubTrunk {
         } else if (!use_film && std::isfinite(vl_ema) && best_epoch > 0 &&
                    (ep + 1 - best_epoch >= 2) &&
                    vl_ema < second_val_loss_cpu - std::max(1e-5, 1e-4 * std::abs(best_val_loss))) {
-          c1_snap.capture(*this);
-          c1_best_epoch = ep + 1;
+          second_snap.capture(*this);
+          second_epoch_cpu = ep + 1;
           second_val_loss_cpu = vl_ema;
         }
         live_snap.restore(*this);
@@ -6188,10 +6235,38 @@ struct SubTrunk {
       }
 
       if (!use_film) {
-        // RealTabM-v2: run completed flat_cos schedule; bail only on catastrophic divergence (> 2.5x)
-        if (ep >= 4 && checked_val &&
-            (!std::isfinite(val_loss) || (base_val_loss > 0.0 && val_loss > base_val_loss * 2.5))) {
-          break;
+        if (dir_two_cyc && ep == dir_c1_epochs - 1) {
+          bool run_c2 = cfg.allow_cycle2 && (dir_c2_epochs >= 6) && (best_epoch >= std::max(3, dir_c1_epochs / 4));
+          if (run_c2 && cfg.ref_s2_loss > 1e-12 && std::isfinite(best_val_loss)) {
+            double ratio = best_val_loss / cfg.ref_s2_loss;
+            double tol = (task == TaskType::Regression) ? 1.10 : 1.045;
+            if (ratio > tol) run_c2 = false;
+          }
+          if (!run_c2) {
+            break;
+          }
+          c1_snap = best_snap;
+          c1_best_epoch = best_epoch;
+          no_imp_dir = 0;
+          adam_step = 0;
+          best_snap.restore(*this);
+          for (int ti = 0; ti < n_slots; ++ti) slots[ti].ema = slots[ti].param->val;
+          reset_first_moments();
+          if (cfg.verbose >= 2) {
+            double b_disp = (task == TaskType::Regression)
+                                ? (std::sqrt(std::max(0.0, 2.0 * best_val_loss)) * y_scale)
+                                : best_val_loss;
+#ifdef _OPENMP
+#pragma omp critical(tw_log)
+#endif
+            math::log_line(cfg.log_fn,
+                           "      [%s Fold %d] Cycle 1 done (best_ep=%d, Val=%.6f) -> starting Cycle 2 polish (%d ep)\n",
+                           cfg.log_label ? cfg.log_label : "DirectTabM",
+                           fold_idx + 1, best_epoch, b_disp, dir_c2_epochs);
+          }
+        } else {
+          int pat_eff = (dir_two_cyc && ep >= dir_c1_epochs) ? std::max(5, (cfg.patience * 2) / 3) : std::max(4, cfg.patience);
+          if (no_imp_dir >= pat_eff) break;
         }
       } else {
         if (ep < cycle1_epochs - 1 && ep >= 3 && best_epoch == 0 && checked_val &&
@@ -6218,12 +6293,28 @@ struct SubTrunk {
       }
     }
 
-    // Weight-Space Snapshot Averaging: top-2 soup for DirectTabM, SWA-2 across C1/C2 for ResidualMLP
-    if (!use_film && c1_best_epoch > 0) {
+    // Weight-Space Snapshot Averaging: SWA-2 across C1/C2 (or top-2 soup fallback for DirectTabM)
+    if (!use_film && dir_two_cyc && best_epoch > dir_c1_epochs && c1_best_epoch > 0) {
+      Snapshot c2_snap = best_snap;
+      const float swa_lambdas[2] = {0.5f, 0.7f};
+      for (float lam_b : swa_lambdas) {
+        Snapshot::blend_from(c1_snap, c2_snap, lam_b, *this);
+        eval_rows(X_st_rm, ple_m_rm, ple_f_rm, X_per_rm, cat_b_rm, C_ctx_rm, ple_mean, ple_mult,
+                  va_rows, va_delta, nullptr, nullptr, nullptr, nullptr);
+        double vl = 0.0, lam_a = 1.0;
+        eval_damped_va(va_delta, vl, lam_a);
+        double eps_eval = std::max(1e-12, 1e-6 * std::abs(best_val_loss));
+        if (std::isfinite(vl) && (vl < best_val_loss - eps_eval)) {
+          best_val_loss = vl;
+          best_snap.capture(*this);
+          best_va_delta = va_delta;
+        }
+      }
+    } else if (!use_film && second_epoch_cpu > 0) {
       Snapshot top1_snap = best_snap;
       const float soup_lambdas[2] = {0.5f, 0.35f};
       for (float lam_b : soup_lambdas) {
-        Snapshot::blend_from(top1_snap, c1_snap, lam_b, *this);
+        Snapshot::blend_from(top1_snap, second_snap, lam_b, *this);
         eval_rows(X_st_rm, ple_m_rm, ple_f_rm, X_per_rm, cat_b_rm, C_ctx_rm, ple_mean, ple_mult,
                   va_rows, va_delta, nullptr, nullptr, nullptr, nullptr);
         double vl = 0.0, lam_a = 1.0;
@@ -6378,7 +6469,7 @@ struct SubTrunk {
           }
           math::PairedOOFResult pr = math::eval_paired_oof_improvement(
               task, n_va, out_dim, base_va.data(), va_eta.data(), y_va.data(), beta_ref, beta_cand, sw_va_ptr);
-          double t_req = cfg.is_final_stage5 ? (tiny_va_res ? 0.50 : 0.25) : (tiny_va_res ? 1.05 : 0.75);
+          const double t_req = 0.75 + 0.35 / (1.0 + static_cast<double>(std::max(1, n_va)) / 200.0);
           if (std::isfinite(pr.cand_loss) && pr.mean_d > 0.0 && pr.t_stat > t_req) {
             chosen_alpha = cand_a;
           }
@@ -6851,13 +6942,7 @@ public:
       }
 
       b.disc_te = anchor.disc_te;
-      // Decouple DirectTabM from noisy 2D pair target-encoding columns (keep 1D TE only)
-      if (is_direct && b.disc_te.n_1d_cols >= 0 && b.disc_te.n_channels > 0) {
-        int te_1d = b.disc_te.n_1d_cols * b.disc_te.n_channels;
-        b.n_te_cols = std::min(b.disc_te.n_te_cols, te_1d);
-      } else {
-        b.n_te_cols = b.disc_te.n_te_cols;
-      }
+      b.n_te_cols = b.disc_te.n_te_cols;
 
       auto is_nom_cat = [&](int j) -> bool {
         return j >= 0 && j < static_cast<int>(feature_grid.cols.size()) &&
@@ -6898,15 +6983,16 @@ public:
         b.n_miss_cols = std::min(b.n_miss_cols, 256);
       }
 
-      // Low-card nominal categoricals (2 <= n_unique <= 8) -> one-hot; high-card (>8 or hi_card_int) -> uint16 embeddings
+      // Low-card nominal categoricals (2 <= n_unique <= 8) -> one-hot; remaining / high-card -> uint16 embeddings
       int oh_cap_cols = 0;
+      const int max_cat_emb_tot = std::max(384, 3 * b.n_cols);
       for (int u = 0; u < b.n_cols; ++u) {
         int j = order[u];
         if (j < 0 || j >= static_cast<int>(feature_grid.cols.size())) continue;
         const ColumnSummary& cs = feature_grid.cols[j];
         if (!cs.is_categorical && !cs.is_hi_card_int) continue;
         if (cs.is_categorical && cs.n_unique >= 2 && cs.n_unique <= 8 && cs.n_bins >= 2 && cs.n_bins <= 8 &&
-            oh_cap_cols + cs.n_bins + 1 <= 192) {
+            oh_cap_cols + cs.n_bins + 1 <= 256) {
           const uint8_t* bcol = grid.bin_col(j);
           bool has_m = false;
           for (int i = 0; i < N; ++i) {
@@ -6919,21 +7005,23 @@ public:
           b.n_oh_cols_tot += add_c;
           oh_cap_cols += add_c;
         } else if (cs.is_hi_card_int && cs.hi_card_idx >= 0 && cs.hi_card_idx < grid.n_hi_card_cols &&
-                   b.d_cat_emb < 384) {
+                   b.d_cat_emb < max_cat_emb_tot) {
           int raw_card = std::max(2, static_cast<int>(cs.hi_card_keys.size()));
           int card_eff = std::min(raw_card, 29999) + 1;
           int dm = std::clamp(static_cast<int>(std::llround(1.6 * std::sqrt(static_cast<double>(card_eff)))), 4, 24);
-          dm = std::min(dm, std::max(2, 384 - b.d_cat_emb));
+          dm = std::min(dm, std::max(2, max_cat_emb_tot - b.d_cat_emb));
           b.cat_cols.push_back(j);
           b.cat_card.push_back(card_eff);
           b.cat_dims.push_back(dm);
           b.cat_hi_idx.push_back(cs.hi_card_idx);
           b.d_cat_emb += dm;
-        } else if (is_nom_cat(j) && cs.n_bins <= 254 && b.d_cat_emb < 384) {
+        } else if (is_nom_cat(j) && cs.n_bins <= 254 && b.d_cat_emb < max_cat_emb_tot) {
           int nb = std::max(2, cs.n_bins);
           int card_eff = nb + 1;
-          int dm = std::clamp(static_cast<int>(std::llround(1.6 * std::sqrt(static_cast<double>(card_eff)))), 4, 24);
-          dm = std::min(dm, std::max(2, 384 - b.d_cat_emb));
+          int dm = (nb <= 32)
+                       ? std::clamp((nb + 1) / 2, 2, 8)
+                       : std::clamp(static_cast<int>(std::llround(1.6 * std::sqrt(static_cast<double>(card_eff)))), 4, 24);
+          dm = std::min(dm, std::max(2, max_cat_emb_tot - b.d_cat_emb));
           b.cat_cols.push_back(j);
           b.cat_card.push_back(card_eff);
           b.cat_dims.push_back(dm);
@@ -6945,8 +7033,7 @@ public:
 
       int n_tr_est = N - N / k_folds;
       int embed_cap = is_direct ? std::max(48, n_tr_est / 2) : std::max(16, n_tr_est / 6);
-      // Decouple DirectTabM from tree split-knot bias (knot_cap = 0)
-      int knot_cap = is_direct ? 0 : std::max(0, std::min({cfg.max_tree_knots, std::max(4, N / 30), embed_cap / 4}));
+      int knot_cap = std::max(0, std::min({cfg.max_tree_knots, std::max(4, N / 30), embed_cap / 4}));
       if (knot_cap > 0) {
         auto raw_knots = feature_grid.top_knots(knot_cap + 8);
         for (const auto& kn : raw_knots) {
@@ -7051,7 +7138,7 @@ public:
       // nn_arch_mode >= 1 (forced): anchor.pairs first, topped up from top-7 supervised features.
       if (cfg.nn_arch_mode != 0 && N >= 64) {
         const int max_glu_pairs = std::min(14, std::max(3, N / 32));
-        const double auto_min_excess = 1.5 / static_cast<double>(std::max(64, N));
+        const double auto_min_excess = std::max(0.015, 6.0 / static_cast<double>(std::max(64, N)));
         auto is_cont_glu_col = [&](int j) -> bool {
           if (j < 0 || j >= b.n_cols || j >= static_cast<int>(feature_grid.cols.size())) return false;
           const ColumnSummary& cs = feature_grid.cols[j];
@@ -7489,8 +7576,7 @@ public:
         st.eff_wd = std::clamp(0.015 * std::sqrt(ratio_dn) + 0.08 * ratio_dn, 0.001, 0.14);
       }
     } else {
-      // Relaxed ResidualMLP weight decay range so FiLM residual signal is not crushed to zero
-      st.eff_wd = std::clamp(0.03 * std::sqrt(static_cast<double>(d_in) / std::max(100.0, 0.75 * N)), 2e-3, 4e-2);
+      st.eff_wd = std::clamp(0.15 * std::sqrt(static_cast<double>(d_in) / std::max(100.0, 0.75 * N)), 0.04, 0.40);
     }
     if (cfg.weight_decay < 0.0 && std::isfinite(cfg.wd_mult) && cfg.wd_mult > 0.0) {
       st.eff_wd = std::clamp(st.eff_wd * std::clamp(cfg.wd_mult, 0.05, 10.0), 1e-4, 1.0);
@@ -7856,7 +7942,7 @@ public:
         math::PairedOOFResult pr = math::eval_paired_oof_improvement(
             task, n_ext, out_dim, ext_base.data(), ext_cand.data(), ext_y, eb_base, eb_cand, nullptr);
         const double global_t_min = use_film_cfg
-                                        ? (cfg.is_final_stage5 ? 0.50 : ((n_ext < 1200) ? 2.15 : ((n_ext < 4000) ? 1.55 : 1.28)))
+                                        ? (1.28 + 1.00 / (1.0 + std::pow(static_cast<double>(std::max(1, n_ext)) / 1500.0, 1.3)))
                                         : 1.28;
         global_ok = std::isfinite(final_oob_loss) && std::isfinite(pr.cand_loss) &&
                     (pr.mean_d > 0.0) && (pr.t_stat > global_t_min);
@@ -7867,7 +7953,7 @@ public:
         math::PairedOOFResult pr = math::eval_paired_oof_improvement(
             task, N_ev, out_dim, base_eval_mat.data(), cand_eval_mat.data(), y_oob_ptr, beta_base, beta_cand, sw_oob_ptr);
         double global_t_min = use_film_cfg
-                                  ? (cfg.is_final_stage5 ? 0.50 : ((N < 1200) ? 2.15 : ((N < 4000) ? 1.55 : 1.28)))
+                                  ? (1.28 + 1.00 / (1.0 + std::pow(static_cast<double>(std::max(1, N)) / 1500.0, 1.3)))
                                   : 1.28;
         if (K_act < k_folds) global_t_min *= std::sqrt(static_cast<double>(K_act) / static_cast<double>(k_folds));
         global_ok = std::isfinite(final_oob_loss) && std::isfinite(pr.cand_loss) &&
@@ -9234,53 +9320,7 @@ private:
         }
       }
     }
-    std::vector<int> inactive_rows;
-    for (int f = 0; f < k_folds; ++f) {
-      if (!fold_trunks[f].active) {
-        inactive_rows.insert(inactive_rows.end(), va_rows[f].begin(), va_rows[f].end());
-      }
-    }
-    if (!inactive_rows.empty()) {
-      std::sort(inactive_rows.begin(), inactive_rows.end());
-      int n_act_tr = 0;
-      for (int f = 0; f < k_folds; ++f) if (fold_trunks[f].active) n_act_tr++;
-      if (n_act_tr > 0) {
-        const int n_inact = static_cast<int>(inactive_rows.size());
-        Eigen::MatrixXd z_acc = Eigen::MatrixXd::Zero(n_inact, q_nn);
-        const double inv_act = 1.0 / static_cast<double>(n_act_tr);
-#ifdef TABWEAVE_USE_METAL
-        std::vector<float> flat_inact;
-#endif
-        for (int fa = 0; fa < k_folds; ++fa) {
-          if (!fold_trunks[fa].active) continue;
-          Eigen::MatrixXd z_tmp(n_inact, q_nn);
-#ifdef TABWEAVE_USE_METAL
-          if (eval_mrunner && eval_mrunner->is_valid() && eval_mlay) {
-            fold_trunks[fa].pack_to_metal_flat(*eval_mlay, flat_inact);
-            eval_mrunner->set_theta(flat_inact.data());
-            eval_mrunner->eval_rows_ext(
-                inactive_rows.data(), n_inact, false,
-                nullptr, 0, nullptr, nullptr, 0,
-                fold_P_nn[fa].data(), fold_h_mean[fa].data(),
-                z_tmp.data(), n_inact, q_nn);
-          } else
-#endif
-          {
-            Eigen::MatrixXd fd_tmp(n_inact, out_dim);
-            fold_trunks[fa].eval_rows(X_st_rm, ple_m_rm, ple_f_rm, X_per_rm, cat_b_rm, C_ctx_rm,
-                                      ple_mean, ple_mult, inactive_rows, fd_tmp,
-                                      &fold_P_nn[fa], &fold_h_mean[fa], &z_tmp, nullptr, nullptr);
-          }
-          z_acc.noalias() += inv_act * z_tmp;
-        }
-        for (int k = 0; k < n_inact; ++k) {
-          int r = inactive_rows[k];
-          for (int m = 0; m < q_nn; ++m) {
-            Z_oob(r, m) = math::soft_clip((z_acc(k, m) - psi_nn_mean(m)) * psi_nn_inv_std(m), 6.0);
-          }
-        }
-      }
-    }
+    // Inactive-fold rows stay at 0.0 (standardized mean): never evaluate active fold models on their own training rows!
     return Z_oob;
   }
 };

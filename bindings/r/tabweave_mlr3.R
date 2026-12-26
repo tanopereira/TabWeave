@@ -114,7 +114,7 @@ if (!exists("tabweave_train", mode = "function")) {
     cal_mode = paradox::p_int(lower = -1L, upper = 2L, default = -1L, tags = "train"),
     eval_metric_code = paradox::p_int(lower = 0L, upper = 4L, default = 0L, tags = "train"),
     target_transform_mode = paradox::p_int(lower = -1L, upper = 1L, default = -1L, tags = "train"),
-    nn_arch_mode = paradox::p_int(lower = -1L, upper = 2L, default = -1L, tags = "train"),
+    nn_arch_mode = paradox::p_int(lower = -1L, upper = 2L, default = 0L, tags = "train"),
     cat_cols = paradox::p_uty(default = NULL, tags = "train")
   )
   if (isTRUE(is_classif)) {
