@@ -1386,7 +1386,9 @@ public:
 
     math::OmpThreadsGuard omp_guard(cfg.n_threads);
     const bool has_deadline = (std::isfinite(cfg.time_limit_sec) && cfg.time_limit_sec > 0.0);
-    const double eff_budget = has_deadline ? std::max(0.5, 0.94 * cfg.time_limit_sec) : 0.0;
+    const double eff_budget = has_deadline
+                                  ? std::max(0.5, cfg.time_limit_sec - std::min(0.06 * cfg.time_limit_sec, 10.0))
+                                  : 0.0;
     auto time_expired = [&]() -> bool { return has_deadline && (elapsed_s(Clock::now()) >= eff_budget); };
     const int eff_preset = std::clamp(cfg.preset, 0, 2);
     const bool fast_mode = (eff_preset == 1 || cfg.surrogate_mode);
@@ -2217,7 +2219,9 @@ public:
 
     math::OmpThreadsGuard omp_guard(cfg.n_threads);
     const bool has_deadline = (std::isfinite(cfg.time_limit_sec) && cfg.time_limit_sec > 0.0);
-    const double eff_budget = has_deadline ? std::max(0.1, 0.92 * cfg.time_limit_sec) : 0.0;
+    const double eff_budget = has_deadline
+                                  ? std::max(0.1, cfg.time_limit_sec - std::min(0.08 * cfg.time_limit_sec, 5.0))
+                                  : 0.0;
     auto time_expired = [&]() -> bool { return has_deadline && (elapsed_s(Clock::now()) >= eff_budget); };
     const bool fast_mode = (cfg.preset == 1);
     const bool best_mode = (cfg.preset == 2);

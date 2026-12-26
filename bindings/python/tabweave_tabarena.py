@@ -592,7 +592,8 @@ class TabWeaveTabArenaModel(_AGAbstractModel):
         if isinstance(num_cpus, (int, float)) and not isinstance(num_cpus, bool) and int(num_cpus) > 0:
             raw_params["n_threads"] = int(num_cpus)
         if isinstance(time_limit, (int, float)) and not isinstance(time_limit, bool) and float(time_limit) > 0.0:
-            raw_params["time_limit_sec"] = 0.90 * float(time_limit)
+            tl = float(time_limit)
+            raw_params["time_limit_sec"] = max(1e-3, tl - min(0.10 * tl, 25.0))
         if "categorical_features" in kwargs and kwargs["categorical_features"] is not None:
             raw_params["categorical_features"] = kwargs["categorical_features"]
 
@@ -714,7 +715,8 @@ class GLTTabArenaModel(TabWeaveTabArenaModel):
         if isinstance(num_cpus, (int, float)) and not isinstance(num_cpus, bool) and int(num_cpus) > 0:
             raw_params["n_threads"] = int(num_cpus)
         if isinstance(time_limit, (int, float)) and not isinstance(time_limit, bool) and float(time_limit) > 0.0:
-            raw_params["time_limit_sec"] = 0.90 * float(time_limit)
+            tl = float(time_limit)
+            raw_params["time_limit_sec"] = max(1e-3, tl - min(0.10 * tl, 25.0))
         if "categorical_features" in kwargs and kwargs["categorical_features"] is not None:
             raw_params["categorical_features"] = kwargs["categorical_features"]
 
@@ -791,6 +793,18 @@ def _self_test() -> None:
     else:
         m_tl._fit(X_tr, y_reg, time_limit=0.002, num_cpus="auto")
         assert len(m_tl._predict_proba(X_te)) == len(X_te)
+    # Bounded-seconds reserve check: tl=1440 -> 1415.0 (capped 25s), tl=60 -> 54.0 (10%)
+    for _tl_in, _tl_exp in [(1440.0, 1415.0), (60.0, 54.0)]:
+        m_big = TabWeaveTabArenaModel(problem_type="regression", hyperparameters={"preset": "fast"})
+        if _HAS_AUTOGLUON:
+            import pandas as pd  # type: ignore
+
+            m_big.fit(X=pd.DataFrame(X_tr), y=pd.Series(y_reg), time_limit=_tl_in, num_cpus=2)
+        else:
+            m_big._fit(X_tr, y_reg, time_limit=_tl_in, num_cpus=2)
+        assert abs(m_big.model.time_limit_sec - _tl_exp) < 0.5, (
+            f"Expected time_limit_sec={_tl_exp}, got {m_big.model.time_limit_sec}"
+        )
     print(f"[TabArena Adapter Test] portfolio={len(port)}, space_dims={len(get_tabarena_search_space())}, OK")
 
     glt_port = get_glt_portfolio_configs(n_configs=5, seed=42)

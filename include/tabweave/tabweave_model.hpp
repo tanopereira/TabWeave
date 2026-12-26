@@ -342,7 +342,7 @@ public:
     const double eff_budget_sec = has_deadline
                                       ? std::max(1e-6, cfg.time_limit_sec - final_reserve_sec)
                                       : 0.0;
-    const double refine_reserve_frac = (eff_budget_sec > 1e-6) ? std::min(0.03, 18.0 / eff_budget_sec) : 0.03;
+    const double refine_reserve_frac = (eff_budget_sec > 1e-6) ? std::min(0.04, 24.0 / eff_budget_sec) : 0.04;
     auto stage_deadline = [&](double frac) {
       double clamped = std::clamp(frac, 1e-6, 1.0);
       return t_start + std::chrono::duration_cast<Clock::duration>(
@@ -383,6 +383,28 @@ public:
 #ifdef _OPENMP
     active_threads = omp_get_max_threads();
 #endif
+    bool in_outer_omp = false;
+#ifdef _OPENMP
+    in_outer_omp = (omp_in_parallel() != 0);
+#endif
+    bool metal_avail_for_overlap = false;
+#ifdef TABWEAVE_USE_METAL
+    metal_avail_for_overlap = (eff_preset != 1) && (n_train >= 2500) && metal_backend::metal_is_available();
+#endif
+    const bool expect_obv_overlap =
+        (cfg.stage == AblationStage::Stage5_FullBlend) &&
+        (cfg.obv_rounds == 0 ||
+         (metal_avail_for_overlap && active_threads >= 2 && !in_outer_omp &&
+          trunk_detail::overlap_env_enabled()));
+    const double step4_max_reserve_sec = expect_obv_overlap ? 65.0 : 120.0;
+    const double step4_reserve_frac =
+        (cfg.stage == AblationStage::Stage5_FullBlend && eff_budget_sec > 1e-6)
+            ? std::min(0.18, step4_max_reserve_sec / eff_budget_sec)
+            : 0.0;
+    const double s3_end_frac =
+        (cfg.stage == AblationStage::Stage5_FullBlend) ? (1.0 - step4_reserve_frac) : 1.0;
+    const double s5_stage_scale =
+        (cfg.stage == AblationStage::Stage5_FullBlend) ? (s3_end_frac / 0.82) : 1.0;
 
     const bool use_ts = (cfg.use_ts_refinement && cfg.task != TaskType::Regression);
     const char* tname = math::task_name(cfg.task);
@@ -693,7 +715,9 @@ public:
     }
     if (has_deadline) {
       leaf_cfg.has_deadline = true;
-      leaf_cfg.deadline = (cfg.stage >= AblationStage::Stage4_ResidualMLP) ? stage_deadline(0.48) : deadline;
+      leaf_cfg.deadline = (cfg.stage == AblationStage::Stage5_FullBlend)
+                              ? stage_deadline(0.48 * s5_stage_scale)
+                              : ((cfg.stage == AblationStage::Stage4_ResidualMLP) ? stage_deadline(0.48) : deadline);
     }
 
     const double default_tree_lr = leaf_cfg.learning_rate;
@@ -1018,9 +1042,13 @@ public:
     }
     if (has_deadline) {
       t_cfg.has_deadline = true;
-      t_cfg.deadline = (cfg.stage == AblationStage::Stage5_FullBlend) ? stage_deadline(0.62) : stage_deadline(0.68);
+      t_cfg.deadline = (cfg.stage == AblationStage::Stage5_FullBlend)
+                           ? stage_deadline(0.62 * s5_stage_scale)
+                           : stage_deadline(0.68);
       dt_cfg.has_deadline = true;
-      dt_cfg.deadline = (cfg.stage == AblationStage::Stage5_FullBlend) ? stage_deadline(0.82) : deadline;
+      dt_cfg.deadline = (cfg.stage == AblationStage::Stage5_FullBlend)
+                            ? stage_deadline(s3_end_frac)
+                            : deadline;
     }
     if (cfg.direct_hidden_dim > 0) {
       dt_cfg.hidden_dim = std::clamp(cfg.direct_hidden_dim, 16, 512);
@@ -1239,6 +1267,9 @@ public:
       std::function<void()> obv_bg_fn;
       if (can_overlap_obv) {
         build_obv_cfg_and_ext(obv_cfg_pre, obv_ext_val_pre);
+        if (has_deadline && dt_cfg.has_deadline) {
+          obv_cfg_pre.deadline = dt_cfg.deadline;
+        }
         obv_bg_fn = [&]() {
           RegimeTreeConfig obv_bg_cfg = obv_cfg_pre;
           obv_bg_cfg.log_fn = trunk_detail::ScopedThreadLogCapture::sink;
@@ -2161,7 +2192,7 @@ public:
       const double icl_rem_sec = has_deadline ? std::chrono::duration<double>(deadline - Clock::now()).count() : 1e9;
       const bool try_icl = (!s2_saturated) && (!time_expired()) && (eff_preset != 1) &&
                            (n_train >= 80) &&
-                           (!has_deadline || icl_rem_sec >= std::max(0.25, 0.08 * eff_budget_sec));
+                           (!has_deadline || icl_rem_sec >= std::max(0.25, std::min(6.0, 0.08 * eff_budget_sec)));
       if (try_icl) {
         std::vector<double> icl_comb(d_cols, 0.0);
         {
